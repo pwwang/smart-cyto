@@ -1,284 +1,113 @@
-# CopilotKit + LangGraph Todo Demo
+# CLAUDE.md
 
-## Purpose
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-This repository serves as both a **showcase** and **template** for building AI agents with CopilotKit and LangGraph. It demonstrates how CopilotKit can drive interactive UI beyond just chat, using a **collaborative todo list** as the primary example.
+## Commands
 
-**Target audience:** Developers evaluating CopilotKit or starting new projects with AI agents.
+```bash
+# Development (starts Next.js on :3000 + LangGraph agent on :8123)
+npm run dev
 
-## Core Concept
+# Individual servers
+npm run dev:ui          # Next.js frontend only
+npm run dev:agent       # LangGraph agent only (langgraph-cli dev)
 
-The todo list demonstrates **agent-driven UI** where:
+# Install Python agent deps
+npm run install:agent   # runs `uv sync` in agent/
 
-- The agent can manipulate application state (adding todos, updating status, organizing tasks)
-- Users can interact with the same state (editing titles, checking off tasks, deleting todos)
-- Both agent and user changes update the same shared state
-- The UI reactively updates based on agent state changes
+# Build for production
+npm run build           # Next.js build (standalone output)
 
-This uses CopilotKit's **v2 agent state pattern** where state lives in the agent and syncs to the frontend.
+# Docker
+docker build -t smart-cyto .
+docker compose -f docker-compose.test.yml up
+```
+
+No test suite exists yet. No linting is configured.
 
 ## Architecture
 
-This is a **flat npm project** with a Next.js frontend at the root and a Python agent in `agent/`.
+This is a **CopilotKit v2 + LangGraph** agent application. The frontend is Next.js 16 (React 19, TailwindCSS 4). The backend is a Python LangGraph agent built with `deepagents.create_deep_agent`.
 
-### Repository Structure
+### How it runs
 
-```
-├── src/
-│   ├── app/
-│   │   ├── page.tsx              # Main page - wires up all components
-│   │   └── api/copilotkit/       # CopilotKit API route
-│   ├── components/
-│   │   ├── canvas/               # Todo list UI
-│   │   │   ├── index.tsx         # Canvas container
-│   │   │   ├── todo-list.tsx     # Todo list with columns
-│   │   │   ├── todo-column.tsx   # Column (pending/completed)
-│   │   │   └── todo-card.tsx     # Individual todo card
-│   │   ├── example-layout/       # Layout: chat + canvas side-by-side
-│   │   └── generative-ui/        # Example generative UI components
-│   └── hooks/
-│       ├── use-generative-ui-examples.tsx  # Example CopilotKit patterns
-│       └── use-example-suggestions.tsx     # Chat suggestions
-├── agent/                         # LangGraph Python agent
-│   ├── main.py                    # Agent entry point
-│   └── src/
-│       ├── todos.py               # Todo tools and state schema
-│       └── query.py               # Example data query tool
-├── scripts/                       # Agent setup and run scripts
-│   ├── setup-agent.sh / .bat
-│   └── run-agent.sh / .bat
-├── package.json                   # Root project config (npm + concurrently)
-└── next.config.ts
-```
+Two servers run concurrently:
+1. **Next.js** (port 3000) — serves the UI and the `/api/copilotkit` endpoint
+2. **LangGraph agent** (port 8123) — `langgraph-cli dev` serves the agent graph
 
-## Key Pattern: Agent State with CopilotKit v2
+The CopilotKit API route (`src/app/api/copilotkit/[[...slug]]/route.ts`) creates a `CopilotRuntime` with a `LangGraphAgent` pointing at the agent server. Requests flow: **browser → /api/copilotkit → LangGraph agent → LLM**.
 
-The todo list uses **CopilotKit v2's agent state pattern** where state lives in the agent backend and syncs bidirectionally with the frontend.
+### Agent entry point (`agent/main.py`)
 
-### How It Works
+Uses `deepagents.create_deep_agent` (not `langchain.agents.create_agent`). Registers three tools and one subagent:
 
-1. **Agent defines state schema and tools** (Python)
+| Tool | Purpose |
+|------|---------|
+| `query_data` | Reads a CSV file (`agent/src/db.csv`) and returns rows for chart rendering |
+| `generate_a2ui` | Dynamic A2UI — a secondary LLM (gpt-4.1) generates UI components at runtime |
+| `search_flights` | Fixed-schema A2UI — returns pre-structured flight cards with data |
 
-   ```python
-   # agent/src/todos.py
-   class Todo(TypedDict):
-       id: str
-       title: str
-       description: str
-       emoji: str
-       status: Literal["pending", "completed"]
+### Model configuration (`agent/src/config.py`)
 
-   class AgentState(TypedDict):
-       todos: list[Todo]
+The model is configured entirely via `SC_*` environment variables (not `OPENAI_*`):
 
-   @tool
-   def manage_todos(todos: list[Todo], runtime: ToolRuntime) -> Command:
-       """Manage the current todos."""
-       return Command(update={"todos": todos, ...})
-   ```
+- `SC_LLM_MODEL` — model name (required, e.g. `deepseek-v4-pro`)
+- `SC_LLM_PROVIDER` — provider for `init_chat_model` (optional: `openai`, `deepseek`, `groq`, or custom)
+- `SC_LLM_BASE_URL` — custom API base URL (optional)
+- `SC_LLM_API_KEY` — API key (optional, falls back to provider default)
+- `SC_LLM_TEMPERATURE` — temperature (optional)
+- `SC_TESTING=true` — uses `MockModel` (keyword-based fake responses) instead of a real LLM
 
-2. **Frontend reads from agent state**
+### DeepSeek reasoning_content patch (`agent/src/patch.py`)
 
-   ```typescript
-   // src/components/canvas/index.tsx
-   const { agent } = useAgent();
+DeepSeek thinking-mode models require `reasoning_content` to be round-tripped on every assistant message in multi-turn tool calls. LangChain's `_convert_message_to_dict` silently drops it from `additional_kwargs`. This patch monkey-patches `ChatDeepSeek._get_request_payload` to re-inject `reasoning_content` from the message objects back into the API request dict. Imported as a side effect in `config.py`. See LangChain issue #34166 and PR #34516.
 
-   return (
-     <TodoList
-       todos={agent.state?.todos || []}
-       onUpdate={(updatedTodos) => agent.setState({ todos: updatedTodos })}
-       isAgentRunning={agent.isRunning}
-     />
-   );
-   ```
+### A2UI (Agent-to-User Interface)
 
-3. **User interactions update agent state**
+Two patterns for agent-generated UI:
 
-   ```typescript
-   // User clicks checkbox → frontend calls agent.setState()
-   const toggleStatus = (todo) => {
-     const updated = todos.map((t) =>
-       t.id === todo.id
-         ? { ...t, status: t.status === "completed" ? "pending" : "completed" }
-         : t,
-     );
-     agent.setState({ todos: updated });
-   };
-   ```
+- **Fixed schema** (`a2ui_fixed_schema.py`): Pre-defined component tree loaded from `agent/src/a2ui/schemas/flight_schema.json`. Only data varies per invocation.
+- **Dynamic schema** (`a2ui_dynamic_schema.py`): A secondary LLM (gpt-4.1 via `ChatOpenAI`) generates the component tree at runtime based on conversation context and catalog capabilities.
 
-4. **Agent can manipulate state via tools**
-   - The agent calls `manage_todos` tool to update the todo list
-   - Both user and agent changes update the same `agent.state.todos`
-   - Frontend automatically re-renders when state changes
+The frontend catalog is registered in `layout.tsx` and defined across two files:
+- `src/app/declarative-generative-ui/definitions.ts` — Zod schemas for each component
+- `src/app/declarative-generative-ui/renderers.tsx` — React renderers (type-checked against schemas)
 
-### Why This Pattern?
+### Subagents (`agent/src/subagents/demo.py`)
 
-- **Single source of truth**: State lives in the agent, not duplicated in frontend
-- **Bidirectional sync**: User changes → agent state, Agent changes → UI update
-- **Simple**: No need for separate frontend state management
-- **Observable**: Agent has full visibility into state changes
+Uses `deepagents.AsyncSubAgent` to define a demo subagent with a `utc_now` tool. The subagent has its own graph (`demo_subagent`) registered in `langgraph.json` alongside the main `sample_agent`. The main agent references it via `subagents=[demo_subagent]` in `create_deep_agent`.
 
-## Implementation Details
+### Frontend layout
 
-### Agent Backend
+- `layout.tsx`: Wraps the app in `CopilotKit` provider with A2UI catalog and theme
+- `page.tsx`: Renders `ExampleLayout` (chat + canvas side-by-side) with `CopilotChat` and `ExampleCanvas`
+- `ExampleLayout`: Two modes (chat/app) toggled by frontend tools (`enableAppMode`, `enableChatMode`)
+- `ExampleCanvas`: Reads/writes agent state via `useAgent()` hook — todo list with columns
 
-**Agent Definition** (`agent/main.py`):
+### State flow
 
-```python
-from langchain.agents import create_agent
-from copilotkit import CopilotKitMiddleware
-from src.todos import todo_tools, AgentState
+Agent state lives in the LangGraph backend. The frontend reads via `agent.state` and writes via `agent.setState()`. The agent can also modify state via tools. CopilotKit syncs bidirectionally.
 
-agent = create_agent(
-    model="gpt-5.2",
-    tools=[*todo_tools, ...],  # manage_todos, get_todos
-    middleware=[CopilotKitMiddleware()],
-    state_schema=AgentState,  # Defines state shape
-    system_prompt="You are a helpful assistant..."
-)
-```
+### Docker / production
 
-**Todo Tools** (`agent/src/todos.py`):
+In Docker, `langgraph-cli dev` is unavailable (requires Docker-in-Docker). Instead:
+1. **`serve.py`** wraps the graph in FastAPI + `LangGraphAGUIAgent` (AG-UI protocol), adding a `MemorySaver` checkpointer
+2. **`docker-route-override.ts`** replaces the API route to use `HttpAgent` (AG-UI client) instead of `LangGraphAgent`
+3. **`entrypoint.sh`** starts both `serve.py` (port 8123) and the Next.js standalone server (port 3000)
 
-```python
-@tool
-def manage_todos(todos: list[Todo], runtime: ToolRuntime) -> Command:
-    """Manage the current todos."""
-    # Ensure todos have unique IDs
-    for todo in todos:
-        if "id" not in todo or not todo["id"]:
-            todo["id"] = str(uuid.uuid4())
+The Dockerfile uses a two-stage build: Node.js builds the frontend, then a Python 3.12 slim image runs both.
 
-    # Update agent state
-    return Command(update={
-        "todos": todos,
-        "messages": [ToolMessage(...)]
-    })
+## Environment variables
 
-@tool
-def get_todos(runtime: ToolRuntime):
-    """Get the current todos."""
-    return runtime.state.get("todos", [])
-```
-
-### Frontend
-
-**Canvas Component** (`src/components/canvas/index.tsx`):
-
-```typescript
-export function Canvas() {
-  const { agent } = useAgent();  // CopilotKit v2 hook
-
-  return (
-    <div className="h-full p-8 bg-gray-50">
-      <TodoList
-        // Read state from agent
-        todos={agent.state?.todos || []}
-        // Update state in agent
-        onUpdate={(updatedTodos) => agent.setState({ todos: updatedTodos })}
-        // React to agent execution
-        isAgentRunning={agent.isRunning}
-      />
-    </div>
-  );
-}
-```
-
-**Todo List** (`src/components/canvas/todo-list.tsx`):
-
-```typescript
-export function TodoList({ todos, onUpdate, isAgentRunning }: TodoListProps) {
-  const toggleStatus = (todo: Todo) => {
-    const updated = todos.map((t) =>
-      t.id === todo.id
-        ? { ...t, status: t.status === "completed" ? "pending" : "completed" }
-        : t
-    );
-    onUpdate(updated);  // Calls agent.setState()
-  };
-
-  const addTodo = () => {
-    const newTodo = { id: crypto.randomUUID(), ... };
-    onUpdate([...todos, newTodo]);
-  };
-
-  return (
-    <div className="flex gap-8">
-      <TodoColumn title="To Do" todos={pendingTodos} onAddTodo={addTodo} ... />
-      <TodoColumn title="Done" todos={completedTodos} ... />
-    </div>
-  );
-}
-```
-
-### How State Flows
-
-1. **User adds/edits todo** → Frontend calls `agent.setState({ todos: [...] })`
-2. **Agent state updates** → CopilotKit syncs to backend
-3. **Agent observes change** → Can respond via `manage_todos` tool
-4. **Agent modifies todos** → Calls `manage_todos` tool
-5. **State syncs to frontend** → `agent.state.todos` updates
-6. **UI re-renders** → React sees new state and updates display
-
-**Key insight**: State lives in the agent, frontend just reads/writes to it via CopilotKit hooks.
-
-## Tech Stack
-
-- **Frontend**: Next.js 16, React 19, TailwindCSS 4
-- **Agent**: LangGraph (Python), OpenAI GPT-5.2
-- **CopilotKit**: React hooks for agent integration (v2)
-- **Build**: npm with concurrently for parallel dev processes
-- **Other**: Recharts for generative UI examples
-
-## Development
-
-```bash
-# Install dependencies (also sets up agent via postinstall)
-npm install
-
-# Start both frontend and agent
-npm run dev
-
-# Start individually
-npm run dev:ui      # Next.js frontend on port 3000
-npm run dev:agent   # LangGraph agent on port 8123
-
-# Build
-npm run build
-```
-
-### Environment Setup
-
-```bash
-# Set OpenAI API key
-cp .env.example .env
-# Edit .env and add your OPENAI_API_KEY
-```
-
-## Design Principles
-
-1. **Simple over complex** - The todo list is intentionally simple and focused
-2. **CopilotKit v2 patterns** - Uses modern agent state management
-3. **Template-first** - Code is meant to be forked and extended
-4. **Showcasing agent-driven UI** - Demonstrates AI manipulating application state beyond chat
-
----
-
-## Key Takeaways for Developers
-
-**State Management Pattern**: This app uses CopilotKit v2's agent state pattern where:
-
-- State is defined in the agent backend (Python TypedDict)
-- Frontend reads via `agent.state.todos`
-- Frontend writes via `agent.setState({ todos: ... })`
-- Agent can modify state via tools (`manage_todos`)
-- Changes sync bidirectionally automatically
-
-**When extending this template**:
-
-- Define state schema in the agent (`AgentState`)
-- Create tools that manipulate state via `Command(update={...})`
-- Use `useAgent()` hook in frontend to read/write state
-- Let CopilotKit handle the sync - no manual state management needed
-
-This pattern works great for **agent-driven applications** where the AI needs to manipulate structured application state, not just chat.
+| Variable | Purpose |
+|----------|---------|
+| `SC_LLM_MODEL` | **Required.** Model name (e.g. `deepseek-v4-pro`) |
+| `SC_LLM_PROVIDER` | Provider for `init_chat_model` |
+| `SC_LLM_BASE_URL` | Custom API base URL |
+| `SC_LLM_API_KEY` | API key |
+| `SC_LLM_TEMPERATURE` | Model temperature |
+| `SC_TESTING` | Set to `true` to use MockModel |
+| `AGENT_URL` / `LANGGRAPH_DEPLOYMENT_URL` | Agent server URL (default: `http://localhost:8123`) |
+| `LANGSMITH_API_KEY` | LangSmith tracing (optional) |
+| `WORKING_DIRECTORY` | Agent working directory (default: `~/.smart-cyto`) |
+| `COPILOTKIT_TELEMETRY_DISABLED` | Set to `true` to disable telemetry |
