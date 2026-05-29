@@ -21,7 +21,7 @@ export default function RootLayout({
           href="/copilotkit-logo-mark.svg"
         />
       </head>
-      <body className={`antialiased`}>
+      <body className={`antialiased`} suppressHydrationWarning>
         <ThemeProvider>
           <CopilotKit
             runtimeUrl="/api/copilotkit"
