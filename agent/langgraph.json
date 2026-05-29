@@ -4,7 +4,8 @@
   "dependencies": ["."],
   "package_manager": "uv",
   "graphs": {
-    "sample_agent": "./main.py:graph"
+    "sample_agent": "./main.py:graph",
+    "demo_subagent": "./src/subagents/demo.py:graph"
   },
   "env": "../.env"
 }
