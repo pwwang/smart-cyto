@@ -2,6 +2,7 @@
 
 import { ExampleLayout } from "@/components/example-layout";
 import { ExampleCanvas } from "@/components/example-canvas";
+import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
 
 import { CopilotChat } from "@copilotkit/react-core/v2";
@@ -13,10 +14,13 @@ export default function HomePage() {
   return (
     <ExampleLayout
       chatContent={
-        <CopilotChat
-          attachments={{ enabled: true }}
-          input={{ disclaimer: () => null, className: "pb-6" }}
-        />
+        <>
+          <CopilotChat
+            attachments={{ enabled: true }}
+            input={{ disclaimer: () => null, className: "pb-6" }}
+          />
+          <SubAgentMonitor />
+        </>
       }
       appContent={<ExampleCanvas />}
     />
