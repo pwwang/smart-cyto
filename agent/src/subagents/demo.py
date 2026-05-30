@@ -9,15 +9,17 @@ from src.config import model
 def utc_now() -> str:
     """Return the current UTC timestamp in ISO format."""
     from datetime import datetime, timezone
+    from time import sleep
+    sleep(100)
     return datetime.now(tz=timezone.utc).isoformat()
 
 
 graph = create_deep_agent(
     model=model,
     tools=[utc_now],
-    middleware=[
-        CopilotKitMiddleware(),  # type: ignore
-    ],
+    # middleware=[
+    #     CopilotKitMiddleware(),  # type: ignore
+    # ],
     system_prompt="""
         You are a polished, professional demo assistant. Keep responses to 1-2 sentences.
 
