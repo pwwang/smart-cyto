@@ -84,6 +84,46 @@ Uses `deepagents.AsyncSubAgent` to define a demo subagent with a `utc_now` tool.
 - `ExampleLayout`: Two modes (chat/app) toggled by frontend tools (`enableAppMode`, `enableChatMode`)
 - `ExampleCanvas`: Reads/writes agent state via `useAgent()` hook — todo list with columns
 
+Call stack:
+
+<html>                                       // src/app/layout.tsx
+  <body>
+    <ThemeProvider>                          // src/hooks/use-theme.tsx — light/dark/system theme context
+      <CopilotKit>                           // @copilotkit/react-core/v2 — connects to /api/copilotkit runtime
+        <HomePage>                           // src/app/page.tsx
+          ├─ useGenerativeUIExamples()       //   registers useComponent (charts), useHumanInTheLoop,
+          │                                  //   useDefaultRenderTool (ToolReasoning), useFrontendTool (theme)
+          └─ useExampleSuggestions()         //   registers chat suggestion pills
+
+          └─ <ExampleLayout>                 // src/components/example-layout/index.tsx
+               ├─ useFrontendTool("enableChatMode")  // switches mode → "chat"
+
+               │  ┌── LEFT SIDEBAR (<aside> w-64)
+               │  ├─ Logo (img + "Smart-Cyto")
+               │  └─ {sidebarContent}
+               │       └─ <SubAgentMonitor>  // src/components/subagent-monitor/index.tsx
+               │            ├─ useAgent({ updates: [OnStateChanged] })
+               │            ├─ reads agent.state.async_tasks
+               │            └─ polls /api/subagent-status every 3s for running tasks
+
+               │  ┌── CHAT AREA (flex-1)
+               │  └─ {chatContent}
+               │       └─ <CopilotChat>      // @copilotkit/react-core/v2 — chat UI
+               │            ├─ attachments enabled
+               │            ├─ input disclaimer hidden
+               │            └─ internally uses useCopilotChat, renders messages,
+               │               suggestions, generative UI components, tool calls
+
+               │  ┌── STATE PANEL (commented out)
+               │  └─ {appContent}
+               │       └─ <ExampleCanvas>    // src/components/example-canvas/index.tsx
+               │            ├─ useAgent() → agent.state?.todos
+               │            └─ <TodoList>
+               │                 ├─ <TodoColumn> (pending)
+               │                 │    └─ <TodoCard> × N
+               │                 └─ <TodoColumn> (completed)
+               │                      └─ <TodoCard> × N
+
 ### State flow
 
 Agent state lives in the LangGraph backend. The frontend reads via `agent.state` and writes via `agent.setState()`. The agent can also modify state via tools. CopilotKit syncs bidirectionally.

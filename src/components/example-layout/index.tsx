@@ -8,9 +8,10 @@ import { useFrontendTool } from "@copilotkit/react-core/v2";
 interface ExampleLayoutProps {
   chatContent: ReactNode;
   appContent: ReactNode;
+  sidebarContent?: ReactNode;
 }
 
-export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
+export function ExampleLayout({ chatContent, appContent, sidebarContent }: ExampleLayoutProps) {
   const [mode, setMode] = useState<"chat" | "app">("chat");
 
   // useFrontendTool({
@@ -31,33 +32,45 @@ export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
   });
 
   return (
-    <div className="h-full flex flex-row pb-6">
+    <div className="h-full flex flex-row">
       {/* <ModeToggle mode={mode} onModeChange={setMode} /> */}
+
+      {/* Left Sidebar */}
+      <aside className="w-72 h-full flex flex-col shrink-0 border-r border-[var(--border)] bg-[var(--secondary)]">
+        {/* Logo */}
+        <div className="shrink-0 pt-6 px-4 pb-4">
+          <div className="flex items-center gap-2">
+            <img
+              src="/smart-cyto.png"
+              alt="Smart-Cyto"
+              className="h-14"
+            />
+            <span className="font-extrabold text-xl">Smart-Cyto</span>
+          </div>
+        </div>
+
+        {/* Sidebar content area — scrollable, fills remaining space */}
+        <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+          {sidebarContent}
+        </div>
+      </aside>
 
       {/* Chat Content */}
       <div
         className={`max-h-full flex flex-col dark:bg-stone-950 ${
           mode === "app"
-            ? "w-1/3 px-6 max-lg:hidden" // Hide on mobile in app mode
-            : "flex-1 max-lg:px-4"
+            ? "w-1/3 px-6 max-lg:hidden"
+            : "flex-1 min-w-0 max-lg:px-4"
         }`}
       >
-        <div className="shrink-0 pt-6 pl-6 pb-2 max-lg:pl-4 max-lg:pt-4 flex gap-1.5 items-center align-center">
-          <img
-            src="/copilotkit-logo-mark.svg"
-            alt="CopilotKit"
-            className="h-16"
-          />
-          <span className="font-extrabold text-2xl pb-1.5">Smart-Cyto</span>
-        </div>
-        <div className="flex-1 min-h-0 overflow-y-auto">{chatContent}</div>
+        <div className="flex-1 min-h-0 overflow-y-auto pt-6 pb-6">{chatContent}</div>
       </div>
 
       {/* State Panel */}
       {/* <div
         className={`h-full overflow-hidden ${
           mode === "app"
-            ? "w-2/3 max-lg:w-full border-l border-[var(--border)] max-lg:border-l-0" // Full width on mobile
+            ? "w-2/3 max-lg:w-full border-l border-[var(--border)] max-lg:border-l-0"
             : "w-0 border-l-0"
         }`}
       >

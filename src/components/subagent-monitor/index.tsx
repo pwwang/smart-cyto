@@ -126,12 +126,10 @@ export function SubAgentMonitor() {
     };
   }, [runningTasks.length]);
 
-  if (tasks.length === 0) return null;
-
   const runningCount = tasks.filter(([, t]) => t.status === "running").length;
 
   return (
-    <div className="border-t border-[var(--border)] bg-stone-50 dark:bg-stone-900">
+    <div className="border-t border-[var(--border)]">
       <button
         onClick={() => setCollapsed(!collapsed)}
         className="w-full flex items-center gap-2 px-4 py-2 text-sm font-medium text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
@@ -162,25 +160,31 @@ export function SubAgentMonitor() {
 
       {!collapsed && (
         <div className="max-h-64 overflow-y-auto">
-          {tasks.map(([taskId, task]) => (
-            <div
-              key={taskId}
-              className="flex items-center gap-3 px-4 py-2 text-sm border-t border-stone-200 dark:border-stone-800"
-            >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${statusColor(task.status)}`}
-              />
-              <span className="font-medium text-stone-700 dark:text-stone-300 truncate">
-                {task.agent_name}
-              </span>
-              <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
-                {statusLabel(task.status)}
-              </span>
-              <span className="ml-auto text-xs text-stone-400 dark:text-stone-500 shrink-0">
-                {elapsed(task.created_at)}
-              </span>
-            </div>
-          ))}
+          {tasks.length === 0 ? (
+            <p className="px-4 py-3 text-xs text-stone-400 dark:text-stone-500">
+              No active subagents
+            </p>
+          ) : (
+            tasks.map(([taskId, task]) => (
+              <div
+                key={taskId}
+                className="flex items-center gap-3 px-4 py-2 text-sm border-t border-stone-200 dark:border-stone-800"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${statusColor(task.status)}`}
+                />
+                <span className="font-medium text-stone-700 dark:text-stone-300 truncate">
+                  {task.agent_name}
+                </span>
+                <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
+                  {statusLabel(task.status)}
+                </span>
+                <span className="ml-auto text-xs text-stone-400 dark:text-stone-500 shrink-0">
+                  {elapsed(task.created_at)}
+                </span>
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>
