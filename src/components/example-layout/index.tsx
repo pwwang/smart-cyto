@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { ModeToggle } from "./mode-toggle";
+// import { ModeToggle } from "./mode-toggle";
 import { useFrontendTool } from "@copilotkit/react-core/v2";
 
 interface ExampleLayoutProps {
@@ -13,14 +13,14 @@ interface ExampleLayoutProps {
 export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
   const [mode, setMode] = useState<"chat" | "app">("chat");
 
-  useFrontendTool({
-    name: "enableAppMode",
-    description:
-      "Enable app mode, make sure its open when interacting with todos.",
-    handler: async () => {
-      setMode("app");
-    },
-  });
+  // useFrontendTool({
+  //   name: "enableAppMode",
+  //   description:
+  //     "Enable app mode, make sure its open when interacting with todos.",
+  //   handler: async () => {
+  //     setMode("app");
+  //   },
+  // });
 
   useFrontendTool({
     name: "enableChatMode",
@@ -32,7 +32,7 @@ export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
 
   return (
     <div className="h-full flex flex-row pb-6">
-      <ModeToggle mode={mode} onModeChange={setMode} />
+      {/* <ModeToggle mode={mode} onModeChange={setMode} /> */}
 
       {/* Chat Content */}
       <div
@@ -43,18 +43,18 @@ export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
         }`}
       >
         <div className="shrink-0 pt-6 pl-6 pb-2 max-lg:pl-4 max-lg:pt-4 flex gap-1.5 items-center align-center">
-          <span className="font-extrabold text-2xl pb-1.5">CopilotKit</span>
           <img
             src="/copilotkit-logo-mark.svg"
             alt="CopilotKit"
-            className="h-7"
+            className="h-16"
           />
+          <span className="font-extrabold text-2xl pb-1.5">Smart-Cyto</span>
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto">{chatContent}</div>
       </div>
 
       {/* State Panel */}
-      <div
+      {/* <div
         className={`h-full overflow-hidden ${
           mode === "app"
             ? "w-2/3 max-lg:w-full border-l border-[var(--border)] max-lg:border-l-0" // Full width on mobile
@@ -62,7 +62,7 @@ export function ExampleLayout({ chatContent, appContent }: ExampleLayoutProps) {
         }`}
       >
         <div className="w-full lg:w-[66.666vw] h-full">{appContent}</div>
-      </div>
+      </div> */}
     </div>
   );
 }
