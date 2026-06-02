@@ -5,13 +5,13 @@ import { useState } from "react";
 // import { ModeToggle } from "./mode-toggle";
 import { useFrontendTool } from "@copilotkit/react-core/v2";
 
-interface ExampleLayoutProps {
+interface SmartCytoLayoutProps {
   chatContent: ReactNode;
-  appContent: ReactNode;
+  appContent?: ReactNode;
   sidebarContent?: ReactNode;
 }
 
-export function ExampleLayout({ chatContent, appContent, sidebarContent }: ExampleLayoutProps) {
+export function SmartCytoLayout({ chatContent, appContent, sidebarContent }: SmartCytoLayoutProps) {
   const [mode, setMode] = useState<"chat" | "app">("chat");
 
   // useFrontendTool({
@@ -36,7 +36,7 @@ export function ExampleLayout({ chatContent, appContent, sidebarContent }: Examp
       {/* <ModeToggle mode={mode} onModeChange={setMode} /> */}
 
       {/* Left Sidebar */}
-      <aside className="w-72 h-full flex flex-col shrink-0 border-r border-[var(--border)] bg-[var(--secondary)]">
+      <aside className="w-96 h-full flex flex-col shrink-0 border-r border-[var(--border)] bg-[var(--secondary)]">
         {/* Logo */}
         <div className="shrink-0 pt-6 px-4 pb-4">
           <div className="flex items-center gap-2">

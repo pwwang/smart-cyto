@@ -1,7 +1,6 @@
 "use client";
 
-import { ExampleLayout } from "@/components/example-layout";
-import { ExampleCanvas } from "@/components/example-canvas";
+import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
 
@@ -12,14 +11,13 @@ export default function HomePage() {
   useExampleSuggestions();
 
   return (
-    <ExampleLayout
+    <SmartCytoLayout
       chatContent={
         <CopilotChat
           attachments={{ enabled: true }}
           input={{ disclaimer: () => null, className: "pb-6" }}
         />
       }
-      appContent={<ExampleCanvas />}
       sidebarContent={<SubAgentMonitor />}
     />
   );
