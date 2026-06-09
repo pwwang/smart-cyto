@@ -27,6 +27,13 @@ export function useSessions(): UseSessionsReturn {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const initialised = useRef(false);
+  const currentSessionRef = useRef<string | null>(null);
+
+  // Keep the ref in sync so stale callbacks (e.g. refreshSessions) can still
+  // read the latest currentSessionId.
+  useEffect(() => {
+    currentSessionRef.current = currentSessionId;
+  }, [currentSessionId]);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -42,8 +49,12 @@ export function useSessions(): UseSessionsReturn {
 
   // Filter out threads that have never had a run (created_at === updated_at).
   // These are empty threads created by clicking "+" but never used.
+  // Preserves the current session even if empty (e.g., when reused).
   function filterNonEmpty(sessions: SessionData[]): SessionData[] {
-    return sessions.filter((s) => s.created_at !== s.updated_at);
+    const keep = currentSessionRef.current;
+    return sessions.filter(
+      (s) => s.created_at !== s.updated_at || s.thread_id === keep
+    );
   }
 
   // On mount: fetch sessions and select the most recent non-empty one.
@@ -78,6 +89,38 @@ export function useSessions(): UseSessionsReturn {
   }, []);
 
   const createSession = useCallback(async () => {
+    // Check if the most recently created session is empty — if so, reuse
+    // it instead of creating another one. An empty session is one where
+    // created_at === updated_at (thread was created but never had messages).
+    // We fetch a batch (not limit=1) because the sort is by updated_at, and
+    // the latest-by-created_at session might not be the latest-by-updated_at.
+    try {
+      const check = await fetch("/api/sessions?limit=20");
+      if (check.ok) {
+        const list: SessionData[] = await check.json();
+        if (list.length > 0) {
+          // Find the session with the most recent created_at
+          const latest = list.reduce((a, b) =>
+            a.created_at > b.created_at ? a : b
+          );
+          if (latest.created_at === latest.updated_at) {
+            // Bump updated_at client-side so the sidebar shows "just now".
+            // We deliberately do NOT touch the server thread — that would
+            // change updated_at and break the "empty" signal for subsequent clicks.
+            const reused = { ...latest, updated_at: new Date().toISOString() };
+            setSessions((prev) => [
+              reused,
+              ...prev.filter((s) => s.thread_id !== latest.thread_id),
+            ]);
+            setCurrentSessionId(reused.thread_id);
+            return reused.thread_id;
+          }
+        }
+      }
+    } catch {
+      // If the check fails, fall through to creating a new session
+    }
+
     const res = await fetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
