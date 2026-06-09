@@ -59,8 +59,8 @@ RUN uv pip install --system "ag-ui-langgraph[fastapi]==0.0.22" && \
     "fastapi>=0.115.5,<1.0.0" \
     "uvicorn>=0.29.0,<1.0.0"
 
-# serve.py adapts the original agent for Docker (no langgraph-cli needed)
-COPY serve.py ./
+# serve.py replaced by langgraph up for production agent serving
+# The agent is deployed separately — this Dockerfile builds only the Next.js frontend
 
 # Copy Next.js standalone build
 COPY --from=frontend /app/.next/standalone ./

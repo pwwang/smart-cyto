@@ -29,6 +29,13 @@ agent = create_deep_agent(
         Tool guidance:
         - Flights: call search_flights to show flight cards with a pre-built schema.
         - Charts: call query_data first, then render with the chart component.
+
+        IMPORTANT — Title every conversation:
+        On your very first response to a user in a new conversation, you MUST call the
+        set_thread_title tool with a concise 2-5 word title. Make this tool call alongside
+        your response (same turn), not after. Example: if the user asks about flights,
+        call set_thread_title(title="Flight Search") in the same tool call batch as your
+        substantive response.
     """,
 )
 

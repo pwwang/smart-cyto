@@ -3,7 +3,6 @@ import socket
 from pathlib import Path
 from langchain.chat_models import init_chat_model
 from dotenv import load_dotenv
-from . import patch  # noqa: F401
 
 # Load environment variables
 load_dotenv(".env", override=True)
@@ -23,6 +22,7 @@ def find_next_available_port(start_port, host="127.0.0.1"):
 
 TESTING = bool(os.environ.get("SC_TESTING"))
 WORKDIR = str(Path(os.environ.get("WORKING_DIRECTORY", "~/.smart-cyto")).expanduser())
+SESSIONS_DIR = str(Path(WORKDIR) / "sessions")
 AGENT_PORT = find_next_available_port(11111)
 os.environ["SC_AGENT_PORT"] = str(AGENT_PORT)
 UI_PORT = os.environ.get("SC_PORT", 7578)

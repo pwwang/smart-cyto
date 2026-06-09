@@ -7,5 +7,8 @@
     "sample_agent": "./main.py:graph",
     "demo_subagent": "./src/subagents/demo.py:graph"
   },
-  "env": "../.env"
+  "env": "../.env",
+  "checkpointer": {
+    "path": "./src/sqlite_checkpointer.py:create_checkpointer"
+  }
 }

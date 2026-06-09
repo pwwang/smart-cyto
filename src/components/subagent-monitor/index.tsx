@@ -58,8 +58,16 @@ function isTerminal(status: string): boolean {
   return status !== "running";
 }
 
-export function SubAgentMonitor() {
+interface SubAgentMonitorProps {
+  /** The current session's thread ID. Must be passed to useAgent() so we
+   * get the per-thread agent clone rather than the shared registry agent
+   * (which only reflects the last run on any thread). */
+  threadId?: string | null;
+}
+
+export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
   const { agent } = useAgent({
+    threadId: threadId ?? undefined,
     updates: [UseAgentUpdate.OnStateChanged],
   });
   const [collapsed, setCollapsed] = useState(false);
@@ -71,9 +79,15 @@ export function SubAgentMonitor() {
   const agentTasks: Record<string, AsyncTask> =
     (agent.state?.async_tasks as Record<string, AsyncTask>) ?? {};
 
+  // agent.state is already scoped to the current thread via CopilotChat's
+  // threadId prop — no need to filter by thread_id again.
+  // Subagent tasks have their own sub-thread IDs, so filtering by the
+  // parent thread ID would incorrectly exclude all tasks.
+  const entries = Object.entries(agentTasks);
+
   // Merge polled statuses into tasks — polled status takes precedence
   // since it's fresher than agent state between model calls
-  const tasks: [string, AsyncTask][] = Object.entries(agentTasks).map(
+  const tasks: [string, AsyncTask][] = entries.map(
     ([id, task]) => {
       const live = polledStatuses[id];
       return [id, live ? { ...task, status: live } : task] as [
