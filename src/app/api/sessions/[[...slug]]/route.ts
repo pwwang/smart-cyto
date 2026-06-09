@@ -6,14 +6,66 @@ const AGENT_SERVER =
   "http://localhost:8123";
 
 /**
+ * Convert a LangChain-format message (from LangGraph checkpoint state) to
+ * AG-UI format suitable for CopilotChat display.
+ */
+function langChainToAGUIMessage(msg: Record<string, unknown>): Record<string, unknown> {
+  let content = "";
+  if (typeof msg.content === "string") {
+    content = msg.content;
+  } else if (Array.isArray(msg.content)) {
+    content = (msg.content as Array<Record<string, unknown>>)
+      .filter((c) => c.type === "text")
+      .map((c) => String(c.text ?? ""))
+      .join("");
+  }
+
+  const base = { id: msg.id as string, content };
+
+  switch (msg.type) {
+    case "human":
+      return { ...base, role: "user" };
+    case "ai":
+      return {
+        ...base,
+        role: "assistant",
+        toolCalls: ((msg.tool_calls as Array<Record<string, unknown>>) || []).map(
+          (tc) => ({
+            id: tc.id,
+            type: "function",
+            function: {
+              name: tc.name,
+              arguments:
+                typeof tc.args === "string"
+                  ? tc.args
+                  : JSON.stringify(tc.args),
+            },
+          })
+        ),
+      };
+    case "system":
+      return { ...base, role: "system" };
+    case "tool":
+      return {
+        ...base,
+        role: "tool",
+        toolCallId: msg.tool_call_id as string,
+      };
+    default:
+      return { ...base, role: "user" };
+  }
+}
+
+/**
  * Proxy session (thread) CRUD to the LangGraph Platform API's /threads endpoints.
  *
  * Mapping:
- *   GET    /api/sessions              -> POST /threads/search
- *   POST   /api/sessions              -> POST /threads
- *   GET    /api/sessions/[id]         -> GET  /threads/[id]
- *   PATCH  /api/sessions/[id]         -> PATCH /threads/[id]
- *   DELETE /api/sessions/[id]         -> DELETE /threads/[id]
+ *   GET    /api/sessions                  -> POST /threads/search
+ *   POST   /api/sessions                  -> POST /threads
+ *   GET    /api/sessions/[id]             -> GET  /threads/[id]
+ *   GET    /api/sessions/[id]/state       -> GET  /threads/[id]/state (messages in AG-UI format)
+ *   PATCH  /api/sessions/[id]             -> PATCH /threads/[id]
+ *   DELETE /api/sessions/[id]             -> DELETE /threads/[id]
  */
 
 async function proxyToAgent(path: string, options: RequestInit = {}) {
@@ -45,6 +97,26 @@ export async function GET(req: NextRequest) {
     const searchParams = req.nextUrl.searchParams;
 
     if (slug) {
+      // GET /api/sessions/{id}/state -> GET /threads/{id}/state
+      // Returns the full LangGraph thread state with messages in AG-UI format
+      if (slug.endsWith("/state")) {
+        const threadId = slug.replace("/state", "");
+        const stateRes = await proxyToAgent(`/threads/${threadId}/state`);
+        if (!stateRes.ok) {
+          return NextResponse.json(
+            { error: "Failed to fetch thread state" },
+            { status: stateRes.status }
+          );
+        }
+        const state = await stateRes.json();
+        const rawMessages = state?.values?.messages ?? [];
+        // Convert LangChain-format messages to AG-UI format
+        const messages = rawMessages
+          .filter((m: Record<string, unknown>) => m.type !== "system")
+          .map(langChainToAGUIMessage);
+        return NextResponse.json({ messages });
+      }
+
       // GET /api/sessions/{id} -> GET /threads/{id}
       const res = await proxyToAgent(`/threads/${slug}`);
       if (!res.ok) {

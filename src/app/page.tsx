@@ -1,11 +1,12 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
-import { useFrontendTool } from "@copilotkit/react-core/v2";
+import { useFrontendTool, useAgent } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 
@@ -18,6 +19,42 @@ export default function HomePage() {
     isLoading,
     refreshSessions,
   } = useSessionContext();
+
+  // Get the agent for the current thread so we can restore message history
+  // from the LangGraph checkpointer when switching sessions.
+  // useAgent shares clones via a global cache, so this is the same agent
+  // instance that CopilotChat uses internally.
+  const { agent } = useAgent({ threadId: currentSessionId ?? undefined });
+
+  // Track which thread we last loaded so we only fetch on actual changes
+  const lastLoadedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!currentSessionId || !agent) return;
+    if (lastLoadedRef.current === currentSessionId) return;
+    lastLoadedRef.current = currentSessionId;
+
+    let cancelled = false;
+    async function loadHistory() {
+      try {
+        const res = await fetch(
+          `/api/sessions/${currentSessionId}/state`
+        );
+        if (!res.ok || cancelled) return;
+        const { messages } = await res.json();
+        if (!cancelled && messages.length > 0) {
+          agent.setMessages(messages);
+        }
+      } catch (err) {
+        console.warn("Failed to load thread history:", err);
+      }
+    }
+    loadHistory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSessionId, agent]);
 
   // Frontend tool: agent can set the thread title
   useFrontendTool({
