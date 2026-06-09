@@ -6,6 +6,59 @@ import {
 import { LangGraphAgent } from "@copilotkit/runtime/langgraph";
 import { handle } from "hono/vercel";
 
+/**
+ * Convert a LangChain-format message (from LangGraph checkpoint state) to
+ * AG-UI format so it can be included in the RunAgentInput messages array.
+ * This prevents the @ag-ui/langgraph regeneration-path "Message not found"
+ * error when the frontend sends only a new message to an existing thread.
+ */
+function langChainToAGUIMessage(msg: Record<string, unknown>): Record<string, unknown> {
+  let content = "";
+  if (typeof msg.content === "string") {
+    content = msg.content;
+  } else if (Array.isArray(msg.content)) {
+    content = (msg.content as Array<Record<string, unknown>>)
+      .filter((c) => c.type === "text")
+      .map((c) => String(c.text ?? ""))
+      .join("");
+  }
+
+  const base = { id: msg.id as string, content };
+
+  switch (msg.type) {
+    case "human":
+      return { ...base, role: "user" };
+    case "ai":
+      return {
+        ...base,
+        role: "assistant",
+        toolCalls: ((msg.tool_calls as Array<Record<string, unknown>>) || []).map(
+          (tc) => ({
+            id: tc.id,
+            type: "function",
+            function: {
+              name: tc.name,
+              arguments:
+                typeof tc.args === "string"
+                  ? tc.args
+                  : JSON.stringify(tc.args),
+            },
+          })
+        ),
+      };
+    case "system":
+      return { ...base, role: "system" };
+    case "tool":
+      return {
+        ...base,
+        role: "tool",
+        toolCallId: msg.tool_call_id as string,
+      };
+    default:
+      return { ...base, role: "user" };
+  }
+}
+
 const defaultAgent = new LangGraphAgent({
   deploymentUrl:
     process.env.AGENT_URL ||
@@ -14,6 +67,91 @@ const defaultAgent = new LangGraphAgent({
   graphId: "sample_agent",
   langsmithApiKey: process.env.LANGSMITH_API_KEY || "",
 });
+
+// Patch runAgentStream on the PROTOTYPE (not the instance) because the
+// CopilotKit runtime calls cloneAgentForRequest() which calls agent.clone()
+// for every request. clone() uses Object.create(Object.getPrototypeOf(this)),
+// so changes to the prototype affect all clones.
+//
+// The error: when the frontend sends only a new message (without full history)
+// to an existing thread, @ag-ui/langgraph's prepareStream sees more messages
+// in thread state than incoming, triggers the regeneration path, and
+// getCheckpointByMessage fails because the new message ID doesn't exist in
+// any checkpoint.
+//
+// The fix: catch the error, fetch the thread's existing state messages, merge
+// them into the incoming messages so the count passes the regeneration check,
+// and retry. langGraphDefaultMergeState deduplicates by ID, so only the
+// genuinely new message is added to the thread.
+
+// Get the AG-UI LangGraphAgent prototype (where runAgentStream is defined)
+// Prototype chain: defaultAgent → LangGraphAgent$1 → LangGraphAgent → AbstractAgent
+const aguiLangGraphProto = Object.getPrototypeOf(
+  Object.getPrototypeOf(defaultAgent)
+);
+const origRunAgentStream = aguiLangGraphProto.runAgentStream as (
+  e: unknown,
+  t: unknown
+) => Promise<void>;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+aguiLangGraphProto.runAgentStream = async function (
+  this: any,
+  e: any,
+  t: any
+): Promise<void> {
+  try {
+    return await origRunAgentStream.call(this, e, t);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === "Message not found") {
+      console.warn(
+        "[SmartCyto] 'Message not found' in checkpoint — " +
+          "frontend sent messages without full history. " +
+          "Falling back to fresh run by merging state messages."
+      );
+      const threadId = e?.threadId as string | undefined;
+      if (threadId) {
+        try {
+          const state = await this.client.threads.getState(threadId);
+          const stateMsgs = state?.values?.messages ?? [];
+
+          // Convert LangChain-format state messages to AG-UI format
+          const aguiMsgs = stateMsgs
+            .filter((m: Record<string, unknown>) => m.type !== "system")
+            .map(langChainToAGUIMessage);
+
+          // Only add messages that aren't already in the input
+          const incomingMsgs: Array<{ id: string }> = e?.messages || [];
+          const existingIds = new Set(incomingMsgs.map((m: { id: string }) => m.id));
+          const newMsgs = aguiMsgs.filter(
+            (m: Record<string, unknown>) => !existingIds.has(m.id as string)
+          );
+
+          if (newMsgs.length > 0) {
+            console.warn(
+              `[SmartCyto] Adding ${newMsgs.length} state messages to input to prevent regeneration path`
+            );
+            return await origRunAgentStream.call(
+              this,
+              {
+                ...e,
+                messages: [...incomingMsgs, ...newMsgs],
+              },
+              t
+            );
+          }
+        } catch (stateErr) {
+          console.warn(
+            "[SmartCyto] Failed to fetch thread state for fallback:",
+            stateErr
+          );
+        }
+      }
+    }
+    throw err;
+  }
+};
 
 const runtime = new CopilotRuntime({
   agents: { default: defaultAgent },

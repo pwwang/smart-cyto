@@ -69,7 +69,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
             if task.get("status") != "running":
                 continue
             try:
-                run = client.runs.get(
+                run = await client.runs.get(
                     thread_id=task["thread_id"], run_id=task["run_id"]
                 )
                 new_status = run["status"]
