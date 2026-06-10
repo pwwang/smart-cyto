@@ -159,8 +159,16 @@ export async function GET(req: NextRequest) {
       }
 
       const threads = await res.json();
-      // Response is an array of threads
-      const sessions = (Array.isArray(threads) ? threads : []).map(threadToSession);
+      // Response is an array of threads.
+      // Filter out subagent threads (graph_id != "sample_agent") but keep
+      // threads without any graph_id (empty threads, pre-first-run).
+      const sessions = (Array.isArray(threads) ? threads : [])
+        .filter((t: Record<string, unknown>) => {
+          const metadata = (t.metadata as Record<string, unknown>) || {};
+          const graphId = metadata.graph_id;
+          return !graphId || graphId === "sample_agent";
+        })
+        .map(threadToSession);
 
       return NextResponse.json(sessions);
     }
