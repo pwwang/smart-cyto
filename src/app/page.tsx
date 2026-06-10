@@ -41,9 +41,12 @@ export default function HomePage() {
           `/api/sessions/${currentSessionId}/state`
         );
         if (!res.ok || cancelled) return;
-        const { messages } = await res.json();
+        const { messages, async_tasks } = await res.json();
         if (!cancelled && messages.length > 0) {
           agent.setMessages(messages);
+        }
+        if (!cancelled && async_tasks && Object.keys(async_tasks).length > 0) {
+          agent.setState({ ...agent.state, async_tasks });
         }
       } catch (err) {
         console.warn("Failed to load thread history:", err);

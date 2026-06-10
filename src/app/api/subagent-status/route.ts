@@ -18,15 +18,24 @@ export async function POST(req: Request) {
     await Promise.all(
       tasks.map(async ({ task_id, thread_id, run_id }) => {
         try {
-          const res = await fetch(
-            `${AGENT_URL}/threads/${thread_id}/runs/${run_id}`,
-          );
+          const url = `${AGENT_URL}/threads/${thread_id}/runs/${run_id}`;
+          const res = await fetch(url);
           if (res.ok) {
             const run = await res.json();
-            statuses[task_id] = run.status ?? run["status"];
+            const s = run.status;
+            if (s) {
+              statuses[task_id] = s;
+            }
+          } else {
+            console.warn(
+              `subagent-status: GET ${url} returned ${res.status} ${res.statusText}`
+            );
           }
-        } catch {
-          // keep stale status on network error
+        } catch (err) {
+          console.warn(
+            `subagent-status: GET failed for task ${task_id}:`,
+            err
+          );
         }
       }),
     );

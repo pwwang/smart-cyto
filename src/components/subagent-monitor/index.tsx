@@ -34,6 +34,8 @@ function statusColor(status: string): string {
       return "bg-green-500";
     case "error":
       return "bg-red-500";
+    case "pending":
+      return "bg-blue-400";
     default:
       return "bg-gray-400";
   }
@@ -41,6 +43,8 @@ function statusColor(status: string): string {
 
 function statusLabel(status: string): string {
   switch (status) {
+    case "pending":
+      return "Pending";
     case "running":
       return "Running";
     case "success":
@@ -55,7 +59,7 @@ function statusLabel(status: string): string {
 }
 
 function isTerminal(status: string): boolean {
-  return status !== "running";
+  return status !== "running" && status !== "pending";
 }
 
 interface SubAgentMonitorProps {
@@ -99,7 +103,12 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
 
   const runningTasks = tasks.filter(([, t]) => !isTerminal(t.status));
 
-  // Poll for status updates while any task is running
+  // Keep a ref to the latest non-terminal tasks so the poll interval always
+  // sends current data, avoiding stale closures when tasks change.
+  const runningTasksRef = useRef(runningTasks);
+  runningTasksRef.current = runningTasks;
+
+  // Poll for status updates while any task is non-terminal
   useEffect(() => {
     if (runningTasks.length === 0) {
       if (pollRef.current) {
@@ -110,11 +119,14 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     }
 
     const poll = async () => {
+      const current = runningTasksRef.current;
+      if (current.length === 0) return;
+
       try {
         const res = await fetch("/api/subagent-status", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tasks: runningTasks.map(([id, t]) => ({
+          body: JSON.stringify({ tasks: current.map(([id, t]) => ({
             task_id: id,
             thread_id: t.thread_id,
             run_id: t.run_id,
@@ -125,12 +137,18 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
           if (statuses && Object.keys(statuses).length > 0) {
             setPolledStatuses((prev) => ({ ...prev, ...statuses }));
           }
+        } else {
+          console.warn(
+            `SubAgentMonitor poll returned ${res.status} ${res.statusText}`
+          );
         }
-      } catch {
-        // keep stale on error
+      } catch (err) {
+        console.warn("SubAgentMonitor poll failed:", err);
       }
     };
 
+    // Poll immediately on first detection, then every POLL_INTERVAL
+    poll();
     pollRef.current = setInterval(poll, POLL_INTERVAL);
     return () => {
       if (pollRef.current) {
