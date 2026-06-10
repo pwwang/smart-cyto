@@ -10,5 +10,8 @@
   "env": "../.env",
   "checkpointer": {
     "path": "./src/sqlite_checkpointer.py:create_checkpointer"
+  },
+  "http": {
+    "app": "./src/session_server.py:app"
   }
 }
