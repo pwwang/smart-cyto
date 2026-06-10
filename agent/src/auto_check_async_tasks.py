@@ -4,19 +4,18 @@ Updates state["async_tasks"] with live statuses from the LangGraph server so the
 frontend always sees current subagent status without manual LLM intervention.
 """
 
-import os
 from datetime import datetime, timezone
 
 from langchain.agents.middleware.types import AgentMiddleware
 from langgraph_sdk import get_client, get_sync_client
 
+from src.config import AGENT_URL
+
 
 class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
     def __init__(self, deployment_url: str | None = None):
         super().__init__()
-        self.deployment_url = deployment_url or os.environ.get(
-            "AGENT_URL"
-        ) or os.environ.get("LANGGRAPH_DEPLOYMENT_URL") or "http://localhost:8123"
+        self.deployment_url = AGENT_URL
         self._async_client = None
         self._sync_client = None
 

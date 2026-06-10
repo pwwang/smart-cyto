@@ -75,7 +75,7 @@ The frontend catalog is registered in `layout.tsx` and defined across two files:
 
 ### Subagents (`agent/src/subagents/demo.py`)
 
-Uses `deepagents.AsyncSubAgent` to define a demo subagent with a `utc_now` tool. The subagent has its own graph (`demo_subagent`) registered in `langgraph.json` alongside the main `sample_agent`. The main agent references it via `subagents=[demo_subagent]` in `create_deep_agent`.
+Uses `deepagents.AsyncSubAgent` to define a demo subagent with a `utc_now` tool. The subagent has its own graph (`demo_subagent`) registered in `langgraph.json` alongside the main `main_agent`. The main agent references it via `subagents=[demo_subagent]` in `create_deep_agent`.
 
 ### Frontend layout
 
