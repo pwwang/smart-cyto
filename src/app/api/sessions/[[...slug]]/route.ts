@@ -110,11 +110,12 @@ export async function GET(req: NextRequest) {
         }
         const state = await stateRes.json();
         const rawMessages = state?.values?.messages ?? [];
+        const asyncTasks = state?.values?.async_tasks ?? {};
         // Convert LangChain-format messages to AG-UI format
         const messages = rawMessages
           .filter((m: Record<string, unknown>) => m.type !== "system")
           .map(langChainToAGUIMessage);
-        return NextResponse.json({ messages });
+        return NextResponse.json({ messages, async_tasks: asyncTasks });
       }
 
       // GET /api/sessions/{id} -> GET /threads/{id}

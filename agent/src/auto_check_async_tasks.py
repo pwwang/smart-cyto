@@ -39,7 +39,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
         client = self._get_sync_client()
         updated = {}
         for task_id, task in tasks.items():
-            if task.get("status") != "running":
+            if task.get("status") not in ("running", "pending"):
                 continue
             try:
                 run = client.runs.get(
@@ -66,7 +66,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
         client = self._get_async_client()
         updated = {}
         for task_id, task in tasks.items():
-            if task.get("status") != "running":
+            if task.get("status") not in ("running", "pending"):
                 continue
             try:
                 run = await client.runs.get(
