@@ -138,7 +138,7 @@ export function SessionList() {
       {hasMore && (
         <button
           onClick={() => setShowPopup(true)}
-          className="w-full cursor-pointer flex items-center gap-2 px-5 pt-1 pb-2 mb-1 text-xs text-stone-500 hover:text-stone-700 dark:hover:text-stone-300 text-left hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors rounded-md"
+          className="w-full cursor-pointer flex items-center gap-2 px-5 py-2 mb-1 text-xs text-stone-500 hover:text-stone-700 dark:hover:text-stone-300 text-left hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors rounded-md"
         >
           <Ellipsis className="w-3.5 h-3.5 shrink-0 text-stone-400 dark:text-stone-500" />
           <span className="italic">More...</span>
