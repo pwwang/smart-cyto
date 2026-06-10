@@ -162,12 +162,64 @@ export async function GET(req: NextRequest) {
       // Response is an array of threads.
       // Filter out subagent threads (graph_id != "sample_agent") but keep
       // threads without any graph_id (empty threads, pre-first-run).
-      const sessions = (Array.isArray(threads) ? threads : [])
-        .filter((t: Record<string, unknown>) => {
+      const rawThreads = (Array.isArray(threads) ? threads : []).filter(
+        (t: Record<string, unknown>) => {
           const metadata = (t.metadata as Record<string, unknown>) || {};
           const graphId = metadata.graph_id;
           return !graphId || graphId === "sample_agent";
-        })
+        }
+      );
+
+      // Filter out suggestion threads — CopilotKit's dynamic suggestion
+      // engine clones the default agent, assigns a random threadId, and
+      // runs the agent to generate suggestions. This creates phantom
+      // threads on the LangGraph server with graph_id === "sample_agent".
+      // Detect them by checking the first human message.
+      const SUGGESTION_MARKER = "Suggest what the user could say next";
+      const suggestionThreadIds = new Set<string>();
+
+      for (const thread of rawThreads) {
+        const metadata = (thread.metadata as Record<string, unknown>) || {};
+        // Only check untitled threads — real sessions get auto-titled
+        if (metadata.name) continue;
+
+        try {
+          const stateRes = await proxyToAgent(
+            `/threads/${thread.thread_id}/state`
+          );
+          if (stateRes.ok) {
+            const state = await stateRes.json();
+            const messages = (state?.values?.messages ?? []) as Array<
+              Record<string, unknown>
+            >;
+            const firstHuman = messages.find(
+              (m) =>
+                m.type === "human" && typeof m.content === "string"
+            );
+            if (
+              firstHuman &&
+              (firstHuman.content as string).startsWith(SUGGESTION_MARKER)
+            ) {
+              suggestionThreadIds.add(thread.thread_id as string);
+            }
+          }
+        } catch {
+          // Skip threads we can't check — don't hide them
+        }
+      }
+
+      // Fire-and-forget cleanup of suggestion threads from the server
+      for (const threadId of suggestionThreadIds) {
+        proxyToAgent(`/threads/${threadId}`, { method: "DELETE" }).catch(
+          () => {}
+        );
+      }
+
+      const sessions = rawThreads
+        .filter(
+          (t: Record<string, unknown>) =>
+            !suggestionThreadIds.has(t.thread_id as string)
+        )
         .map(threadToSession);
 
       return NextResponse.json(sessions);

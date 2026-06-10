@@ -1,3 +1,4 @@
-export * from "./use-example-suggestions";
+// export * from "./use-example-suggestions";
+export * from "./use-suggestions";
 export * from "./use-generative-ui-examples";
 export * from "./use-theme";

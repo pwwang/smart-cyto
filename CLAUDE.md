@@ -93,9 +93,9 @@ Call stack:
         <HomePage>                           // src/app/page.tsx
           ├─ useGenerativeUIExamples()       //   registers useComponent (charts), useHumanInTheLoop,
           │                                  //   useDefaultRenderTool (ToolReasoning), useFrontendTool (theme)
-          └─ useExampleSuggestions()         //   registers chat suggestion pills
+          └─ useSuggestions()         //   registers chat suggestion pills
 
-          └─ <ExampleLayout>                 // src/components/example-layout/index.tsx
+          └─ <SmartCytoLayout>                 // src/components/example-layout/index.tsx
                ├─ useFrontendTool("enableChatMode")  // switches mode → "chat"
 
                │  ┌── LEFT SIDEBAR (<aside> w-64)
