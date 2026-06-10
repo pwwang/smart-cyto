@@ -5,14 +5,14 @@ import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { useSessionContext } from "@/hooks/use-session-context";
-import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
+import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
 
 export default function HomePage() {
   useGenerativeUIExamples();
-  useExampleSuggestions();
+  useSuggestions();
 
   const {
     currentSessionId,
