@@ -6,9 +6,8 @@ import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
-import { useFrontendTool, useAgent } from "@copilotkit/react-core/v2";
+import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
-import { z } from "zod";
 
 export default function HomePage() {
   useGenerativeUIExamples();
@@ -17,6 +16,7 @@ export default function HomePage() {
   const {
     currentSessionId,
     isLoading,
+    sessions,
     refreshSessions,
   } = useSessionContext();
 
@@ -24,10 +24,23 @@ export default function HomePage() {
   // from the LangGraph checkpointer when switching sessions.
   // useAgent shares clones via a global cache, so this is the same agent
   // instance that CopilotChat uses internally.
-  const { agent } = useAgent({ threadId: currentSessionId ?? undefined });
+  // OnStateChanged subscription ensures agent.state triggers re-renders
+  // so we can detect the first exchange for sidebar title refresh.
+  const { agent } = useAgent({
+    threadId: currentSessionId ?? undefined,
+    updates: [UseAgentUpdate.OnStateChanged],
+  });
 
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
+  // Timers for delayed sidebar refresh after first exchange
+  const titleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  // Clear any pending title-refresh timers when switching sessions
+  useEffect(() => {
+    for (const t of titleTimersRef.current) clearTimeout(t);
+    titleTimersRef.current = [];
+  }, [currentSessionId]);
 
   useEffect(() => {
     if (!currentSessionId || !agent) return;
@@ -59,44 +72,31 @@ export default function HomePage() {
     };
   }, [currentSessionId, agent]);
 
-  // Frontend tool: agent can set the thread title
-  useFrontendTool({
-    name: "set_thread_title",
-    description:
-      "Set a short 2-5 word title for the current conversation thread. " +
-      "Call this after your first substantive response in a new conversation.",
-    parameters: z.object({
-      title: z
-        .string()
-        .describe("2-5 word title summarizing the conversation"),
-    }),
-    handler: async ({ title }, { agent }) => {
-      // Use agent.threadId (the thread this agent run is on) rather than
-      // the React state currentSessionId, in case the user switched sessions
-      // between when the run started and when the tool is called.
-      const threadId = agent.threadId;
-      if (!threadId) {
-        console.warn("set_thread_title: agent.threadId is undefined");
-        return;
-      }
-      try {
-        const res = await fetch(`/api/sessions/${threadId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: title }),
-        });
-        if (!res.ok) {
-          console.warn(
-            `set_thread_title: PATCH failed with ${res.status}`
-          );
-          return;
-        }
+  // After the first exchange completes, refresh the session list so the
+  // auto-generated title appears in the sidebar. The title middleware runs
+  // asynchronously (LLM call + thread update), so we schedule a delayed
+  // refresh to give it time to finish.
+  useEffect(() => {
+    if (!currentSessionId || !agent) return;
+    const messages = agent.state?.messages;
+    if (!messages || messages.length < 2) return;
+    // Skip if this session already has a title or pending timers
+    if (titleTimersRef.current.length > 0) return;
+    const current = sessions.find((s) => s.thread_id === currentSessionId);
+    if (current?.name) return;
+
+    // First refresh at 3s (typical LLM latency), retry at 6s
+    titleTimersRef.current = [
+      setTimeout(() => {
         refreshSessions();
-      } catch (err) {
-        console.warn("set_thread_title: network error", err);
-      }
-    },
-  });
+        titleTimersRef.current = [];
+      }, 3000),
+      setTimeout(() => {
+        refreshSessions();
+        titleTimersRef.current = [];
+      }, 6000),
+    ];
+  }, [currentSessionId, agent, agent?.state, sessions, refreshSessions]);
 
   return (
     <SmartCytoLayout
