@@ -16,7 +16,6 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph_sdk import get_client, get_sync_client
 
 _log = logging.getLogger(__name__)
 
@@ -62,31 +61,30 @@ class AutoTitleMiddleware(AgentMiddleware):
         return None
 
     def _thread_already_titled(self, thread_id: str) -> bool:
-        """Check whether the thread already has a name in its metadata."""
+        """Check whether the thread already has a name in the sessions table."""
         try:
-            client = get_sync_client(url=self.deployment_url)
-            thread = client.threads.get(thread_id)
-            metadata = (thread.get("metadata") or {}) if isinstance(thread, dict) else {}
-            return bool(metadata.get("name"))
+            from src.sqlite_checkpointer import get_session
+
+            session = get_session(thread_id)
+            return bool(session and session.get("name"))
         except Exception:
             return False
 
     async def _athread_already_titled(self, thread_id: str) -> bool:
-        """Async: check whether the thread already has a name in its metadata."""
-        try:
-            client = get_client(url=self.deployment_url)
-            thread = await client.threads.get(thread_id)
-            metadata = (thread.get("metadata") or {}) if isinstance(thread, dict) else {}
-            return bool(metadata.get("name"))
-        except Exception:
-            return False
+        """Async: check whether the thread already has a name in the sessions table."""
+        return self._thread_already_titled(thread_id)
 
     def _generate_and_update_title(
         self, user_msg: str, assistant_msg: str, thread_id: str
     ) -> None:
-        """Generate a title and update the thread metadata (sync, runs in background thread)."""
-        if self._thread_already_titled(thread_id):
-            return
+        """Generate a title and persist via the SQLite sessions table (sync)."""
+        # Ensure a session row exists (may have been created by the platform)
+        from src.sqlite_checkpointer import get_session, upsert_session
+
+        existing = get_session(thread_id)
+        if existing and existing.get("name"):
+            return  # already titled
+
         model = self._get_title_model()
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
@@ -98,18 +96,26 @@ class AutoTitleMiddleware(AgentMiddleware):
             response = model.invoke(prompt)
             title = str(response.content).strip()[:80]
             if title:
-                client = get_sync_client(url=self.deployment_url)
-                client.threads.update(thread_id, metadata={"name": title})
+                upsert_session(thread_id, name=title)
                 _log.info("Auto-title set to %r for thread %s", title, thread_id)
+            elif not existing:
+                # Ensure a record exists even without a title
+                upsert_session(thread_id)
         except Exception:
-            pass  # Best-effort: never break the agent over title failures
+            pass
 
     async def _agenerate_and_update_title(
         self, user_msg: str, assistant_msg: str, thread_id: str
     ) -> None:
-        """Generate a title and update the thread metadata (async, fire-and-forget)."""
-        if await self._athread_already_titled(thread_id):
+        """Generate a title and persist via the SQLite sessions table (async)."""
+        import asyncio
+
+        from src.sqlite_checkpointer import get_session, upsert_session
+
+        existing = await asyncio.to_thread(get_session, thread_id)
+        if existing and existing.get("name"):
             return
+
         model = self._get_title_model()
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
@@ -121,9 +127,10 @@ class AutoTitleMiddleware(AgentMiddleware):
             response = await model.ainvoke(prompt)
             title = str(response.content).strip()[:80]
             if title:
-                client = get_client(url=self.deployment_url)
-                await client.threads.update(thread_id, metadata={"name": title})
+                await asyncio.to_thread(upsert_session, thread_id, title)
                 _log.info("Auto-title set to %r for thread %s", title, thread_id)
+            elif not existing:
+                await asyncio.to_thread(upsert_session, thread_id)
         except Exception:
             pass
 
