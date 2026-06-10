@@ -177,7 +177,7 @@ export async function GET(req: NextRequest) {
             (t: Record<string, unknown>) => {
               const metadata = (t.metadata as Record<string, unknown>) || {};
               const graphId = metadata.graph_id;
-              return !graphId || graphId === "sample_agent";
+              return !graphId || graphId === "main_agent";
             }
           );
 

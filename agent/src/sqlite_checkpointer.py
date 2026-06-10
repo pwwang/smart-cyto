@@ -20,11 +20,12 @@ langgraph dev first loads the checkpointer factory.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+
+from src.config import WORKDIR
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -32,8 +33,7 @@ from pathlib import Path
 
 
 def _sessions_dir() -> Path:
-    workdir = os.environ.get("WORKING_DIRECTORY", "~/.smart-cyto")
-    return Path(workdir).expanduser() / "sessions"
+    return Path(WORKDIR) / "sessions"
 
 
 def _db_path() -> str:

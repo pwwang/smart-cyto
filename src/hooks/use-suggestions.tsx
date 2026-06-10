@@ -18,7 +18,9 @@ export const useSuggestions = () => {
   useConfigureSuggestions({
     suggestions: [
       { title: "Get started", message: "Introduce this agent" },
-      { title: "Discover dataset", message: "Discover dataset in current working directory" }
+      { title: "Discover dataset", message: "Discover dataset in current working directory" },
+      { title: "List subagents", message: "List builtin subagents" },
+      { title: "List tools", message: "List builtin tools" }
     ],
     available: "before-first-message",
   });

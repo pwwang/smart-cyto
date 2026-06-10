@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
-from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage
+from src.config import AGENT_URL, model
 
 _log = logging.getLogger(__name__)
 
@@ -25,25 +24,21 @@ class AutoTitleMiddleware(AgentMiddleware):
 
     def __init__(self, deployment_url: str | None = None):
         super().__init__()
-        self.deployment_url = (
-            deployment_url
-            or os.environ.get("AGENT_URL")
-            or os.environ.get("LANGGRAPH_DEPLOYMENT_URL")
-            or "http://localhost:8123"
-        )
+        self.deployment_url = AGENT_URL
         self._title_model = None
 
     def _get_title_model(self):
         if self._title_model is None:
-            kwargs: dict[str, Any] = {}
-            kwargs["model"] = os.environ.get("SC_LLM_MODEL", "gpt-4.1-mini")
-            if os.environ.get("SC_LLM_PROVIDER"):
-                kwargs["model_provider"] = os.environ.get("SC_LLM_PROVIDER")
-            if os.environ.get("SC_LLM_BASE_URL"):
-                kwargs["base_url"] = os.environ.get("SC_LLM_BASE_URL")
-            if os.environ.get("SC_LLM_API_KEY"):
-                kwargs["api_key"] = os.environ.get("SC_LLM_API_KEY")
-            self._title_model = init_chat_model(**kwargs)
+            # kwargs: dict[str, Any] = {}
+            # kwargs["model"] = os.environ.get("SC_LLM_MODEL", "gpt-4.1-mini")
+            # if os.environ.get("SC_LLM_PROVIDER"):
+            #     kwargs["model_provider"] = os.environ.get("SC_LLM_PROVIDER")
+            # if os.environ.get("SC_LLM_BASE_URL"):
+            #     kwargs["base_url"] = os.environ.get("SC_LLM_BASE_URL")
+            # if os.environ.get("SC_LLM_API_KEY"):
+            #     kwargs["api_key"] = os.environ.get("SC_LLM_API_KEY")
+            # self._title_model = init_chat_model(**kwargs)
+            return model
         return self._title_model
 
     @staticmethod
