@@ -8,6 +8,7 @@ import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useExampleSuggestions } from "@/hooks";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
+import { ChatLayout } from "@/components/chat-layout";
 
 export default function HomePage() {
   useGenerativeUIExamples();
@@ -111,7 +112,9 @@ export default function HomePage() {
             threadId={currentSessionId}
             attachments={{ enabled: true }}
             input={{ disclaimer: () => null, className: "pb-6" }}
-          />
+          >
+            {(props) => <ChatLayout {...props} />}
+          </CopilotChat>
         ) : !isLoading && !currentSessionId ? (
           <div className="flex items-center justify-center h-full text-stone-400 text-sm">
             Click + in the Sessions sidebar to start a new conversation
