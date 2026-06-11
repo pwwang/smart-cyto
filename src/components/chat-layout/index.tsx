@@ -40,7 +40,7 @@ export function ChatLayout({
         ref={scrollContainerRef}
         className="flex-1 min-h-0 overflow-y-auto"
       >
-        <div className="max-w-3xl mx-auto">{messageView}</div>
+        <div className="max-w-3xl mx-auto pb-2">{messageView}</div>
         <div ref={messagesEndRef} />
       </div>
 

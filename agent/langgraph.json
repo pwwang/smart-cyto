@@ -5,7 +5,7 @@
   "package_manager": "uv",
   "graphs": {
     "main_agent": "./main.py:graph",
-    "demo_subagent": "./src/subagents/demo.py:graph"
+    "discover_dataset_agent": "./src/subagents/discover_dataset.py:graph"
   },
   "env": "../.env",
   "checkpointer": {

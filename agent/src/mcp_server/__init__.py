@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.config import MCP_SERVER
 
 _log = logging.getLogger(__name__)
 
@@ -26,9 +27,14 @@ if _IS_MCP_SERVER:
     # Don't import .main here — runpy needs to exec it as __main__.
     mcp_servers: list[FastMCP] = []
 else:
-    from src.config import MCP_SERVER
     from .main import mcp as main_mcp
-    mcp_servers: list[FastMCP] = [main_mcp]
+    from .discover_dataset import mcp as dd_mcp
+    mcp_servers: list[FastMCP] = [main_mcp, dd_mcp]
+
+
+def _mount_path_to_slug(mount_path: str):
+    """Convert mount_path of an MCP server to a slug"""
+    return mount_path.lstrip('/')
 
 
 def _connection() -> dict:
@@ -43,7 +49,7 @@ def _connection() -> dict:
     if url:
         _log.info(f"[MCP] Using streamable HTTP transport: {url}")
         return {
-            f"smart-cyto-{mcp.settings.mount_path.lstrip('/')}": {
+            f"smart-cyto-{_mount_path_to_slug(mcp.settings.mount_path)}": {
                 "transport": "streamable-http",
                 "url": f"{url}{mcp.settings.mount_path}",
             }
@@ -59,10 +65,13 @@ def _connection() -> dict:
     env["__MCP_SERVER"] = "1"  # signal the subprocess to skip client init
     _log.info("[MCP] Using STDIO transport (subprocess)")
     return {
-        f"smart-cyto-{mcp.settings.mount_path.lstrip('/')}": {
+        f"smart-cyto-{_mount_path_to_slug(mcp.settings.mount_path)}": {
             "transport": "stdio",
             "command": sys.executable,
-            "args": ["-m", f"src.mcp_server.{mcp.settings.mount_path.lstrip('/')}"],
+            "args": [
+                "-m",
+                f"src.mcp_server.{_mount_path_to_slug(mcp.settings.mount_path)}",
+            ],
             "cwd": agent_dir,
             "env": env,
         } for mcp in mcp_servers

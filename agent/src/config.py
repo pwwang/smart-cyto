@@ -21,8 +21,8 @@ def find_next_available_port(start_port, host="127.0.0.1"):
 
 
 TESTING = bool(os.environ.get("SC_TESTING"))
-WORKDIR = str(Path(os.environ.get("SC_WORKING_DIRECTORY", "~/.smart-cyto")).expanduser())
-MCP_WORKDIR = str(Path(os.environ.get("SC_MCP_WORKING_DIRECTORY", "./workdir")).expanduser())
+WORKDIR = str(Path(os.environ.get("SC_WORKING_DIRECTORY", "~/.smart-cyto")).expanduser().absolute())
+MCP_WORKDIR = str(Path(os.environ.get("SC_MCP_WORKING_DIRECTORY", "./workdir")).expanduser().absolute())
 MCP_SERVER = os.environ.get("SC_MCP_SERVER", "").strip()
 AGENT_URL = os.environ.get("SC_AGENT_URL", "http://localhost:8123")
 # AGENT_PORT = find_next_available_port(11111)
