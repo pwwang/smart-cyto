@@ -1,10 +1,10 @@
 import {
   CopilotRuntime,
   createCopilotEndpoint,
-  InMemoryAgentRunner,
 } from "@copilotkit/runtime/v2";
 import { LangGraphAgent } from "@copilotkit/runtime/langgraph";
 import { handle } from "hono/vercel";
+import { AutoStopAgentRunner } from "@/lib/auto-stop-runner";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -149,13 +149,84 @@ aguiLangGraphProto.runAgentStream = async function (
         }
       }
     }
+    // Handle JSON.parse failures — the CopilotKit frontend may send
+    // messages with malformed JSON in tool call arguments. Log details
+    // and sanitize them before retrying.
+    if (
+      err instanceof SyntaxError &&
+      message.includes("JSON") &&
+      Array.isArray(e?.messages)
+    ) {
+      console.warn(
+        "[SmartCyto] JSON parse error — inspecting messages for malformed tool call arguments..."
+      );
+      for (let i = 0; i < e.messages.length; i++) {
+        const m = e.messages[i];
+        if (m.role === "assistant" && Array.isArray(m.toolCalls)) {
+          for (let j = 0; j < m.toolCalls.length; j++) {
+            const tc = m.toolCalls[j];
+            const args = tc?.function?.arguments;
+            if (typeof args === "string") {
+              try {
+                JSON.parse(args);
+              } catch {
+                console.warn(
+                  `[SmartCyto] Malformed tool call arguments at msg[${i}].toolCalls[${j}]:`,
+                  `name=${tc?.function?.name}`,
+                  `args (first 200 chars)=${args.substring(0, 200)}`
+                );
+              }
+            }
+          }
+        }
+      }
+      // Re-serialize all tool call arguments: if already a valid JSON
+      // string, use as-is; if an object, stringify; if a malformed
+      // string, stringify it as a plain string value (fallback).
+      const fixed = e.messages.map((m: Record<string, unknown>) => {
+        if (m.role !== "assistant" || !Array.isArray(m.toolCalls)) return m;
+        return {
+          ...m,
+          toolCalls: (m.toolCalls as Array<Record<string, unknown>>).map(
+            (tc: Record<string, unknown>) => {
+              const fn = (tc.function || {}) as Record<string, unknown>;
+              const args = fn.arguments;
+              let safeArgs: string;
+              if (typeof args === "string") {
+                try {
+                  JSON.parse(args); // already valid
+                  safeArgs = args;
+                } catch {
+                  // Malformed — wrap as a string value so it round-trips
+                  safeArgs = JSON.stringify(String(args));
+                }
+              } else if (args !== null && typeof args === "object") {
+                safeArgs = JSON.stringify(args);
+              } else {
+                safeArgs = JSON.stringify(String(args ?? ""));
+              }
+              return {
+                ...tc,
+                function: { ...fn, arguments: safeArgs },
+              };
+            }
+          ),
+        };
+      });
+      console.warn("[SmartCyto] Retrying with sanitized tool call arguments.");
+      return await origRunAgentStream.call(
+        this,
+        { ...e, messages: fixed },
+        t
+      );
+    }
     throw err;
   }
 };
 
 const runtime = new CopilotRuntime({
   agents: { default: defaultAgent },
-  runner: new InMemoryAgentRunner(),
+  runner: new AutoStopAgentRunner(),
   openGenerativeUI: true,
   a2ui: {
     injectA2UITool: false,

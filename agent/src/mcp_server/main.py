@@ -7,18 +7,13 @@ from __future__ import annotations
 Uses FastMCP with streamable HTTP transport. Tools are loaded by the
 agent via langchain-mcp-adapters MultiServerMCPClient.
 """
-
-from typing import TYPE_CHECKING
-from pathlib import Path
 from datetime import datetime, timezone
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server.formats import detect_format
+from src.mcp_server.utils import (
+    samples_table_path, write_samples_table, build_samples_table_preview
+)
 
-if TYPE_CHECKING:
-    import pandas as pd
-
-PREVIEW_ROWS = 10
 mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
 
 
@@ -29,121 +24,87 @@ def get_current_time() -> str:
 
 
 @mcp.tool()
-def calculate(expression: str) -> str:
-    """Evaluate a simple mathematical expression.
+def edit_sampletable(
+    session_id: str,
+    clinical_file: str | None = None,
+    group_assignments: dict[str, str] | None = None,
+) -> dict:
+    """Add clinical/meta information/columns to a session's sample table.
 
-    Supports +, -, *, /, **, and parentheses. Returns the result as a string.
+    Two modes:
+    - File mode: provide a path to a TSV/CSV with a 'Sample' column to merge.
+    - Group mode: provide a dict mapping sample names to group labels.
 
-    Args:
-        expression: A mathematical expression string, e.g. "(3 + 5) * 2"
-    """
-    allowed = set("0123456789+-*/(). e")
-    sanitized = expression.strip()
-    if not sanitized:
-        return "Error: empty expression"
-    if any(c not in allowed for c in sanitized):
-        return (
-            "Error: expression contains disallowed characters. "
-            "Only digits, +, -, *, /, **, (), spaces, and '.' are allowed."
-        )
-    try:
-        result = eval(sanitized, {"__builtins__": {}})
-        return str(result)
-    except Exception as e:
-        return f"Error evaluating expression: {e}"
-
-
-def _discover_in_dir(directory: str) -> list[dict]:
-    """Scan a directory (and its immediate subdirectories) for scRNA-seq data.
-
-    Returns a list of {sample, format, path} dicts.
-    """
-    found = []
-    seen_paths = set()
-
-    def _check(path: str):
-        result = detect_format(path)
-        if result is None:
-            return
-        reader, fmt_name = result
-        sample = reader.extract_sample_name(path)
-        found.append(
-            {"Sample": sample, "RNAData": path, "Format": fmt_name}
-        )
-        seen_paths.add(path)
-
-    root = Path(directory)
-    if not root.is_dir():
-        return found
-
-    # Check the directory itself
-    _check(str(root))
-
-    # Check immediate subdirectories and loose files
-    try:
-        for child in sorted(root.iterdir()):
-            if str(child) in seen_paths:
-                continue
-            _check(str(child))
-    except PermissionError:
-        pass
-
-    return found
-
-
-def _build_preview(df: pd.DataFrame) -> list[dict]:
-    """Return first N rows as list of dicts for display."""
-    return df.head(PREVIEW_ROWS).to_dict(orient="records")
-
-
-def _write_samples_table(df: pd.DataFrame, session_id: str) -> Path:
-    """Write the sample table to the session directory."""
-    path = samples_table_path(session_id)
-    df.to_csv(path, sep="\t", index=False)
-    return path
-
-
-@mcp.tool()
-def discover_dataset(directory: str, session_id: str) -> dict:
-    """Scan a directory for scRNA-seq datasets and build a sample table.
-
-    Walks the given directory and its immediate subdirectories to detect
-    supported scRNA-seq data formats. Writes a sample metadata TSV to the
-    session working directory.
+    At least one of clinical_file or group_assignments must be provided.
 
     Args:
-        directory: Path to the directory to scan.
-        session_id: Session identifier for isolating data.
+        session_id: Session identifier.
+        clinical_file: Path to a TSV/CSV file with clinical data.
+        group_assignments: Dict of {sample_name: group_label}.
 
     Returns:
-        Dict with preview rows, full sample list, table path, and format counts.
+        Dict with updated preview, column names, and group counts.
     """
     import pandas as pd
-    try:
-        found = _discover_in_dir(directory)
-    except Exception as e:
-        return {"error": f"Error scanning directory: {e}"}
 
-    if not found:
+    if clinical_file is None and group_assignments is None:
         return {
-            "preview": [],
-            "samples": [],
-            "sample_table_path": None,
-            "format_counts": {},
-            "message": f"No supported scRNA-seq data found in {directory}",
+            "error": "Either clinical_file or group_assignments must be provided."
         }
 
-    df = pd.DataFrame(found)
-    table_path = str(_write_samples_table(df, session_id))
+    table_path = samples_table_path(session_id)
+    if not table_path.exists():
+        return {
+            "error": f"No sample table found for session '{session_id}'. "
+            f"Run `discover_dataset_agent` to discover the dataset first."
+        }
 
-    format_counts = df["Format"].value_counts().to_dict()
+    try:
+        df = pd.read_csv(table_path, sep="\t")
+    except Exception as e:
+        return {"error": f"Error reading sample table: {e}"}
+
+    if clinical_file:
+        try:
+            if clinical_file.endswith(".csv"):
+                clinical = pd.read_csv(clinical_file)
+            else:
+                clinical = pd.read_csv(clinical_file, sep="\t")
+
+            if "Sample" not in clinical.columns:
+                return {
+                    "error": "Clinical file must have a 'Sample' column."
+                }
+
+            df = df.merge(clinical, on="Sample", how="left")
+        except Exception as e:
+            return {"error": f"Error reading clinical file: {e}"}
+
+    if group_assignments:
+        df["Group"] = df["Sample"].map(group_assignments)
+        # Count unmatched samples
+        unmatched = [
+            s
+            for s in group_assignments
+            if s not in set(df["Sample"])
+        ]
+        if unmatched:
+            return {
+                "error": f"Some samples in group_assignments not found "
+                f"in sample table: {unmatched}"
+            }
+
+    write_samples_table(df, session_id)
+
+    group_counts = None
+    if "Group" in df.columns:
+        group_counts = df["Group"].value_counts().to_dict()
 
     return {
-        "preview": _build_preview(df),
-        "samples": df["Sample"].tolist(),
-        "sample_table_path": table_path,
-        "format_counts": format_counts,
-        "message": f"Found {len(found)} dataset(s) in {directory}",
+        "preview": build_samples_table_preview(df),
+        "columns": df.columns.tolist(),
+        "group_counts": group_counts,
+        "message": "Clinical info added successfully.",
     }
 
 

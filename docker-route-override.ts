@@ -6,11 +6,11 @@
  */
 import {
   CopilotRuntime,
-  InMemoryAgentRunner,
   createCopilotEndpoint,
 } from "@copilotkit/runtime/v2";
 import { HttpAgent } from "@ag-ui/client";
 import { handle } from "hono/vercel";
+import { AutoStopAgentRunner } from "./src/lib/auto-stop-runner";
 
 const agentUrl = process.env.AGENT_URL || "http://localhost:8123";
 
@@ -20,7 +20,7 @@ const defaultAgent = new HttpAgent({
 
 const runtime = new CopilotRuntime({
   agents: { default: defaultAgent },
-  runner: new InMemoryAgentRunner(),
+  runner: new AutoStopAgentRunner(),
 });
 
 const app = createCopilotEndpoint({

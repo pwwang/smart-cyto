@@ -16,17 +16,35 @@ _FEATURES_FILES = {"features.tsv", "features.tsv.gz", "genes.tsv", "genes.tsv.gz
 
 def _has_files(directory: Path, names: set[str]) -> bool:
     """Check if directory contains any of the named files."""
-    return any((directory / name).exists() for name in names)
+    return (
+        any((directory / name).exists() for name in names)
+        or any(
+            (directory / "filtered_feature_bc_matrix" / name).exists()
+            for name in names
+        )
+        or any(
+            (directory / "outs" / "filtered_feature_bc_matrix" / name).exists()
+            for name in names
+        )
+    )
 
 
 def can_handle(path: str) -> bool:
+
     p = Path(path)
     if p.is_dir():
-        return (
+        if (
             _has_files(p, _MTX_FILES)
             and _has_files(p, _BARCODES_FILES)
             and _has_files(p, _FEATURES_FILES)
-        )
+        ):
+            return True
+
+        if _has_files(p, {"filtered_feature_bc_matrix.h5"}):
+            return _is_10x_h5(path)
+
+        return False
+
     if p.is_file() and p.suffix == ".h5":
         return _is_10x_h5(path)
     return False
