@@ -61,9 +61,9 @@ export const useGenerativeUIExamples = () => {
     "log_a2ui_event", // Internal A2UI event tracker
   ];
   useDefaultRenderTool({
-    render: ({ name, status, parameters }) => {
+    render: ({ name, status, parameters, result }) => {
       if (ignoredTools.includes(name)) return <></>;
-      return <ToolReasoning name={name} status={status} args={parameters} />;
+      return <ToolReasoning name={name} status={status} args={parameters} result={result} />;
     },
   });
 
