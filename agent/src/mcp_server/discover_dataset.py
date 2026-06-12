@@ -8,7 +8,6 @@ Uses FastMCP with streamable HTTP transport. Tools are loaded by the
 agent via langchain-mcp-adapters MultiServerMCPClient.
 """
 
-from typing import Optional
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -23,8 +22,8 @@ mcp = FastMCP(
 )
 
 
-def _discover_in_dir(directory: str) -> list[dict]:
-    """Scan a directory (and its immediate subdirectories) for scRNA-seq data.
+def _discover_in_dir(path: str) -> list[dict]:
+    """Scan a path (and its immediate subdirectories) for scRNA-seq data.
 
     Returns a list of {sample, format, path} dicts.
     """
@@ -53,48 +52,55 @@ def _discover_in_dir(directory: str) -> list[dict]:
                 except PermissionError:
                     continue
 
-    root = Path(directory)
+    root = Path(path)
     if not root.is_dir():
         return found
 
-    # Check the directory itself
+    # Check the path itself
     _check(str(root))
 
     return found
 
 
 @mcp.tool()
-def discover_dataset(session_id: str, directory: Optional[str] = None) -> dict:
-    """Scan a directory for scRNA-seq datasets and build a sample table.
+def discover_dataset(path: str | None, session_id: str = "") -> dict:
+    """Check or scan a path for scRNA-seq dataset and build a sample table.
 
-    Walks the given directory and its immediate subdirectories to detect
+    If path is a directory, walk the given directory and its subdirectories to detect
     supported scRNA-seq data formats. Writes a sample metadata TSV to the
-    working directory.
+    working directory. Otherwise check if path is a valid scRNA-seq dataset itself.
 
     Args:
-        session_id: Session identifier for isolating data.
-        directory: Path to the directory to scan. If None, environment variable
+        path: Path to check or scan. If None, environment variable
             `SC_MCP_WORKING_DIRECTORY` will be used.
 
     Returns:
-        Dict with preview rows, full sample list, table path, and format counts.
+        Dict with the path, preview rows, full sample list, table path,
+        and format counts.
     """
     import pandas as pd
 
-    directory = directory or MCP_WORKDIR
+    if not session_id:
+        return {"error": "session_id is required but was not provided."}
+
+    # In case LLM parses the wrong path
+    if path in (".", "None"):
+        path = None
+
+    path = path or MCP_WORKDIR
     try:
-        found = _discover_in_dir(directory)
+        found = _discover_in_dir(path)
     except Exception as e:
-        return {"error": f"Error scanning directory: {e}"}
+        return {"error": f"Error scanning path: {e}"}
 
     if not found:
         return {
-            "workdir": directory,
+            "workdir": path,
             "preview": [],
             "samples": [],
             "sample_table_path": None,
             "format_counts": {},
-            "message": f"No supported scRNA-seq data found in {directory}",
+            "message": f"No supported scRNA-seq data found in {path}",
         }
 
     df = pd.DataFrame(found)
@@ -103,12 +109,12 @@ def discover_dataset(session_id: str, directory: Optional[str] = None) -> dict:
     format_counts = df["Format"].value_counts().to_dict()
 
     return {
-        "workdir": directory,
+        "workdir": path,
         "preview": build_samples_table_preview(df),
         "samples": df["Sample"].tolist(),
         "sample_table_path": table_path,
         "format_counts": format_counts,
-        "message": f"Found {len(found)} dataset(s) in {directory}",
+        "message": f"Found {len(found)} dataset(s) in {path}",
     }
 
 

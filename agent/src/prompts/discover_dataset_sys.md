@@ -15,5 +15,5 @@ with a give path.
 - Do **NOT** use other tools, including `ls`, `grep`, `glob`, `read_file`, etc.
 - When a path is explicitly mentioned, PASS it to `discover_dataset`
 - Report the input path (key: `workdir` in the output json)
-- When no dataset is discovered, also ask user to provide a different directory
+- When no dataset is discovered, also ask user to provide a different path
 - Whether the dataset is found or not, report as-is. Do NOT use other tools

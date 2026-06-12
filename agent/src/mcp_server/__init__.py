@@ -13,9 +13,43 @@ import logging
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from src.config import MCP_SERVER
 
 _log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# MCP tool interceptor — injects session_id from the LangGraph thread_id
+# ---------------------------------------------------------------------------
+
+
+async def _inject_session_id(
+    request: MCPToolCallRequest,
+    handler,
+) -> str:
+    """Inject ``session_id`` from the LangGraph runtime's thread_id.
+
+    The thread_id originates from ``RunnableConfig.configurable.thread_id``
+    and is exposed via ``runtime.execution_info.thread_id``.  This interceptor
+    ensures every MCP tool call receives the correct session identifier
+    without the LLM needing to know or provide it.
+    """
+    thread_id = ""
+    runtime = getattr(request, "runtime", None)
+    if runtime is not None:
+        exec_info = getattr(runtime, "execution_info", None)
+        if exec_info is not None:
+            thread_id = getattr(exec_info, "thread_id", "") or ""
+
+    modified = request.override(
+        args={**request.args, "session_id": thread_id}
+    )
+    _log.info(
+        f"Tool call ({modified.server_name}): {modified.name}, "
+        f"Arguments: {modified.args}"
+    )
+    return await handler(modified)
+
 
 # True when this module is imported inside the MCP server subprocess.
 # The subprocess env includes __MCP_SERVER=1 set by _connection() below.
@@ -86,7 +120,10 @@ def _get_client():
     global _client
     if _client is None and not _IS_MCP_SERVER:
         from langchain_mcp_adapters.client import MultiServerMCPClient
-        _client = MultiServerMCPClient(_connection())
+        _client = MultiServerMCPClient(
+            _connection(),
+            tool_interceptors=[_inject_session_id],
+        )
     return _client
 
 
