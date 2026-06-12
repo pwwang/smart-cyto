@@ -20,9 +20,27 @@ def find_next_available_port(start_port, host="127.0.0.1"):
                 port += 1
 
 
+def resolve_workdir(workdir: str) -> str:
+    """Resolve the workdir path.
+
+    When running the agent, the script make us get into the "agent/" source directory,
+    but the command is executed in the parent. We need to correct this.
+    """
+    path = Path(workdir).expanduser()
+    if path.is_absolute():
+        return str(path)
+
+    cwd = Path(os.getcwd()).resolve()
+    agent_dir = Path(__file__).parent.parent.resolve()
+    if cwd == agent_dir:
+        path = cwd.parent.joinpath(path).resolve()
+    return str(path)
+
+
 TESTING = bool(os.environ.get("SC_TESTING"))
-WORKDIR = str(Path(os.environ.get("SC_WORKING_DIRECTORY", "~/.smart-cyto")).expanduser().absolute())
-MCP_WORKDIR = str(Path(os.environ.get("SC_MCP_WORKING_DIRECTORY", "./workdir")).expanduser().absolute())
+
+WORKDIR = resolve_workdir(os.environ.get("SC_WORKING_DIRECTORY", "~/.smart-cyto"))
+MCP_WORKDIR = resolve_workdir(os.environ.get("SC_MCP_WORKING_DIRECTORY", "./workdir"))
 MCP_SERVER = os.environ.get("SC_MCP_SERVER", "").strip()
 AGENT_URL = os.environ.get("SC_AGENT_URL", "http://localhost:8123")
 # AGENT_PORT = find_next_available_port(11111)
