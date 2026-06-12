@@ -25,9 +25,9 @@ def get_current_time() -> str:
 
 @mcp.tool()
 def edit_sampletable(
-    session_id: str,
     clinical_file: str | None = None,
     group_assignments: dict[str, str] | None = None,
+    session_id: str = "",
 ) -> dict:
     """Add clinical/meta information/columns to a session's sample table.
 
@@ -38,7 +38,6 @@ def edit_sampletable(
     At least one of clinical_file or group_assignments must be provided.
 
     Args:
-        session_id: Session identifier.
         clinical_file: Path to a TSV/CSV file with clinical data.
         group_assignments: Dict of {sample_name: group_label}.
 
@@ -46,6 +45,9 @@ def edit_sampletable(
         Dict with updated preview, column names, and group counts.
     """
     import pandas as pd
+
+    if not session_id:
+        return {"error": "session_id is required but was not provided."}
 
     if clinical_file is None and group_assignments is None:
         return {
