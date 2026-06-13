@@ -1,13 +1,26 @@
 from __future__ import annotations
-"""Shared utilities: gzip handling, session directory management."""
 
-from typing import TYPE_CHECKING
+"""Shared utilities: gzip handling, session directory management, R daemon IPC."""
+
+import base64
+import json
+import os
+import sqlite3
+import asyncio
+import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
 from src.config import MCP_WORKDIR
+
 if TYPE_CHECKING:
     import pandas as pd
 
 PREVIEW_ROWS = 10
+
+# ---------------------------------------------------------------------------
+# Session directory helpers
+# ---------------------------------------------------------------------------
 
 
 def workdir(session_id: str) -> Path:
@@ -32,3 +45,226 @@ def write_samples_table(df: pd.DataFrame, session_id: str) -> Path:
 def build_samples_table_preview(df: pd.DataFrame) -> list[dict]:
     """Return first N rows as list of dicts for display."""
     return df.head(PREVIEW_ROWS).to_dict(orient="records")
+
+
+# ---------------------------------------------------------------------------
+# R daemon IPC (SQLite-backed)
+# ---------------------------------------------------------------------------
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    function TEXT NOT NULL,
+    args TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS daemon_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+# Maximum seconds a daemon heartbeat can be stale before we consider it dead.
+_HEARTBEAT_STALE_SECONDS = 30
+
+# How long to wait between polling the DB for call completion.
+_POLL_INTERVAL_SECONDS = 1
+
+# Maximum time to wait for an R call to complete before raising TimeoutError.
+_CALL_TIMEOUT_SECONDS = 300
+
+
+def _init_db(db_path: str) -> sqlite3.Connection:
+    """Open a SQLite connection, ensure schema exists, and set PRAGMAs."""
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(_SCHEMA_SQL)
+    conn.commit()
+    return conn
+
+
+def _daemon_alive(conn: sqlite3.Connection) -> bool:
+    """Return True if the R daemon has a recent heartbeat and a live PID."""
+    row = conn.execute(
+        "SELECT value FROM daemon_state WHERE key = 'heartbeat'"
+    ).fetchone()
+    if row is None:
+        return False
+
+    try:
+        last_hb = float(row[0])
+    except (ValueError, TypeError):
+        return False
+
+    if time.time() - last_hb > _HEARTBEAT_STALE_SECONDS:
+        return False
+
+    # Double-check PID is still a running process
+    pid_row = conn.execute(
+        "SELECT value FROM daemon_state WHERE key = 'pid'"
+    ).fetchone()
+    if pid_row is None:
+        return False
+    try:
+        os.kill(int(pid_row[0]), 0)
+    except (OSError, ValueError):
+        return False
+
+    return True
+
+
+async def _launch_daemon(
+    db_path: str,
+    rscript: str = "Rscript",
+    stop_after: int | None = None,
+) -> asyncio.subprocess.Process:
+    """Spawn the R daemon as a subprocess.
+
+    Returns the subprocess handle (caller should not wait on it — the daemon
+    runs until idle timeout).
+    """
+    daemon_r = Path(__file__).parent / "daemon.R"
+    cmd: list[str] = [rscript, str(daemon_r), db_path]
+    if stop_after is not None:
+        cmd.append(f"--stop-after={stop_after}")
+
+    return await asyncio.create_subprocess_exec(*cmd)
+
+
+async def call_rfunction(
+    rfunction: str,
+    args: dict,
+    tag: str,
+    setup: str = "",
+    force_setup: bool = False,
+    rscript: str = "Rscript",
+    session_id: str = "",
+    *,
+    _stop_after: int | None = None,
+    _poll_interval: float = _POLL_INTERVAL_SECONDS,
+    _timeout: float = _CALL_TIMEOUT_SECONDS,
+):
+    """Run a named R function via the SQLite-backed R daemon.
+
+    Parameters
+    ----------
+    rfunction:
+        Name of the R function (must be registered in daemon.R's function registry,
+        or injected into .GlobalEnv via a prior ``.setup`` call).
+    args:
+        Keyword arguments forwarded to the R function as a named list.
+    tag:
+        Names the SQLite database (``{tag}.db``) under the session workdir.
+        Multiple callers sharing the same tag share the same daemon process.
+    setup:
+        Optional R code to evaluate in .GlobalEnv before the target function
+        runs.  Enqueued as a ``.setup`` call when the daemon is first launched
+        (or when *force_setup* is True).
+    force_setup:
+        If True, re-run *setup* even if the daemon is already alive.
+    rscript:
+        Path or name of the Rscript executable.
+    session_id:
+        Used to derive the session working directory.
+
+    Returns
+    -------
+    The JSON-decoded return value of the R function, or None if the function
+    returned nothing.
+
+    Raises
+    ------
+    RuntimeError
+        If the R function raises an error.
+    TimeoutError
+        If the call does not complete within *_timeout* seconds (default 5 min).
+    """
+    wdir = workdir(session_id)
+    db_path = str(wdir / f"{tag}.db")
+
+    conn = _init_db(db_path)
+
+    try:
+        alive = _daemon_alive(conn)
+
+        # Enqueue setup if the daemon is freshly launched or forced.
+        if (not alive or force_setup) and setup:
+            conn.execute(
+                "INSERT INTO calls (function, args, status) VALUES (?, ?, 'pending')",
+                (".setup", json.dumps({"code": setup})),
+            )
+            conn.commit()
+
+        # Launch daemon if needed.
+        if not alive:
+            await _launch_daemon(db_path, rscript=rscript, stop_after=_stop_after)
+            # Give the daemon a moment to write its PID and heartbeat.
+            await asyncio.sleep(0.5)
+
+        # Enqueue the actual call.
+        conn.execute(
+            "INSERT INTO calls (function, args, status) VALUES (?, ?, 'pending')",
+            (rfunction, json.dumps(args)),
+        )
+        conn.commit()
+        call_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        # Poll for completion.
+        deadline = time.monotonic() + _timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"R call '{rfunction}' (id={call_id}) timed out "
+                    f"after {_timeout:.0f}s"
+                )
+
+            row = conn.execute(
+                "SELECT status, error, result FROM calls WHERE id = ?",
+                (call_id,),
+            ).fetchone()
+
+            if row is None:
+                raise RuntimeError(
+                    f"Call id={call_id} disappeared from the database"
+                )
+
+            status, error, result = row
+
+            if status == "done":
+                if not result:
+                    return None
+                # plot:// paths are file paths, not JSON
+                if result.startswith("plot://"):
+                    plot_path = result[len("plot://"):]
+                    with open(plot_path, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode("ascii")
+                    return f"data:image/png;base64,{b64}"
+                return json.loads(result)
+            elif status == "error":
+                raise RuntimeError(error or "Unknown R error")
+
+            # If the daemon died while our call is still pending/running,
+            # mark it as error and raise.  Don't relaunch here — the next
+            # call_rfunction invocation will handle that and re-run setup.
+            if not _daemon_alive(conn):
+                conn.execute(
+                    "UPDATE calls SET status = 'error',"
+                    " finished_at = datetime('now'),"
+                    " error = ? WHERE id = ?",
+                    ("R daemon died unexpectedly", call_id),
+                )
+                conn.commit()
+                raise RuntimeError("R daemon died unexpectedly")
+
+            await asyncio.sleep(min(_poll_interval, remaining))
+
+    finally:
+        conn.close()

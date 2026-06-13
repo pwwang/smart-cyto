@@ -1,0 +1,310 @@
+# daemon.R — SQLite-backed R function dispatcher
+#
+# Launched as: Rscript daemon.R <db_path> [--stop-after=N]
+# The Python side (utils.py) writes function calls as rows in the `calls` table.
+# This daemon polls the DB, claims pending calls atomically, executes them,
+# and writes back results.  Both sides use SQLite WAL mode so concurrent
+# readers and a single writer coexist without corruption.
+#
+# Dependencies: DBI, RSQLite, jsonlite
+
+library(DBI)
+library(RSQLite)
+
+# ---------------------------------------------------------------------------
+# CLI arguments
+# ---------------------------------------------------------------------------
+.args <- commandArgs(trailingOnly = TRUE)
+if (length(.args) < 1L) {
+    stop("Usage: Rscript daemon.R <db_path> [--stop-after=N]")
+}
+.db_path <- .args[[1L]]
+
+# Parse optional --stop-after=N
+.stop_after_default <- 3600
+.stop_after <- .stop_after_default
+if (length(.args) >= 2L && grepl("^--stop-after=", .args[[2L]])) {
+    .stop_after <- as.numeric(sub("^--stop-after=", "", .args[[2L]]))
+}
+
+stopifnot(file.exists(.db_path))
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+.log_path <- sub("\\.db$", ".log", .db_path)
+.plot_path <- sub("\\.db$", "-output", .db_path)
+.log_message <- function(level, msg) {
+    timestamp <- format(Sys.time(), "%Y-%m-%d %H:%M:%OS3")
+    cat(sprintf("[%s] [%-5s] %s\n", timestamp, level, msg),
+        file = .log_path, append = TRUE)
+}
+
+.log_message("INFO", paste("Daemon starting, pid =", Sys.getpid(),
+                           "db =", .db_path,
+                           "stop_after =", .stop_after))
+
+# ---------------------------------------------------------------------------
+# Database connection
+# ---------------------------------------------------------------------------
+conn <- dbConnect(SQLite(), .db_path)
+dbExecute(conn, "PRAGMA journal_mode=WAL")
+dbExecute(conn, "PRAGMA busy_timeout=5000")
+
+# Create schema if it doesn't exist
+dbExecute(conn, "
+    CREATE TABLE IF NOT EXISTS calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        function TEXT NOT NULL,
+        args TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        started_at TEXT,
+        finished_at TEXT,
+        error TEXT,
+        result TEXT
+    )
+")
+dbExecute(conn, "
+    CREATE TABLE IF NOT EXISTS daemon_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+")
+
+# ---------------------------------------------------------------------------
+# Heartbeat helpers
+# ---------------------------------------------------------------------------
+.heartbeat <- function() {
+    dbExecute(conn,
+        "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('heartbeat', ?)",
+        list(as.character(as.numeric(Sys.time())))
+    )
+}
+
+.register_pid <- function() {
+    dbExecute(conn,
+        "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('pid', ?)",
+        list(as.character(Sys.getpid()))
+    )
+}
+
+.cleanup <- function() {
+    dbExecute(conn, "DELETE FROM daemon_state WHERE key IN ('pid', 'heartbeat')")
+    dbDisconnect(conn)
+}
+
+#' Call a function with a list of arguments
+#'
+#' Different from `do.call`, this is a faster version, especially when there are
+#' big objects in the list.
+#'
+#' @param fn A function to call
+#' @param args A list of arguments to pass to the function
+#' @param quote Whether to quote the arguments
+#' @param envir The environment to evaluate the function in
+#' @return The result of the function call
+#' @export
+do_call <- function(fn, args, quote = FALSE, envir = parent.frame()) {
+    # source: Gmisc
+    # author: Max Gordon <max@gforge.se>
+
+    if (quote) {
+        args <- lapply(args, enquote)  # nocov
+    }
+
+    if (is.null(names(args)) ||
+        is.data.frame(args)) {
+        argn <- args
+        args <- list()
+    } else {
+        # Add all the named arguments
+        argn <- lapply(names(args)[names(args) != ""], as.name)
+        names(argn) <- names(args)[names(args) != ""]
+        # Add the unnamed arguments
+        argn <- c(argn, args[names(args) == ""])
+        args <- args[names(args) != ""]
+    }
+
+    if (inherits(fn, "character")) {
+        if (is.character(fn)) {
+            fn <- strsplit(fn, "[:]{2,3}")[[1]]
+            fn <- if (length(fn) == 1) {
+                get(fn[[1]], envir = envir, mode = "function")
+            } else {
+                get(fn[[2]], envir = asNamespace(fn[[1]]), mode = "function")
+            }
+        }
+        call <- as.call(c(list(fn), argn))
+    } else if (inherits(fn, "function")) {
+        f_name <- deparse(substitute(fn))
+        call <- as.call(c(list(as.name(f_name)), argn))
+        args[[f_name]] <- fn
+    } else if (inherits(fn, "name")) {  # nocov
+        call <- as.call(c(list(fn, argn)))  # nocov
+    }
+
+    eval(call,
+        envir = args,
+        enclos = envir
+    )
+}
+
+# ---------------------------------------------------------------------------
+# Function registry
+# ---------------------------------------------------------------------------
+# Add new callable functions here.  Each must accept named arguments as a
+# list (the JSON `args` dict from Python is decoded to an R list by jsonlite).
+.setup <- function(code) {
+    eval(parse(text = code), envir = .GlobalEnv)
+    invisible(NULL)
+}
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+.register_pid()
+.heartbeat()
+
+.tic <- 0  # idle-start timestamp; 0 means "not idling"
+
+while (TRUE) {
+    .heartbeat()
+
+    # Atomically claim the next pending call
+    claimed <- FALSE
+    call_id <- NULL
+    fn_name <- NULL
+    fn_args <- NULL
+
+    tryCatch({
+        dbExecute(conn, "BEGIN IMMEDIATE")
+        row <- dbGetQuery(conn,
+            "SELECT id, function, args FROM calls WHERE status = 'pending' ORDER BY id LIMIT 1"
+        )
+        if (nrow(row) > 0L) {
+            call_id <- row$id[[1L]]
+            fn_name <- row[["function"]][[1L]]
+            fn_args <- row[["args"]][[1L]]
+            dbExecute(conn,
+                "UPDATE calls SET status = 'running', started_at = datetime('now') WHERE id = ?",
+                list(call_id)
+            )
+            claimed <- TRUE
+        }
+        dbExecute(conn, "COMMIT")
+    }, error = function(e) {
+        .log_message("WARN", paste("BEGIN IMMEDIATE failed:", conditionMessage(e)))
+        try(dbExecute(conn, "ROLLBACK"), silent = TRUE)
+    })
+
+    if (claimed) {
+        .tic <- 0  # reset idle timer — we have work
+        .log_message("INFO", sprintf("Call #%d: %s", call_id, fn_name))
+
+        # Parse args JSON
+        parsed_args <- tryCatch(
+            jsonlite::fromJSON(fn_args, simplifyVector = FALSE),
+            error = function(e) list()
+        )
+        if (is.null(parsed_args)) parsed_args <- list()
+        for (key in names(parsed_args)) {
+            val <- parsed_args[[key]]
+            if (is.character(val) && length(val) == 1 && startsWith(val, "r:")) {
+                parsed_args[[key]] <- eval(parse(text = substring(val, 3)))
+            }
+        }
+
+        # Look up the function
+        fn <- tryCatch(
+            get(fn_name, mode = "function"),
+            error = function(e) {
+                .log_message("ERROR", paste("Unknown function:", fn_name))
+                dbExecute(conn,
+                    paste0("UPDATE calls SET status = 'error',",
+                           " finished_at = datetime('now'),",
+                           " error = ? WHERE id = ?"),
+                    list(paste("Unknown function:", fn_name), call_id)
+                )
+                NULL
+            }
+        )
+
+        if (!is.null(fn)) {
+            # Execute — wrap everything (including JSON serialization) so
+            # a non-serializable return value (e.g. ggplot) doesn't crash the daemon.
+            .log_message("DEBUG", sprintf("Call #%d: executing", call_id))
+            outcome <- tryCatch({
+                result <- do_call(fn, parsed_args)
+
+                # Serialize to JSON.  NULL needs special handling because
+                # jsonlite::toJSON(NULL) produces "{}", not "null".
+                result_json <- if (is.null(result)) {
+                    "null"
+                } else {
+                    tryCatch(
+                        jsonlite::toJSON(result, auto_unbox = TRUE, null = "null"),
+                        error = function(e) NULL
+                    )
+                }
+
+                if (!is.null(result_json)) {
+                    list(status = "done", result = result_json, error = NULL)
+                } else {
+                    # JSON serialization failed — assume a plot object
+                    .log_message("DEBUG", sprintf(
+                        "Call #%d: toJSON failed, trying plot fallback", call_id))
+                    dir.create(.plot_path, showWarnings = FALSE, recursive = TRUE)
+                    plotfile <- file.path(.plot_path, paste0(call_id, ".png"))
+                    res <- 70
+                    width <- if (is.null(attr(result, "width"))) 10
+                             else attr(result, "width")
+                    height <- if (is.null(attr(result, "height"))) 8
+                              else attr(result, "height")
+                    png(plotfile, res = res, width = width * res, height = height * res)
+                    print(result)
+                    dev.off()
+                    list(status = "done",
+                         result = paste0("plot://", plotfile),
+                         error = NULL)
+                }
+            }, error = function(e) {
+                list(status = "error", result = NULL, error = conditionMessage(e))
+            })
+
+            if (outcome$status == "error") {
+                .log_message("ERROR", sprintf("Call #%d: %s", call_id, outcome$error))
+                dbExecute(conn,
+                    paste0("UPDATE calls SET status = 'error',",
+                           " finished_at = datetime('now'),",
+                           " error = ? WHERE id = ?"),
+                    list(outcome$error, call_id)
+                )
+            } else {
+                .log_message("INFO", sprintf("Call #%d: done", call_id))
+                dbExecute(conn,
+                    paste0("UPDATE calls SET status = 'done',",
+                           " finished_at = datetime('now'),",
+                           " result = ? WHERE id = ?"),
+                    list(outcome$result, call_id)
+                )
+            }
+        }
+    } else {
+        # No pending calls — start or continue idling
+        if (.tic == 0) {
+            .tic <- as.numeric(Sys.time())
+            .log_message("INFO", "Idle — no pending calls")
+        }
+    }
+
+    # Idle timeout
+    if (.tic > 0 && (as.numeric(Sys.time()) - .tic) >= .stop_after) {
+        .log_message("INFO", paste("Shutting down — idle for", .stop_after, "seconds"))
+        break
+    }
+
+    Sys.sleep(1)
+}
+
+.cleanup()
