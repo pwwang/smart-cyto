@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-import sqlite3
+import aiosqlite
 import asyncio
 import time
 from pathlib import Path
@@ -81,21 +81,22 @@ _POLL_INTERVAL_SECONDS = 1
 _CALL_TIMEOUT_SECONDS = 300
 
 
-def _init_db(db_path: str) -> sqlite3.Connection:
+async def _init_db(db_path: str) -> aiosqlite.Connection:
     """Open a SQLite connection, ensure schema exists, and set PRAGMAs."""
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(_SCHEMA_SQL)
-    conn.commit()
+    conn = await aiosqlite.connect(db_path)
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    await conn.executescript(_SCHEMA_SQL)
+    await conn.commit()
     return conn
 
 
-def _daemon_alive(conn: sqlite3.Connection) -> bool:
+async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
     """Return True if the R daemon has a recent heartbeat and a live PID."""
-    row = conn.execute(
+    cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'heartbeat'"
-    ).fetchone()
+    )
+    row = await cursor.fetchone()
     if row is None:
         return False
 
@@ -108,9 +109,10 @@ def _daemon_alive(conn: sqlite3.Connection) -> bool:
         return False
 
     # Double-check PID is still a running process
-    pid_row = conn.execute(
+    cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'pid'"
-    ).fetchone()
+    )
+    pid_row = await cursor.fetchone()
     if pid_row is None:
         return False
     try:
@@ -190,18 +192,18 @@ async def call_rfunction(
     wdir = await workdir(session_id)
     db_path = str(wdir / f"{tag}.db")
 
-    conn = _init_db(db_path)
+    conn = await _init_db(db_path)
 
     try:
-        alive = _daemon_alive(conn)
+        alive = await _daemon_alive(conn)
 
         # Enqueue setup if the daemon is freshly launched or forced.
         if (not alive or force_setup) and setup:
-            conn.execute(
+            await conn.execute(
                 "INSERT INTO calls (function, args, status) VALUES (?, ?, 'pending')",
                 (".setup", json.dumps({"code": setup})),
             )
-            conn.commit()
+            await conn.commit()
 
         # Launch daemon if needed.
         if not alive:
@@ -210,12 +212,12 @@ async def call_rfunction(
             await asyncio.sleep(0.5)
 
         # Enqueue the actual call.
-        conn.execute(
+        cursor = await conn.execute(
             "INSERT INTO calls (function, args, status) VALUES (?, ?, 'pending')",
             (rfunction, json.dumps(args)),
         )
-        conn.commit()
-        call_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        await conn.commit()
+        call_id = cursor.lastrowid
 
         # Poll for completion.
         deadline = time.monotonic() + _timeout
@@ -227,10 +229,11 @@ async def call_rfunction(
                     f"after {_timeout:.0f}s"
                 )
 
-            row = conn.execute(
+            cursor = await conn.execute(
                 "SELECT status, error, result FROM calls WHERE id = ?",
                 (call_id,),
-            ).fetchone()
+            )
+            row = await cursor.fetchone()
 
             if row is None:
                 raise RuntimeError(
@@ -255,17 +258,17 @@ async def call_rfunction(
             # If the daemon died while our call is still pending/running,
             # mark it as error and raise.  Don't relaunch here — the next
             # call_rfunction invocation will handle that and re-run setup.
-            if not _daemon_alive(conn):
-                conn.execute(
+            if not await _daemon_alive(conn):
+                await conn.execute(
                     "UPDATE calls SET status = 'error',"
                     " finished_at = datetime('now'),"
                     " error = ? WHERE id = ?",
                     ("R daemon died unexpectedly", call_id),
                 )
-                conn.commit()
+                await conn.commit()
                 raise RuntimeError("R daemon died unexpectedly")
 
             await asyncio.sleep(min(_poll_interval, remaining))
 
     finally:
-        conn.close()
+        await conn.close()
