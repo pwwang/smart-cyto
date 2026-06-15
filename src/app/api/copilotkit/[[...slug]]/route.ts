@@ -94,6 +94,50 @@ const origRunAgentStream = aguiLangGraphProto.runAgentStream as (
   t: unknown
 ) => Promise<void>;
 
+// Patch dispatchEvent to suppress MESSAGES_SNAPSHOT while a message or
+// tool call is in progress. Without this, the @ag-ui/langgraph adapter
+// sends MESSAGES_SNAPSHOT on every subgraph switch (e.g. entering a
+// subagent node). The client-side @ag-ui/client pipeline replaces its
+// entire in-memory message list when it receives MESSAGES_SNAPSHOT,
+// evicting any TEXT_MESSAGE_START / TOOL_CALL_START messages that were
+// not yet persisted. When the corresponding TEXT_MESSAGE_END /
+// TOOL_CALL_END events arrive, the client cannot find the message and
+// skips the onNewMessage / onNewToolCall callbacks — so CopilotKit React
+// never learns about the completed message, and the UI appears to hang.
+//
+// IMPORTANT: The CopilotKit runtime wraps LangGraphAgent in a
+// LangGraphAgent$1 subclass (see node_modules/@copilotkit/runtime/dist/
+// lib/runtime/agent-integrations/langgraph/agent.mjs) that has its OWN
+// dispatchEvent override. We must patch THAT dispatchEvent, not the one
+// on AbstractAgent.prototype — otherwise our patch is shadowed.
+//
+// Prototype chain:
+//   defaultAgent → LangGraphAgent$1.prototype → LangGraphAgent.prototype
+//   → HttpAgent.prototype → AbstractAgent.prototype
+const copilotKitAgentProto = Object.getPrototypeOf(defaultAgent);
+// LangGraphAgent$1.prototype.dispatchEvent — the one that actually runs
+const origCopilotKitDispatchEvent: (e: { type: string }) => boolean =
+  (copilotKitAgentProto as Record<string, unknown>).dispatchEvent as (
+    e: { type: string }
+  ) => boolean;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(copilotKitAgentProto as any).dispatchEvent = function (
+  this: any,
+  e: { type: string }
+): boolean {
+  if (
+    e.type === "MESSAGES_SNAPSHOT" &&
+    this.getMessageInProgress?.(this.activeRun?.id)
+  ) {
+    // MESSAGES_SNAPSHOT while a message (text or tool call) is still
+    // being streamed — suppress to avoid corrupting the client-side
+    // message list. The final snapshot at run-end will still deliver
+    // the complete state (by then messagesInProcess is cleared).
+    return true;
+  }
+  return origCopilotKitDispatchEvent.call(this, e);
+};
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 aguiLangGraphProto.runAgentStream = async function (
   this: any,
