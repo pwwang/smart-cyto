@@ -23,22 +23,23 @@ PREVIEW_ROWS = 10
 # ---------------------------------------------------------------------------
 
 
-def workdir(session_id: str) -> Path:
+async def workdir(session_id: str) -> Path:
     """Return and ensure the session working directory exists."""
     d = Path(MCP_WORKDIR) / ".smart-cyto" / session_id
-    d.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(d.mkdir, parents=True, exist_ok=True)
     return d
 
 
-def samples_table_path(session_id: str) -> Path:
+async def samples_table_path(session_id: str) -> Path:
     """Return the path to the samples.tsv for a given session."""
-    return workdir(session_id) / "samples.tsv"
+    wd = await workdir(session_id)
+    return wd / "samples.tsv"
 
 
-def write_samples_table(df: pd.DataFrame, session_id: str) -> Path:
+async def write_samples_table(df: pd.DataFrame, session_id: str) -> Path:
     """Write the sample table to the session directory."""
-    path = samples_table_path(session_id)
-    df.to_csv(path, sep="\t", index=False)
+    path = await samples_table_path(session_id)
+    await asyncio.to_thread(df.to_csv, path, sep="\t", index=False)
     return path
 
 
@@ -186,7 +187,7 @@ async def call_rfunction(
     TimeoutError
         If the call does not complete within *_timeout* seconds (default 5 min).
     """
-    wdir = workdir(session_id)
+    wdir = await workdir(session_id)
     db_path = str(wdir / f"{tag}.db")
 
     conn = _init_db(db_path)

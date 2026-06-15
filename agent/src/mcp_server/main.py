@@ -24,7 +24,7 @@ def get_current_time() -> str:
 
 
 @mcp.tool()
-def edit_sampletable(
+async def edit_sampletable(
     clinical_file: str | None = None,
     group_assignments: dict[str, str] | None = None,
     session_id: str = "",
@@ -54,7 +54,7 @@ def edit_sampletable(
             "error": "Either clinical_file or group_assignments must be provided."
         }
 
-    table_path = samples_table_path(session_id)
+    table_path = await samples_table_path(session_id)
     if not table_path.exists():
         return {
             "error": f"No sample table found for session '{session_id}'. "
@@ -96,7 +96,7 @@ def edit_sampletable(
                 f"in sample table: {unmatched}"
             }
 
-    write_samples_table(df, session_id)
+    await write_samples_table(df, session_id)
 
     group_counts = None
     if "Group" in df.columns:
