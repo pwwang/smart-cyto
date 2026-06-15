@@ -63,7 +63,7 @@ def _discover_in_dir(path: str) -> list[dict]:
 
 
 @mcp.tool()
-def discover_dataset(path: str | None, session_id: str = "") -> dict:
+async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     """Check or scan a path for scRNA-seq dataset and build a sample table.
 
     If path is a directory, walk the given directory and its subdirectories to detect
@@ -104,7 +104,7 @@ def discover_dataset(path: str | None, session_id: str = "") -> dict:
         }
 
     df = pd.DataFrame(found)
-    table_path = str(write_samples_table(df, session_id))
+    table_path = str(await write_samples_table(df, session_id))
 
     format_counts = df["Format"].value_counts().to_dict()
 
