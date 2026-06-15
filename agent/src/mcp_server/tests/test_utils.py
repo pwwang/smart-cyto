@@ -1,7 +1,7 @@
 """Tests for call_rfunction — the Python↔R SQLite bridge."""
 
 import asyncio
-import sqlite3
+import aiosqlite
 
 import pytest
 
@@ -74,12 +74,14 @@ async def test_daemon_reuse(session_id, test_tag):
     )
 
     # Read the PID from the daemon_state table.
-    db_path = str(workdir(session_id) / f"{test_tag}.db")
-    conn = sqlite3.connect(db_path)
-    pid1 = conn.execute(
+    wdir = await workdir(session_id)
+    db_path = str(wdir / f"{test_tag}.db")
+    conn = await aiosqlite.connect(db_path)
+    cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'pid'"
-    ).fetchone()[0]
-    conn.close()
+    )
+    pid1 = (await cursor.fetchone())[0]
+    await conn.close()
 
     # Second call should reuse the same daemon.
     await call_rfunction(
@@ -90,11 +92,12 @@ async def test_daemon_reuse(session_id, test_tag):
         _stop_after=_DAEMON_STOP_AFTER,
     )
 
-    conn = sqlite3.connect(db_path)
-    pid2 = conn.execute(
+    conn = await aiosqlite.connect(db_path)
+    cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'pid'"
-    ).fetchone()[0]
-    conn.close()
+    )
+    pid2 = (await cursor.fetchone())[0]
+    await conn.close()
 
     assert pid1 == pid2, f"Daemon PID changed: {pid1} -> {pid2}"
 
