@@ -2,6 +2,9 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
+import { X, ChevronRight } from "lucide-react";
+import { Spinner } from "@/components/ui/spinner";
+import { Streamdown } from "streamdown";
 
 interface AsyncTask {
   task_id: string;
@@ -12,6 +15,18 @@ interface AsyncTask {
   created_at: string;
   last_checked_at?: string;
   last_updated_at?: string;
+}
+
+interface AGUIMessage {
+  id: string;
+  role: string;
+  content: string;
+  toolCalls?: Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+  toolCallId?: string;
 }
 
 const POLL_INTERVAL = 3000;
@@ -79,6 +94,17 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     Record<string, string>
   >({});
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Popup state
+  const [selectedTask, setSelectedTask] = useState<{
+    task_id: string;
+    agent_name: string;
+    thread_id: string;
+    status: string;
+  } | null>(null);
+  const [taskMessages, setTaskMessages] = useState<AGUIMessage[] | null>(null);
+  const [loadingResult, setLoadingResult] = useState(false);
+  const [resultError, setResultError] = useState<string | null>(null);
 
   const agentTasks: Record<string, AsyncTask> =
     (agent.state?.async_tasks as Record<string, AsyncTask>) ?? {};
@@ -158,7 +184,58 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     };
   }, [runningTasks.length]);
 
+  // Close popup on Escape
+  useEffect(() => {
+    if (!selectedTask) return;
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") closePopup();
+    }
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [selectedTask]);
+
   const runningCount = tasks.filter(([, t]) => t.status === "running").length;
+
+  async function handleTaskClick(task: AsyncTask) {
+    if (!isTerminal(task.status)) return;
+
+    setSelectedTask({
+      task_id: task.task_id,
+      agent_name: task.agent_name,
+      thread_id: task.thread_id,
+      status: task.status,
+    });
+    setTaskMessages(null);
+    setResultError(null);
+    setLoadingResult(true);
+
+    try {
+      const res = await fetch("/api/subagent-result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ thread_id: task.thread_id }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setTaskMessages(data.messages ?? []);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setResultError(data.error || `Request failed (${res.status})`);
+      }
+    } catch (err) {
+      setResultError(
+        err instanceof Error ? err.message : "Failed to fetch subagent results"
+      );
+    } finally {
+      setLoadingResult(false);
+    }
+  }
+
+  function closePopup() {
+    setSelectedTask(null);
+    setTaskMessages(null);
+    setResultError(null);
+  }
 
   return (
     <div className="border-t border-[var(--border)]">
@@ -197,26 +274,120 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
               No active subagents
             </p>
           ) : (
-            tasks.map(([taskId, task]) => (
-              <div
-                key={taskId}
-                className="flex items-center gap-3 px-4 py-2 text-sm border-t border-stone-200 dark:border-stone-800"
-              >
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${statusColor(task.status)}`}
-                />
-                <span className="font-medium text-stone-700 dark:text-stone-300 truncate">
-                  {task.agent_name}
-                </span>
-                <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
-                  {statusLabel(task.status)}
-                </span>
-                <span className="ml-auto text-xs text-stone-400 dark:text-stone-500 shrink-0">
-                  {elapsed(task.created_at)}
-                </span>
-              </div>
-            ))
+            tasks.map(([taskId, task]) => {
+              const terminal = isTerminal(task.status);
+              return (
+                <div
+                  key={taskId}
+                  onClick={() => handleTaskClick(task)}
+                  className={`flex items-center gap-3 px-4 py-2 text-sm border-t border-stone-200 dark:border-stone-800 ${
+                    terminal
+                      ? "cursor-pointer hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                      : ""
+                  }`}
+                  title={
+                    terminal ? "Click to view results" : undefined
+                  }
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${statusColor(task.status)}`}
+                  />
+                  <span className="font-medium text-stone-700 dark:text-stone-300 truncate">
+                    {task.agent_name}
+                  </span>
+                  <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
+                    {statusLabel(task.status)}
+                  </span>
+                  <span className="ml-auto text-xs text-stone-400 dark:text-stone-500 shrink-0 flex items-center gap-1">
+                    {elapsed(task.created_at)}
+                    {terminal && (
+                      <ChevronRight className="w-3 h-3" />
+                    )}
+                  </span>
+                </div>
+              );
+            })
           )}
+        </div>
+      )}
+
+      {/* Results Popup */}
+      {selectedTask && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closePopup();
+          }}
+        >
+          {/* Backdrop */}
+          <div className="absolute inset-0 bg-black/40 dark:bg-black/60" />
+
+          {/* Popup card */}
+          <div className="relative w-full max-w-2xl max-h-[75vh] flex flex-col bg-white dark:bg-stone-900 rounded-xl shadow-2xl border border-stone-200 dark:border-stone-700">
+            {/* Header */}
+            <div className="flex items-center gap-3 px-4 py-3 border-b border-stone-200 dark:border-stone-700 shrink-0">
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusColor(selectedTask.status)}`}
+              />
+              <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200 truncate flex-1">
+                {selectedTask.agent_name}
+              </h3>
+              <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
+                {statusLabel(selectedTask.status)}
+              </span>
+              <button
+                onClick={closePopup}
+                className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4 text-stone-500" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto px-4 py-3 min-h-0">
+              {loadingResult ? (
+                <div className="flex items-center justify-center py-12">
+                  <Spinner size="md" />
+                </div>
+              ) : resultError ? (
+                <div className="flex items-center justify-center py-8">
+                  <p className="text-sm text-red-500 dark:text-red-400">
+                    {resultError}
+                  </p>
+                </div>
+              ) : taskMessages && taskMessages.length > 0 ? (
+                <div className="space-y-4">
+                  {taskMessages.map((msg) => (
+                    <div key={msg.id}>
+                      {msg.role === "user" && (
+                        <div className="flex justify-end">
+                          <div className="max-w-[80%] rounded-lg px-3 py-1.5 bg-stone-100 dark:bg-stone-800 text-sm text-stone-700 dark:text-stone-300">
+                            <Streamdown>{msg.content}</Streamdown>
+                          </div>
+                        </div>
+                      )}
+                      {msg.role === "assistant" && (
+                        <div className="text-sm text-stone-700 dark:text-stone-300 prose dark:prose-invert max-w-none [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_p]:text-sm [&_li]:text-sm [&_th]:text-sm [&_td]:text-sm [&_pre]:text-xs [&_code]:text-xs [&_blockquote]:text-sm">
+                          <Streamdown>{msg.content}</Streamdown>
+                        </div>
+                      )}
+                      {msg.role === "tool" && (
+                        <div className="text-xs text-stone-500 dark:text-stone-400 whitespace-pre-wrap break-words bg-stone-50 dark:bg-stone-800/50 rounded px-2 py-1 max-h-32 overflow-y-auto">
+                          {msg.content}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="flex items-center justify-center py-8">
+                  <p className="text-sm text-stone-400 dark:text-stone-500">
+                    No messages found
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
