@@ -77,6 +77,33 @@ function isTerminal(status: string): boolean {
   return status !== "running" && status !== "pending";
 }
 
+function MessageBubble({ msg }: { msg: AGUIMessage }) {
+  switch (msg.role) {
+    case "user":
+      return (
+        <div className="flex justify-end">
+          <div className="max-w-[80%] rounded-lg px-3 py-1.5 bg-stone-100 dark:bg-stone-800 text-sm text-stone-700 dark:text-stone-300">
+            <Streamdown>{msg.content}</Streamdown>
+          </div>
+        </div>
+      );
+    case "assistant":
+      return (
+        <div className="text-sm text-stone-700 dark:text-stone-300 prose dark:prose-invert max-w-none [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_p]:text-sm [&_li]:text-sm [&_th]:text-sm [&_td]:text-sm [&_pre]:text-xs [&_code]:text-xs [&_blockquote]:text-sm">
+          <Streamdown>{msg.content}</Streamdown>
+        </div>
+      );
+    case "tool":
+      return (
+        <div className="text-xs text-stone-500 dark:text-stone-400 whitespace-pre-wrap break-words bg-stone-50 dark:bg-stone-800/50 rounded px-2 py-1 max-h-32 overflow-y-auto">
+          {msg.content}
+        </div>
+      );
+    default:
+      return null;
+  }
+}
+
 interface SubAgentMonitorProps {
   /** The current session's thread ID. Must be passed to useAgent() so we
    * get the per-thread agent clone rather than the shared registry agent
@@ -350,7 +377,7 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
           {/* Popup card */}
           <div className="relative w-full max-w-2xl max-h-[75vh] flex flex-col bg-white dark:bg-stone-900 rounded-xl shadow-2xl border border-stone-200 dark:border-stone-700">
             {/* Header */}
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-stone-200 dark:border-stone-700 shrink-0">
+            <div className="flex items-center gap-3 px-6 py-4 border-b border-stone-200 dark:border-stone-700 shrink-0">
               <span
                 className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusColor(selectedTask.status)}`}
               />
@@ -362,7 +389,7 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
               </span>
               <button
                 onClick={closePopup}
-                className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0"
+                className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4 text-stone-500" />
               </button>
@@ -382,27 +409,34 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
                 </div>
               ) : taskMessages && taskMessages.length > 0 ? (
                 <div className="space-y-4">
-                  {taskMessages.map((msg) => (
-                    <div key={msg.id}>
-                      {msg.role === "user" && (
-                        <div className="flex justify-end">
-                          <div className="max-w-[80%] rounded-lg px-3 py-1.5 bg-stone-100 dark:bg-stone-800 text-sm text-stone-700 dark:text-stone-300">
-                            <Streamdown>{msg.content}</Streamdown>
-                          </div>
-                        </div>
-                      )}
-                      {msg.role === "assistant" && (
-                        <div className="text-sm text-stone-700 dark:text-stone-300 prose dark:prose-invert max-w-none [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_p]:text-sm [&_li]:text-sm [&_th]:text-sm [&_td]:text-sm [&_pre]:text-xs [&_code]:text-xs [&_blockquote]:text-sm">
-                          <Streamdown>{msg.content}</Streamdown>
-                        </div>
-                      )}
-                      {msg.role === "tool" && (
-                        <div className="text-xs text-stone-500 dark:text-stone-400 whitespace-pre-wrap break-words bg-stone-50 dark:bg-stone-800/50 rounded px-2 py-1 max-h-32 overflow-y-auto">
-                          {msg.content}
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                  {/* Collapse all but the last message */}
+                  {taskMessages.length > 1 && (
+                    <details className="group">
+                      <summary className="cursor-pointer list-none text-xs text-stone-400 dark:text-stone-500 hover:text-stone-600 dark:hover:text-stone-300 transition-colors flex items-center gap-1">
+                        <svg
+                          className="w-3 h-3 transition-transform group-open:rotate-90"
+                          fill="none"
+                          stroke="currentColor"
+                          viewBox="0 0 24 24"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth={2}
+                            d="M9 5l7 7-7 7"
+                          />
+                        </svg>
+                        {taskMessages.length - 1} earlier message{taskMessages.length > 2 ? "s" : ""}
+                      </summary>
+                      <div className="mt-2 space-y-4">
+                        {taskMessages.slice(0, -1).map((msg) => (
+                          <MessageBubble key={msg.id} msg={msg} />
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                  {/* Last message — always visible */}
+                  <MessageBubble msg={taskMessages[taskMessages.length - 1]} />
                 </div>
               ) : (
                 <div className="flex items-center justify-center py-8">
