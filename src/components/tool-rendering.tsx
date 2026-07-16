@@ -52,7 +52,7 @@ export function ToolReasoning({ name, args, status, result }: ToolReasoningProps
               className="font-medium"
               style={{ fontFamily: "var(--font-code)" }}
             >
-              {name === "task" && entries.map(([key]) => key).includes("subagent_type") ? `${name} (${entries.find(([key]) => key === "subagent_type")?.[1]})` : name}
+              {entries.map(([key]) => key).includes("subagent_type") ? `${name} (${entries.find(([key]) => key === "subagent_type")?.[1]})` : name}
             </span>
             <ChevronDown className="h-3 w-3 ml-auto transition-transform group-open:rotate-180" />
           </summary>

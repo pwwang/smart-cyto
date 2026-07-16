@@ -6,6 +6,9 @@ agent via langchain-mcp-adapters MultiServerMCPClient.
 When imported in the MCP server subprocess (__is_mcp_server is set), the
 client-side code (MultiServerMCPClient, get_tools) is skipped.
 """
+from __future__ import annotations
+from typing import TYPE_CHECKING
+
 import os
 import sys
 import asyncio
@@ -15,6 +18,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from src.config import MCP_SERVER
+
+if TYPE_CHECKING:
+    from langchain_mcp_adapters.client import MultiServerMCPClient
 
 _log = logging.getLogger(__name__)
 
@@ -29,17 +35,30 @@ async def _inject_session_id(
 ) -> str:
     """Inject ``session_id`` from the LangGraph runtime's thread_id.
 
-    The thread_id originates from ``RunnableConfig.configurable.thread_id``
-    and is exposed via ``runtime.execution_info.thread_id``.  This interceptor
-    ensures every MCP tool call receives the correct session identifier
-    without the LLM needing to know or provide it.
+    Resolution order:
+    1. ``runtime.config.configurable.session_id`` — set by the parent agent
+       when spawning an async subagent, so the subagent shares the parent's
+       session-scoped data (sample table, working directory, etc.).
+    2. ``runtime.execution_info.thread_id`` — the current graph run's
+       thread_id.  Used when no explicit ``session_id`` is configured
+       (e.g. the main agent).
+
+    The interceptor ensures every MCP tool call receives the correct session
+    identifier without the LLM needing to know or provide it.
     """
     thread_id = ""
     runtime = getattr(request, "runtime", None)
     if runtime is not None:
-        exec_info = getattr(runtime, "execution_info", None)
-        if exec_info is not None:
-            thread_id = getattr(exec_info, "thread_id", "") or ""
+        # Check for parent session_id in config first (set when subagent is spawned)
+        config = getattr(runtime, "config", None) or {}
+        configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+        thread_id = configurable.get("session_id", "")
+
+        if not thread_id:
+            # Fall back to the current thread's thread_id
+            exec_info = getattr(runtime, "execution_info", None)
+            if exec_info is not None:
+                thread_id = getattr(exec_info, "thread_id", "") or ""
 
     modified = request.override(
         args={**request.args, "session_id": thread_id}
@@ -63,7 +82,8 @@ if _IS_MCP_SERVER:
 else:
     from .main import mcp as main_mcp
     from .discover_dataset import mcp as dd_mcp
-    mcp_servers: list[FastMCP] = [main_mcp, dd_mcp]
+    from .visualize_sampletable import mcp as vs_mcp
+    mcp_servers: list[FastMCP] = [main_mcp, dd_mcp, vs_mcp]
 
 
 def _mount_path_to_slug(mount_path: str):
@@ -115,7 +135,7 @@ def _connection() -> dict:
 _client = None
 
 
-def _get_client():
+def get_client() -> MultiServerMCPClient:
     """Lazily initialize the MultiServerMCPClient (skipped in MCP server subprocess)."""
     global _client
     if _client is None and not _IS_MCP_SERVER:
@@ -124,14 +144,15 @@ def _get_client():
             _connection(),
             tool_interceptors=[_inject_session_id],
         )
-    return _client
+
+    return _client  # type: ignore
 
 
 def get_tools(agent: str):
     """Get the tools for an MCP server."""
     if _IS_MCP_SERVER:
         return []  # server-side: no tools to return
-    client = _get_client()
+    client = get_client()
     if client is None:
         return []
     return asyncio.run(client.get_tools(server_name=agent))

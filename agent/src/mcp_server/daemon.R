@@ -235,6 +235,9 @@ while (TRUE) {
             # a non-serializable return value (e.g. ggplot) doesn't crash the daemon.
             .log_message("DEBUG", sprintf("Call #%d: executing", call_id))
             outcome <- tryCatch({
+                devpars <- parsed_args$devpars
+                if (is.null(devpars)) devpars <- list()
+                parsed_args$devpars <- NULL
                 result <- do_call(fn, parsed_args)
 
                 # Serialize to JSON.  NULL needs special handling because
@@ -256,11 +259,17 @@ while (TRUE) {
                         "Call #%d: toJSON failed, trying plot fallback", call_id))
                     dir.create(.plot_path, showWarnings = FALSE, recursive = TRUE)
                     plotfile <- file.path(.plot_path, paste0(call_id, ".png"))
-                    res <- 70
-                    width <- if (is.null(attr(result, "width"))) 10
-                             else attr(result, "width")
-                    height <- if (is.null(attr(result, "height"))) 8
-                              else attr(result, "height")
+                    res <- ifelse(is.null(devpars$res), 70, devpars$res)
+                    width <- ifelse(
+                        !is.null(devpars$width),
+                        devpars$width,
+                        ifelse(is.null(attr(result, "width")), 10, attr(result, "width"))
+                    )
+                    height <- ifelse(
+                        !is.null(devpars$height),
+                        devpars$height,
+                        ifelse(is.null(attr(result, "height")), 10, attr(result, "height"))
+                    )
                     png(plotfile, res = res, width = width * res, height = height * res)
                     print(result)
                     dev.off()

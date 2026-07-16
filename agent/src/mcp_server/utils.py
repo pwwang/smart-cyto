@@ -138,7 +138,11 @@ async def _launch_daemon(
     if stop_after is not None:
         cmd.append(f"--stop-after={stop_after}")
 
-    return await asyncio.create_subprocess_exec(*cmd)
+    return await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
 
 
 async def call_rfunction(
@@ -156,38 +160,28 @@ async def call_rfunction(
 ):
     """Run a named R function via the SQLite-backed R daemon.
 
-    Parameters
-    ----------
-    rfunction:
-        Name of the R function (must be registered in daemon.R's function registry,
-        or injected into .GlobalEnv via a prior ``.setup`` call).
-    args:
-        Keyword arguments forwarded to the R function as a named list.
-    tag:
-        Names the SQLite database (``{tag}.db``) under the session workdir.
-        Multiple callers sharing the same tag share the same daemon process.
-    setup:
-        Optional R code to evaluate in .GlobalEnv before the target function
-        runs.  Enqueued as a ``.setup`` call when the daemon is first launched
-        (or when *force_setup* is True).
-    force_setup:
-        If True, re-run *setup* even if the daemon is already alive.
-    rscript:
-        Path or name of the Rscript executable.
-    session_id:
-        Used to derive the session working directory.
+    Args:
+        rfunction: Name of the R function (must be registered in daemon.R's
+            function registry, or injected into .GlobalEnv via a prior ``.setup`` call).
+        args: Keyword arguments forwarded to the R function as a named list.
+        tag: Names the SQLite database (``{tag}.db``) under the session workdir.
+            Multiple callers sharing the same tag share the same daemon process.
+        setup: Optional R code to evaluate in .GlobalEnv before the target function
+            runs.  Enqueued as a ``.setup`` call when the daemon is first launched
+            (or when *force_setup* is True).
+        force_setup: If True, re-run *setup* even if the daemon is already alive.
+        rscript: Path or name of the Rscript executable.
+        session_id: Used to derive the session working directory.
 
-    Returns
-    -------
-    The JSON-decoded return value of the R function, or None if the function
-    returned nothing.
+    Returns:
+        The JSON-decoded return value of the R function, or None if the function
+        returned nothing.
 
-    Raises
-    ------
-    RuntimeError
-        If the R function raises an error.
-    TimeoutError
-        If the call does not complete within *_timeout* seconds (default 5 min).
+    Raises:
+        RuntimeError
+            If the R function raises an error.
+        TimeoutError
+            If the call does not complete within *_timeout* seconds (default 5 min).
     """
     wdir = await workdir(session_id)
     db_path = str(wdir / f"{tag}.db")
@@ -243,15 +237,13 @@ async def call_rfunction(
             status, error, result = row
 
             if status == "done":
-                if not result:
-                    return None
                 # plot:// paths are file paths, not JSON
-                if result.startswith("plot://"):
-                    plot_path = result[len("plot://"):]
-                    with open(plot_path, "rb") as f:
-                        b64 = base64.b64encode(f.read()).decode("ascii")
-                    return f"data:image/png;base64,{b64}"
-                return json.loads(result)
+                if result and result.startswith("plot://"):
+                    return result
+
+                raise RuntimeError(
+                    f"Unexpected result {result}. Expecting plot://..."
+                )
             elif status == "error":
                 raise RuntimeError(error or "Unknown R error")
 
