@@ -63,7 +63,21 @@ export const useGenerativeUIExamples = () => {
   useDefaultRenderTool({
     render: ({ name, status, parameters, result }) => {
       if (ignoredTools.includes(name)) return <></>;
-      return <ToolReasoning name={name} status={status} args={parameters} result={result} />;
+      // Extract task_id from start_async_task results for scroll anchors
+      let anchorId: string | undefined;
+      if (name === "start_async_task" && typeof result === "string") {
+        const match = result.match(/task_id:\s*([^\s]+)/);
+        if (match) anchorId = `subagent-${match[1]}`;
+      }
+      return (
+        <ToolReasoning
+          name={name}
+          status={status}
+          args={parameters}
+          result={result}
+          anchorId={anchorId}
+        />
+      );
     },
   });
 

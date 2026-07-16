@@ -10,6 +10,7 @@ interface ToolReasoningProps {
   args?: object | unknown;
   status: string;
   result?: string;
+  anchorId?: string;
 }
 
 function formatValue(value: unknown): string {
@@ -20,7 +21,7 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
-export function ToolReasoning({ name, args, status, result }: ToolReasoningProps) {
+export function ToolReasoning({ name, args, status, result, anchorId }: ToolReasoningProps) {
   const entries = args ? Object.entries(args) : [];
   const detailsRef = useRef<HTMLDetailsElement>(null);
   const isRunning = status === "executing" || status === "inProgress";
@@ -42,7 +43,7 @@ export function ToolReasoning({ name, args, status, result }: ToolReasoningProps
   );
 
   return (
-    <div className="my-1.5">
+    <div className="my-1.5" id={anchorId}>
       {hasContent ? (
         <details ref={detailsRef} open className="group">
           <summary className="flex items-center gap-2 cursor-pointer list-none text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors">

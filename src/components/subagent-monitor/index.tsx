@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
-import { X, ChevronRight } from "lucide-react";
+import { X, ChevronRight, Anchor } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Streamdown } from "streamdown";
 
@@ -237,6 +237,21 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     setResultError(null);
   }
 
+  function scrollToChat(task: AsyncTask) {
+    const el = document.getElementById(`subagent-${task.thread_id}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      // Brief highlight pulse
+      el.style.transition = "background-color 0.3s ease";
+      const origBg = el.style.backgroundColor;
+      el.style.backgroundColor = "var(--primary)";
+      el.style.setProperty("--tw-bg-opacity", "0.15");
+      setTimeout(() => {
+        el.style.backgroundColor = origBg;
+      }, 1500);
+    }
+  }
+
   return (
     <div className="border-t border-[var(--border)]">
       <button
@@ -300,6 +315,16 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
                   </span>
                   <span className="ml-auto text-xs text-stone-400 dark:text-stone-500 shrink-0 flex items-center gap-1">
                     {elapsed(task.created_at)}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        scrollToChat(task);
+                      }}
+                      className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-stone-700 transition-colors cursor-pointer"
+                      title="Scroll to chat"
+                    >
+                      <Anchor className="w-3 h-3" />
+                    </button>
                     {terminal && (
                       <ChevronRight className="w-3 h-3" />
                     )}
