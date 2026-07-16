@@ -1,13 +1,6 @@
-from __future__ import annotations
-
 """MCP tools for the discover_dataset_agent"""
 
-"""Simple MCP server providing utility tools for the smart-cyto agent.
-
-Uses FastMCP with streamable HTTP transport. Tools are loaded by the
-agent via langchain-mcp-adapters MultiServerMCPClient.
-"""
-
+from __future__ import annotations
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -34,7 +27,7 @@ def _discover_in_dir(path: str) -> list[dict]:
         result = detect_format(path)
         if result is not None:
             reader, fmt_name = result
-            sample = reader.extract_sample_name(path)
+            sample = reader.extract_sample_name(path)  # type: ignore
             found.append(
                 {"Sample": sample, "RNAData": path, "Format": fmt_name}
             )

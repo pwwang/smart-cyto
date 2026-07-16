@@ -198,7 +198,7 @@ async def call_plot_function(
 
     return {
         "status": "success",
-        "content": result.replace("plot://", "/resource/"),
+        "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
     }
 
 

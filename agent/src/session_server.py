@@ -1,6 +1,6 @@
 """FastAPI app providing checkpointer-backed session endpoints.
 
-Mounted by langgraph.json via ``"http": {"app": "./src/session_server.py:app"}``.
+Mounted by langgraph.json via ``"http": {"session_app": "./src/session_server.py:app"}``.
 The Next.js sessions API proxies to these endpoints instead of the platform's
 /threads endpoints, because thread metadata in the platform's in-memory store
 is lost on restart.
@@ -12,11 +12,12 @@ SQLite calls are blocking so we delegate them to a thread pool via
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import uuid
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-
+from fastapi.responses import FileResponse, JSONResponse
 from src.sqlite_checkpointer import (
     delete_session,
     get_session,
@@ -101,6 +102,27 @@ async def handle_delete_session(thread_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# GET /resource/{path:path} — serve MCP resources (plots, etc.)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/resource/{path:path}")
+async def handle_get_resource(path: str):
+    # The URL path may not have a leading / (e.g. /resource/home/.../4.png).
+    # Restore the absolute filesystem path.
+    if not path.startswith("/"):
+        path = "/" + path
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise HTTPException(404, "Resource not found")
+    media_type, _ = mimetypes.guess_type(str(file_path))
+    return FileResponse(
+        file_path,
+        media_type=media_type or "application/octet-stream",
+    )
 
 
 # ---------------------------------------------------------------------------
