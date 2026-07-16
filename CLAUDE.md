@@ -40,8 +40,16 @@ Two servers run concurrently:
 2. **LangGraph agent** (port 8123) — `langgraph-cli dev` serves the agent graph
 
 The CopilotKit API route (`src/app/api/copilotkit/[[...slug]]/route.ts`) creates a
-`CopilotRuntime` with a `LangGraphAgent` pointing at the agent server. Requests flow:
-**browser → /api/copilotkit → LangGraph agent → LLM**.
+`CopilotRuntime` with a `LangGraphAgent` pointing at the agent server. It applies three
+monkey-patches to the LangGraph agent:
+
+1. **"Message not found" recovery**: When the frontend sends only a new message without
+   full history, the patch fetches thread state, merges existing messages, and retries.
+2. **`dispatchEvent` suppression**: Suppresses `MESSAGES_SNAPSHOT` events while a message
+   or tool call is still being streamed, preventing client-side message list corruption.
+3. **JSON parse error recovery**: Sanitizes malformed JSON in tool call arguments and retries.
+
+Requests flow: **browser → /api/copilotkit → LangGraph agent → LLM**.
 
 ### Agent entry point (`agent/main.py`)
 
@@ -59,7 +67,7 @@ The agent uses three middleware layers:
 |------------|---------|
 | `AutoCheckAsyncTasksMiddleware` | Polls running async subagent tasks before each model call, updating `state["async_tasks"]` so the frontend always sees live status |
 | `CopilotKitMiddleware` | Bridges LangGraph state with CopilotKit's frontend agent hooks |
-| `AutoTitleMiddleware` | Auto-generates a 2-5 word thread title after the first user/assistant exchange |
+| `AutoTitleMiddleware` | Auto-generates a 2-5 word thread title after the first user/assistant exchange. Runs title generation on a background thread (sync) or asyncio task (async) to avoid blocking the agent. Persists via `upsert_session()` and skips if a title already exists. |
 
 ### ReAct agent pattern
 
@@ -98,17 +106,44 @@ silently drops it from `additional_kwargs`. This patch monkey-patches
 objects back into the API request dict. Imported as a side effect in `config.py`.
 See LangChain issue #34166 and PR #34516.
 
+### Deepagents async subagent patch (`agent/src/patches/`)
+
+The `agent/src/patches/` package applies import-time monkey-patches to third-party
+libraries. It's imported as a side effect at the top of `main.py` before
+`create_deep_agent` is called. Each sub-module is idempotent.
+
+#### `deepagents_async.py` — session_id sharing for async subagents
+
+Without this patch, `deepagents`' `start_async_task` creates a brand-new `thread_id`
+for each async subagent. The `_inject_session_id` MCP interceptor then injects that
+*subagent* thread_id as `session_id` into tool calls — but session-scoped data
+(sample table, working directory, R daemon DB) lives under the *parent* agent's
+thread_id. The subagent can't find anything.
+
+The patch fixes this with two hooks:
+
+1. **`_ClientCache` wrapper**: Every client's `runs.create()` injects a `session_id`
+   from a `contextvars.ContextVar` into the run `config`.
+2. **`_build_async_subagent_tools` wrapper**: Every async subagent tool sets that
+   context variable from `runtime.config["configurable"]["thread_id"]` (the parent's
+   thread_id) before the underlying tool function executes.
+
+Result: `_inject_session_id` finds the parent's `session_id` in
+`runtime.config.configurable.session_id` — the subagent transparently shares the
+parent's session-scoped data.
+
 ---
 
 ## MCP server design (cloud-deployable)
 
-The agent uses two **FastMCP** servers, each with its own `mount_path`, that can run in
+The agent uses three **FastMCP** servers, each with its own `mount_path`, that can run in
 **two transport modes** — local or cloud:
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
 | `main` | `/main` | `get_current_time`, `edit_sampletable` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
+| `visualize_sampletable` | `/visualize_sampletable` | `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 
 ### Dual transport architecture (`agent/src/mcp_server/__init__.py`)
 
@@ -129,17 +164,24 @@ production** — only the transport layer changes.
 ### session_id injection interceptor
 
 An `MCPToolCallRequest` interceptor (`_inject_session_id`) automatically injects
-`session_id` from `runtime.execution_info.thread_id` into every MCP tool call.
+`session_id` from the LangGraph runtime into every MCP tool call. Resolution order:
+
+1. `runtime.config.configurable.session_id` — set by the parent agent when spawning
+   an async subagent (via the deepagents_async patch), so the subagent shares the
+   parent's session-scoped data.
+2. `runtime.execution_info.thread_id` — fallback for the main agent (no explicit
+   `session_id` configured).
+
 The LLM never needs to know or pass session IDs — they're transparently provided
 by the framework, ensuring data isolation per conversation thread.
 
 ### MCP tools as subagent graphs
 
-The `discover_dataset_agent` subagent is a separate LangGraph agent whose tools
-come entirely from the MCP server (`get_mcp_tools("smart-cyto-discover_dataset")`).
-This means the subagent's tools can be served from a cloud MCP server — the subagent
-graph runs locally but its tools execute remotely, enabling compute-heavy data
-discovery to be offloaded.
+Both `discover_dataset_agent` and `visualize_sampletable_agent` are separate LangGraph
+agents whose tools come entirely from MCP servers (`get_mcp_tools("smart-cyto-discover_dataset")`
+and `get_mcp_tools("smart-cyto-visualize_sampletable")`, respectively). This means the
+subagents' tools can be served from a cloud MCP server — the subagent graph runs locally
+but its tools execute remotely, enabling compute-heavy work to be offloaded.
 
 ### Data format detection (`agent/src/mcp_server/formats/`)
 
@@ -156,6 +198,22 @@ via a pluggable registry:
 
 Each detector provides `can_handle(path)` and `extract_sample_name(path)`. Found
 datasets are written to a per-session `samples.tsv` file for downstream tools.
+
+### Resource serving (plot PNGs)
+
+Plot results from the R daemon are saved as PNG files on disk. The flow:
+
+1. **R daemon** saves the plot PNG and returns `plot://<absolute-path>`
+2. **`call_plot_function`** (visualize_sampletable MCP tool) converts `plot://` to a
+   `/resource/` URL path
+3. **Next.js** (`next.config.ts`) rewrites `/resource/*` → agent server
+4. **`session_server.py`** (`GET /resource/{path}`) serves the file directly from the
+   filesystem via `FileResponse`
+
+The `resource_server.py` FastAPI app (mounted as `resource_app` in `langgraph.json`) was
+an earlier MCP-resource-proxy approach that proved unreliable. It's retained for
+reference but the live `/resource/` route is the direct filesystem one in
+`session_server.py`.
 
 ---
 
@@ -220,17 +278,18 @@ directly — avoiding serialization of potentially huge data frames.
 ### Plot fallback (ggplot objects)
 
 ggplot and other plot objects can't be serialized to JSON. When `jsonlite::toJSON`
-fails, the daemon saves the plot as a PNG file and returns `plot://<path>`. Python
-reads the file, base64-encodes it, and returns a `data:image/png;base64,...` data URI
-that renders directly in the chat as `![title](data:image/png;base64,...)`.
+fails, the daemon saves the plot as a PNG file to disk and returns `plot://<absolute-path>`.
+The `call_plot_function` MCP tool converts this to a `/resource/` URL path, which
+Next.js proxies to the agent server. `session_server.py` serves the file directly
+via `FileResponse`. The frontend renders it as `![title](/resource/...)`.
 
 ### Setup reuse pattern
 
 The `visualize_sampletable_agent` exemplifies the memory-efficient pattern:
 ```python
 setup = (
-    "library(plotthis)\n"
-    "data <- read.csv('{table_path}', sep='\\t', check.names=FALSE)\n"
+    f"library(plotthis)\n"
+    f"data <- read.csv('{table_path}', sep='\\t', check.names=FALSE)\n"
 )
 ```
 The `library(plotthis)` and CSV reading happen **once** when the daemon launches.
@@ -273,7 +332,7 @@ This pattern is specifically designed for **long-running tasks**:
 - Uses a **discovery-then-execute** pattern: `lookup_plot_function` (search catalog) → `call_plot_function` (render plot)
 - `call_plot_function` bridges to the R daemon via `call_rfunction()`
 - The plotthis function catalog (`agent/src/mcp_server/plotthis/`) has ~59 functions with parameter metadata in TOML
-- Plot results are returned as base64 data URIs embedded in markdown images
+- Plot results are returned as `/resource/` URL paths that Next.js proxies to the agent server for filesystem serving
 
 ### Async task lifecycle
 
@@ -302,6 +361,12 @@ Subagents are registered in two places:
 }
 ```
 
+The `langgraph.json` also configures:
+- **Checkpointer**: `"checkpointer": {"path": "./src/sqlite_checkpointer.py:create_checkpointer"}`
+- **HTTP apps**: `"http": {"app": "./src/session_server.py:app", "resource_app": "./src/resource_server.py:app"}`
+  — mounts the session server at the agent root and the resource server (MCP proxy, reference only) separately
+- **Env file**: `"env": "../.env"` — loads the parent `.env` file for the agent server
+
 ---
 
 ## State persistence
@@ -316,7 +381,8 @@ This means conversation state survives server restarts.
 The same SQLite database has a `sessions` table (`thread_id`, `name`, `created_at`,
 `updated_at`). The `session_server.py` FastAPI app provides REST endpoints
 (`GET/POST/PATCH/DELETE /sessions`) that the Next.js frontend proxies — replacing
-the LangGraph Platform's unreliable in-memory `/threads` endpoints.
+the LangGraph Platform's unreliable in-memory `/threads` endpoints. It also serves
+plot PNGs via `GET /resource/{path}` for visualization results.
 
 ---
 
@@ -356,6 +422,21 @@ Agent state lives in the LangGraph backend. The frontend reads via `agent.state`
 writes via `agent.setState()`. The agent can also modify state via tools. CopilotKit
 syncs bidirectionally.
 
+### API routes
+
+| Route | Method | Purpose |
+|-------|--------|---------|
+| `/api/copilotkit/[[...slug]]` | GET, POST | CopilotKit runtime; creates `LangGraphAgent`, patches `dispatchEvent` to suppress `MESSAGES_SNAPSHOT` during streaming |
+| `/api/sessions/[[...slug]]` | GET, POST, PATCH, DELETE | Session CRUD; proxies to agent's SQLite-backed `/sessions` with platform `/threads` fallback |
+| `/api/sessions/{id}/state` | GET | Returns thread messages (converted to AG-UI format) and `async_tasks` |
+| `/api/subagent-status` | POST | Polls LangGraph run status for active async subagent tasks |
+
+### Next.js rewrites
+
+`next.config.ts` rewrites `/resource/*` to the agent server, so plot PNGs served by
+`session_server.py`'s `/resource/{path}` endpoint are accessible at the same path
+on the Next.js origin.
+
 ---
 
 ## Docker / production
@@ -379,12 +460,20 @@ The `docker-compose.test.yml` stack runs three services: `aimock` (mock LLM),
 | `SC_LLM_BASE_URL` | Custom API base URL |
 | `SC_LLM_API_KEY` | API key |
 | `SC_LLM_TEMPERATURE` | Model temperature |
-| `SC_TESTING` | Set to `true` to use MockModel |
+| `SC_TESTING` | Set to `true` to use `MockModel` |
 | `SC_WORKING_DIRECTORY` | Agent working directory (default: `~/.smart-cyto`) |
-| `SC_MCP_WORKING_DIRECTORY` | Data directory for MCP tools (default: `./workdir`) |
-| `SC_MCP_SERVER` | External MCP server URL; enables cloud/streamable HTTP transport |
-| `SC_AGENT_URL` | Agent server URL (default: `http://localhost:8123`) |
-| `SC_PORT` | Next.js port (default: 7578) |
-| `AGENT_URL` / `LANGGRAPH_DEPLOYMENT_URL` | Agent server URL for frontend (default: `http://localhost:8123`) |
+| `SC_MCP_WORKING_DIRECTORY` | Data directory for MCP tools; scanned for scRNA-seq datasets (default: `./workdir`) |
+| `SC_MCP_SERVER` | External MCP server URL; when set, uses streamable HTTP instead of STDIO |
+| `SC_AGENT_URL` | Agent server URL for both middleware and config (default: `http://localhost:8123`) |
+| `SC_PORT` | Next.js dev server port (default: 7578) |
+| `AGENT_URL` | Agent server URL for frontend API proxies (default: `http://localhost:8123`) |
+| `LANGGRAPH_DEPLOYMENT_URL` | Fallback agent URL for frontend (default: `http://localhost:8123`) |
 | `LANGSMITH_API_KEY` | LangSmith tracing (optional) |
 | `COPILOTKIT_TELEMETRY_DISABLED` | Set to `true` to disable telemetry |
+
+### How `resolve_workdir` works
+
+`config.py`'s `resolve_workdir()` handles a quirk of `langgraph-cli dev`: the agent
+process runs with CWD inside `agent/`, but the user runs commands from the repo root.
+Relative paths (like `./workdir`) are resolved relative to the repo root when CWD is
+`agent/`, preventing nested `agent/workdir/` directories.
