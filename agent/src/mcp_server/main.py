@@ -507,6 +507,11 @@ async def call_scplotter_function(
     if "object" not in r_args and "x" not in r_args:
         r_args["object"] = "r:seurat_obj"
 
+    # Namespace-qualify the function — the daemon resolves bare names in
+    # .GlobalEnv, and scplotter functions only exist in the package namespace.
+    if not function_name.startswith("scplotter:"):
+        function_name = f"scplotter::{function_name}"
+
     tag = "seurat_analysis"
 
     try:
