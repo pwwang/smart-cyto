@@ -1,0 +1,32 @@
+import { NextRequest } from "next/server";
+import { getAgentUrl } from "@/lib/agent-url";
+
+/**
+ * Proxy /resource/* to the agent server's filesystem-backed plot endpoint.
+ *
+ * Previously this was a build-time Next.js rewrite — which baked the
+ * destination URL into the routes manifest at `next build` time and broke
+ * in Docker (no agent env vars at build). A request-time proxy picks up the
+ * runtime environment instead.
+ */
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ path?: string[] }> }
+) {
+  const { path = [] } = await params;
+  const target = `${getAgentUrl()}/resource/${path
+    .map(encodeURIComponent)
+    .join("/")}`;
+  try {
+    const res = await fetch(target);
+    return new Response(res.body, {
+      status: res.status,
+      headers: {
+        "Content-Type":
+          res.headers.get("content-type") || "application/octet-stream",
+      },
+    });
+  } catch {
+    return new Response("Failed to fetch resource", { status: 502 });
+  }
+}

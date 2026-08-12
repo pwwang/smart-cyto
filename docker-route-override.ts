@@ -10,12 +10,11 @@ import {
 } from "@copilotkit/runtime/v2";
 import { HttpAgent } from "@ag-ui/client";
 import { handle } from "hono/vercel";
-import { AutoStopAgentRunner } from "./src/lib/auto-stop-runner";
-
-const agentUrl = process.env.AGENT_URL || "http://localhost:8123";
+import { AutoStopAgentRunner } from "@/lib/auto-stop-runner";
+import { getAgentUrl } from "@/lib/agent-url";
 
 const defaultAgent = new HttpAgent({
-  url: `${agentUrl}/`,
+  url: `${getAgentUrl()}/`,
 });
 
 const runtime = new CopilotRuntime({

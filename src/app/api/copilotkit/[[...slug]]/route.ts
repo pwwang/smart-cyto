@@ -5,6 +5,7 @@ import {
 import { LangGraphAgent } from "@copilotkit/runtime/langgraph";
 import { handle } from "hono/vercel";
 import { AutoStopAgentRunner } from "@/lib/auto-stop-runner";
+import { getAgentUrl } from "@/lib/agent-url";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -60,10 +61,7 @@ function langChainToAGUIMessage(msg: Record<string, unknown>): Record<string, un
 }
 
 const defaultAgent = new LangGraphAgent({
-  deploymentUrl:
-    process.env.AGENT_URL ||
-    process.env.LANGGRAPH_DEPLOYMENT_URL ||
-    "http://localhost:8123",
+  deploymentUrl: getAgentUrl(),
   graphId: "main_agent",
   langsmithApiKey: process.env.LANGSMITH_API_KEY || "",
   assistantConfig: {
