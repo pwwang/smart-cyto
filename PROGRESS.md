@@ -1,0 +1,130 @@
+# Smart-Cyto — Progress Report (Jul 15 → Aug 12, 2026)
+
+**26 commits** across three work bursts. The project went from "agent that can
+discover datasets and render sample-table plots" to "full scRNA-seq analysis
+agent" — Seurat analysis + scplotter visualization toolsets, automated QC
+reporting, a hardened resource-serving pipeline, and a codebase cleaned of all
+starter-template remnants.
+
+## What shipped this month
+
+### Jul 15 — feature burst 1 (6 commits)
+
+- **Resource handling & session management** (`314a442`) — plot PNGs served
+  through the session server, `/resource/` path infrastructure
+- **Async subagent results popup** (`d49e09a`) — `/api/subagent-result` fetches
+  completed async-subagent runs and renders them in a popup
+- **Scroll-to-chat** (`9bc23dd`) + **MessageBubble** (`8e6b184`) — message
+  rendering and navigation polish in the subagent monitor
+- **6 more Seurat functions** (`9e950ac`) — SCTransform, ScaleData,
+  SelectIntegrationFeatures, SketchData, TopFeatures, TransferData
+- **Architecture docs** (`1c1efeb`) — first detailed CLAUDE.md
+
+### Aug 12 — feature burst 2 (5 commits)
+
+- **Seurat analysis + scplotter visualization toolsets** (`3c37093`) — 39
+  Seurat analysis functions and 7 scplotter plot functions registered on the
+  main agent as first-class MCP tools (function discovery → arg validation →
+  execution via the R daemon)
+- **`read_sampletable`** (`3a76ef3`) — prevents the visualization subagent's
+  infinite column-guessing loop
+- **Recursion limit** (`49b91d1`) — agent no longer hits `GraphRecursionError`
+  on long tool chains
+- **Orphaned-run cancellation** (`6991993`) — deleting a session cancels its
+  running subagents
+- **Session history stability** (`80a7fc6`) — reliable history loading and
+  auto-title refresh
+
+### Aug 12 — audit, fixes, cleanup, QC feature (15 commits, this session)
+
+A full code review pass per the standing instructions: verify the code, fix
+what's broken, and never trust the `.md` files.
+
+#### Fixes
+
+- **Agent URL resolution centralized** (`e7fe776`) — five duplicated
+  `SC_AGENT_URL || AGENT_URL || LANGGRAPH_DEPLOYMENT_URL` fallback chains
+  collapsed into `src/lib/agent-url.ts`, read at request time. `/resource/*` is
+  now a request-time Next.js proxy instead of a build-time rewrite (the baked
+  destination 404'd in Docker). Also fixed a broken import in
+  `docker-route-override.ts` that failed the Docker build.
+- **DeepSeek reasoning patch wired** (`ac55bb5`) — the `reasoning_content`
+  round-trip monkey-patch was written but never imported; the live model is a
+  DeepSeek thinking model, so the bug it fixes was active.
+- **Resource serving hardened** (`909ecc3`) — `plot://` conversion guarded
+  against non-plot returns; `/resource/` restricted to working-directory paths
+  (403 otherwise); abandoned `resource_server.py` deleted; dead `SC_PORT`
+  config removed.
+- **Run-status display** (`b02f38a`) — completed async subagents now show
+  "Done" instead of a raw internal status string.
+- **Middleware & daemon hygiene** (`da8dcae`, `4411ced`) — dead constructor
+  params and dead title-check functions removed; fixed an R-daemon startup race
+  where the first call could fail while the daemon was still cold-starting;
+  tests now skip cleanly when R is absent.
+- **TypeScript checking re-enabled** (`2e814b4`) — `typescript.ignoreBuildErrors`
+  removed; the one real error (recharts v3 `ActiveShape` type) fixed with a
+  contextual-type annotation. `next build` is green with full type checking.
+
+#### Cleanup
+
+- **Dependencies aligned** (`b456c2d`) — `pandas`/`h5py` moved to base agent
+  deps (they were MCP-extra only, breaking base installs), `httpx` +
+  `langgraph-sdk` declared, dead `liquidpy` removed, Python 3.13 pinned.
+- **Frontend template dead code removed** (`7c0aa63`) — A2UI showcase files,
+  mode-toggle, radix checkbox/label/separator, react-rnd, react18-json-view,
+  meeting-time-picker (uninvocable), excalidraw mcpApps block.
+- **Agent template dead code removed** (`d55c447`) — query.py, db.csv, a2ui
+  schemas, demo subagent, stray Rplots.pdf.
+- **Catalogs & docs synced** (`5547e56`, `1dc3a18`) — 17 orphaned plotthis
+  doc files deleted (catalog has 31, not ~59); docstring examples fixed
+  (DimPlot → CellDimPlot); the refresh scripts that caused the orphans now
+  prune stale docs.
+
+#### New feature: automated QC reporting
+
+- **`run_qc_report`** (`9fc5dc8`) — one tool call to get a per-sample QC
+  summary table (cell counts, pass rate, nCount_RNA / nFeature_RNA /
+  percent.mt medians/means vs. thresholds) **and** QC violin plots for the
+  loaded Seurat object. New `qc_report.R` computes `percent.mt` on demand,
+  groups by any metadata column (default `Sample`), and degrades gracefully —
+  plot failures return a note, not an error. The R daemon gained a guard so a
+  missing `r:seurat_obj` writes a clean "call `load_seurat` first" error
+  instead of crashing the daemon.
+
+#### Docs
+
+- **CLAUDE.md + .env.example synced to code** (`ed6fbe1`) — 13 main-server
+  tools (was 2), `read_sampletable`, resource-proxy flow, `force_setup` +
+  `seurat_obj` persistence, env table minus dead `SC_PORT`, LangSmith vars,
+  7 pytest tests, `/api/subagent-result`.
+- **README rewritten** (`e39f1ab`) — the stock CopilotKit template (A2UI
+  showcase, todo example) replaced with the real project.
+
+## Verification
+
+| Check | Result |
+|-------|--------|
+| pytest suite (R daemon IPC, 7 tests) | ✅ 7/7, ran twice |
+| `npx tsc --noEmit` | ✅ clean |
+| `next build` with `ignoreBuildErrors: false` | ✅ green |
+| `run_qc_report` happy path through real R daemon | ✅ summary + 3 violin plots (300-cell test object, S1/S2 groups) |
+| `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
+| `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
+| Agent import smoke (`SC_TESTING=true`) | ✅ |
+
+**Not re-verified this session (offline):** live-LLM chat flows end-to-end
+(no API key/network available) and the Docker image build (static verification
+only — the previously failing import is fixed). Neither is known-broken; both
+need a networked environment.
+
+## Next steps
+
+1. **Docker build on CI** — confirm the standalone image builds with the fixed
+   import and request-time resource proxy.
+2. **End-to-end run with a real LLM** — exercise discover → sample table →
+   load_seurat → QC report → analysis → visualization in one conversation.
+3. **QC report extensions** — per-group threshold overrides, doublet scores,
+   and a combined multipanel figure (single PNG instead of three) would round
+   it out.
+4. **Frontend tests** — none exist yet; the session/render logic is the
+   highest-risk untested surface.
