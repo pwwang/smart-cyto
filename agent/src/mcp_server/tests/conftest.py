@@ -10,7 +10,7 @@ import pytest
 from src.config import MCP_WORKDIR
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="session", autouse=True)
 def r_available():
     """Skip all tests if Rscript or required R packages are not available."""
     if shutil.which("Rscript") is None:
@@ -44,22 +44,9 @@ def test_tag(request):
     return f"test_{name}"
 
 
-@pytest.fixture
-def db_path(tmp_path, test_tag):
-    """Path to the test SQLite database."""
-    return str(tmp_path / f"{test_tag}.db")
-
-
 @pytest.fixture(autouse=True)
 def patch_workdir(monkeypatch, tmp_path):
     """Redirect MCP_WORKDIR to a temp directory for test isolation."""
-    workdir_root = tmp_path / ".smart-cyto-test"
-    workdir_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(
-        "src.mcp_server.utils.MCP_WORKDIR",
-        str(tmp_path),
-    )
-    # Also patch the module-level MCP_WORKDIR import in utils
     monkeypatch.setattr(
         "src.mcp_server.utils.MCP_WORKDIR",
         str(tmp_path),
