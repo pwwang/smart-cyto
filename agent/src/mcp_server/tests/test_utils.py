@@ -196,3 +196,31 @@ async def test_timeout(session_id, test_tag):
             _timeout=2,
             _stop_after=_DAEMON_STOP_AFTER,
         )
+
+
+@pytest.mark.asyncio
+async def test_long_call_not_mistaken_for_dead_daemon(session_id, test_tag):
+    """A call longer than the heartbeat-stale window completes normally.
+
+    Regression: the daemon only heartbeats between calls, so a 35s call
+    freezes the heartbeat past the old 30s stale threshold. Python used to
+    declare the daemon dead, relaunch a second one on the same DB, and the
+    two daemons would split the queue. Liveness is now PID-based.
+    """
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": "slow_35 <- function() { Sys.sleep(35); 99 }"},
+        tag=test_tag,
+        session_id=session_id,
+        _stop_after=_DAEMON_STOP_AFTER,
+    )
+
+    result = await call_rfunction(
+        rfunction="slow_35",
+        args={},
+        tag=test_tag,
+        session_id=session_id,
+        _timeout=90,
+        _stop_after=_DAEMON_STOP_AFTER,
+    )
+    assert result == 99
