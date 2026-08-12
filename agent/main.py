@@ -14,7 +14,6 @@ from src.auto_check_async_tasks import AutoCheckAsyncTasksMiddleware
 from src.auto_title_middleware import AutoTitleMiddleware
 from src.config import model
 
-# from src.subagents.demo import spec as demo_subagent
 from src.subagents.discover_dataset import agent as dd_subagent
 from src.subagents.visualize_sampletable import spec as viz_subagent
 from src.tools import check_mcp
