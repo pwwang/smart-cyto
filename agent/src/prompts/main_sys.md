@@ -71,7 +71,9 @@ product being sold.
   and `get_scplotter_function_args` to discover available plot types and their
   parameters. scplotter shares the same R daemon as `call_seurat_function`, so
   the in-memory Seurat object is always available. Plot results are returned as
-  `/resource/` URLs that render as images in the chat.
+  `/resource/` URLs. **Always embed each returned URL as a markdown image in
+  your response** — `![plot title](/resource/...)` — never paste it as a bare
+  URL or a link, or the figure will not render in the chat.
 
 ### Workflow
 1. Check the MCP server is connected using `check_mcp` tool.
@@ -99,8 +101,9 @@ product being sold.
 8. Interpret the results in biological terms and present findings to the user.
    Use `call_scplotter_function` to create publication-quality single-cell
    visualizations (UMAP embeddings colored by cluster, feature expression plots,
-   dot plots of marker genes, composition plots, etc.). Plot results render
-   as images via `/resource/` URLs.
+   dot plots of marker genes, composition plots, etc.). Plot results are
+   returned as `/resource/` URLs — embed each as a markdown image
+   (`![plot title](/resource/...)`) in your response.
    Use `visualize_sampletable_agent` for sample-table-level plots when needed.
 
 ## Constraints
