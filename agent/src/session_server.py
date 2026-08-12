@@ -1,6 +1,6 @@
 """FastAPI app providing checkpointer-backed session endpoints.
 
-Mounted by langgraph.json via ``"http": {"session_app": "./src/session_server.py:app"}``.
+Mounted by langgraph.json via ``"http": {"app": "./src/session_server.py:app"}``.
 The Next.js sessions API proxies to these endpoints instead of the platform's
 /threads endpoints, because thread metadata in the platform's in-memory store
 is lost on restart.
@@ -18,6 +18,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from src.config import MCP_WORKDIR, WORKDIR
 from src.sqlite_checkpointer import (
     delete_session,
     get_session,
@@ -109,6 +110,18 @@ async def handle_delete_session(thread_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _is_allowed_resource(file_path: Path) -> bool:
+    """Plots and data live under the working directory or the MCP data dir.
+
+    Restricting to these two trees prevents the endpoint from serving
+    arbitrary files from the agent host (e.g. /resource/etc/passwd).
+    """
+    resolved = file_path.resolve()
+    return resolved.is_relative_to(Path(WORKDIR).resolve()) or resolved.is_relative_to(
+        Path(MCP_WORKDIR).resolve()
+    )
+
+
 @app.get("/resource/{path:path}")
 async def handle_get_resource(path: str):
     # The URL path may not have a leading / (e.g. /resource/home/.../4.png).
@@ -116,6 +129,8 @@ async def handle_get_resource(path: str):
     if not path.startswith("/"):
         path = "/" + path
     file_path = Path(path)
+    if not _is_allowed_resource(file_path):
+        raise HTTPException(403, "Forbidden")
     if not file_path.is_file():
         raise HTTPException(404, "Resource not found")
     media_type, _ = mimetypes.guess_type(str(file_path))

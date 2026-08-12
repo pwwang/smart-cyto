@@ -9,7 +9,7 @@ import aiosqlite
 import asyncio
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.config import MCP_WORKDIR
 
@@ -157,7 +157,7 @@ async def call_rfunction(
     _stop_after: int | None = None,
     _poll_interval: float = _POLL_INTERVAL_SECONDS,
     _timeout: float = _CALL_TIMEOUT_SECONDS,
-):
+) -> Any:
     """Run a named R function via the SQLite-backed R daemon.
 
     Args:

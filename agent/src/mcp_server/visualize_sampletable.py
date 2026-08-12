@@ -2,7 +2,7 @@
 Async subagent for visualizing sample table data using the plotthis R package.
 
 Provides two tools:
-- ``lookup_plot_function`` — search the plotthis catalog
+- ``list_plot_functions`` — search the plotthis catalog
 - ``call_plot_function`` — execute a plotthis function via the R daemon
 """
 from __future__ import annotations
@@ -129,6 +129,11 @@ def get_plot_function_args(func: str) -> str:
         A list of arguments with their names followed by the descriptions
     """
     func_file = Path(__file__).parent / "plotthis" / f"{func}.md"
+    if not func_file.exists():
+        return (
+            f"No documentation found for '{func}'. "
+            f"Call `list_plot_functions` to see available functions."
+        )
     return (
         f"{func_file.read_text()}\nFootnotes:\n\n"
         "     You can also pass an argument `devpars` to define the \n\n"
@@ -157,7 +162,7 @@ async def call_plot_function(
     Args:
         function_name: Exact name of the plotthis function
             (e.g. "BarPlot", "ScatterPlot", "ViolinPlot").
-            Must match what ``lookup_plot_function`` returns.
+            Must match what ``list_plot_functions`` returns.
         params: JSON string of ALL keyword arguments for the function.
             The ``data`` argument is handled automatically.
             Example: ``{"x": "Group", "y": "nCount_RNA", "palette": "Paired"}``
@@ -168,12 +173,13 @@ async def call_plot_function(
         A dict with two keys: status and content.
         `status` could be either "error" or "success".
         If `status` is "error", the `content` is the error message.
-        If `status` is "success", the `content` is the base64-encoded image.
+        If `status` is "success", the `content` is a ``/resource/`` URL
+        to the plot image (served by the agent server).
     """
     if not function_name:
         return {
             "status": "error",
-            "content": "Call `lookup_plot_function` first to find the right function.",
+            "content": "Call `list_plot_functions` first to find the right function.",
         }
 
     if not session_id:
@@ -256,9 +262,17 @@ async def call_plot_function(
             ),
         }
 
+    # Plot results come back as plot:// paths — convert to /resource/ URLs.
+    # Non-plot results (e.g. serializable tables) pass through unchanged.
+    if isinstance(result, str) and result.startswith("plot://"):
+        return {
+            "status": "success",
+            "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
+        }
+
     return {
         "status": "success",
-        "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
+        "content": result,
     }
 
 
