@@ -23,7 +23,8 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-No test suite exists yet. No linting is configured.
+Agent tests live in `agent/src/mcp_server/tests/` (7 pytest tests — run with
+`SC_TESTING=true` from `agent/`). No linting is configured.
 
 ## Architecture
 
@@ -59,7 +60,7 @@ MCP tools and two subagents:
 | Tool | Purpose |
 |------|---------|
 | `check_mcp` | Checks whether the MCP server (`SC_MCP_SERVER`) is configured and alive |
-| MCP tools (via `get_mcp_tools`) | Tools from the `smart-cyto-main` MCP server: `get_current_time`, `edit_sampletable` |
+| MCP tools (via `get_mcp_tools`) | All 13 tools from the `smart-cyto-main` MCP server (see the table below) |
 
 The agent uses three middleware layers:
 
@@ -103,7 +104,8 @@ DeepSeek thinking-mode models require `reasoning_content` to be round-tripped on
 assistant message in multi-turn tool calls. LangChain's `_convert_message_to_dict`
 silently drops it from `additional_kwargs`. This patch monkey-patches
 `ChatDeepSeek._get_request_payload` to re-inject `reasoning_content` from the message
-objects back into the API request dict. Imported as a side effect in `config.py`.
+objects back into the API request dict. Wired as a side effect in
+`agent/src/patches/__init__.py` (no-op when langchain-deepseek isn't installed).
 See LangChain issue #34166 and PR #34516.
 
 ### Deepagents async subagent patch (`agent/src/patches/`)
@@ -141,9 +143,9 @@ The agent uses three **FastMCP** servers, each with its own `mount_path`, that c
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `edit_sampletable` |
+| `main` | `/main` | `get_current_time`, `edit_sampletable`, `get_load_seurat_args`, `load_seurat`, `run_qc_report`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
-| `visualize_sampletable` | `/visualize_sampletable` | `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
+| `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 
 ### Dual transport architecture (`agent/src/mcp_server/__init__.py`)
 
@@ -204,16 +206,13 @@ datasets are written to a per-session `samples.tsv` file for downstream tools.
 Plot results from the R daemon are saved as PNG files on disk. The flow:
 
 1. **R daemon** saves the plot PNG and returns `plot://<absolute-path>`
-2. **`call_plot_function`** (visualize_sampletable MCP tool) converts `plot://` to a
-   `/resource/` URL path
-3. **Next.js** (`next.config.ts`) rewrites `/resource/*` → agent server
+2. **MCP tools** (`call_plot_function`, `call_scplotter_function`, `run_qc_report`,
+   etc.) convert `plot://` to a `/resource/` URL path
+3. **Next.js** proxies `/resource/{path}` to the agent server at request time
+   (`src/app/resource/[[...path]]/route.ts`, resolving the agent URL via
+   `src/lib/agent-url.ts`)
 4. **`session_server.py`** (`GET /resource/{path}`) serves the file directly from the
-   filesystem via `FileResponse`
-
-The `resource_server.py` FastAPI app (mounted as `resource_app` in `langgraph.json`) was
-an earlier MCP-resource-proxy approach that proved unreliable. It's retained for
-reference but the live `/resource/` route is the direct filesystem one in
-`session_server.py`.
+   filesystem via `FileResponse` — restricted to paths under the working directory
 
 ---
 
@@ -294,7 +293,14 @@ setup = (
 ```
 The `library(plotthis)` and CSV reading happen **once** when the daemon launches.
 All subsequent `call_plot_function` calls (different plot types, different
-parameters) execute instantly on the in-memory data frame.
+parameters) execute instantly on the in-memory data frame. Tools that need to
+(re)load R code into the daemon pass `force_setup=True` (e.g. `run_qc_report`
+re-`source()`s `qc_report.R` before each call) — the daemon's `.GlobalEnv`,
+including the loaded Seurat object, survives.
+
+Seurat objects persist in the daemon's `.GlobalEnv` as `seurat_obj` (the daemon
+stores any `Seurat`-class result there and returns a status string instead).
+Downstream calls reference it via the `r:` protocol — `"r:seurat_obj"`.
 
 ---
 
@@ -329,9 +335,9 @@ This pattern is specifically designed for **long-running tasks**:
 - Any computation exceeding the typical 30-60s LLM timeout
 
 **`visualize_sampletable_agent`** ([agent/src/subagents/visualize_sampletable.py](agent/src/subagents/visualize_sampletable.py)):
-- Uses a **discovery-then-execute** pattern: `lookup_plot_function` (search catalog) → `call_plot_function` (render plot)
+- Uses a **discovery-then-execute** pattern: `read_sampletable` (inspect columns) → `list_plot_functions` (search catalog) → `call_plot_function` (render plot)
 - `call_plot_function` bridges to the R daemon via `call_rfunction()`
-- The plotthis function catalog (`agent/src/mcp_server/plotthis/`) has ~59 functions with parameter metadata in TOML
+- The plotthis function catalog (`agent/src/mcp_server/plotthis/functions.json`) has 31 functions with parameter metadata in JSON
 - Plot results are returned as `/resource/` URL paths that Next.js proxies to the agent server for filesystem serving
 
 ### Async task lifecycle
@@ -363,8 +369,8 @@ Subagents are registered in two places:
 
 The `langgraph.json` also configures:
 - **Checkpointer**: `"checkpointer": {"path": "./src/sqlite_checkpointer.py:create_checkpointer"}`
-- **HTTP apps**: `"http": {"app": "./src/session_server.py:app", "resource_app": "./src/resource_server.py:app"}`
-  — mounts the session server at the agent root and the resource server (MCP proxy, reference only) separately
+- **HTTP app**: `"http": {"app": "./src/session_server.py:app"}` — mounts the session
+  server (sessions REST API + `/resource/` file serving) at the agent root
 - **Env file**: `"env": "../.env"` — loads the parent `.env` file for the agent server
 
 ---
@@ -388,7 +394,7 @@ plot PNGs via `GET /resource/{path}` for visualization results.
 
 ## Frontend layout
 
-- `layout.tsx`: Wraps the app in `CopilotKit` provider with A2UI catalog and theme
+- `layout.tsx`: Wraps the app in `CopilotKit` provider (`runtimeUrl="/api/copilotkit"`) and `ThemeProvider`
 - `page.tsx`: Renders `SmartCytoLayout` (chat + sidebar) with `CopilotChat`
 - `SmartCytoLayout`: Left sidebar with session management + main chat area
 
@@ -430,12 +436,16 @@ syncs bidirectionally.
 | `/api/sessions/[[...slug]]` | GET, POST, PATCH, DELETE | Session CRUD; proxies to agent's SQLite-backed `/sessions` with platform `/threads` fallback |
 | `/api/sessions/{id}/state` | GET | Returns thread messages (converted to AG-UI format) and `async_tasks` |
 | `/api/subagent-status` | POST | Polls LangGraph run status for active async subagent tasks |
+| `/api/subagent-result` | GET, POST | Fetches a completed async subagent run's result |
+| `/resource/[[...path]]` | GET | Proxies plot PNGs to the agent server at request time (see below) |
 
-### Next.js rewrites
+### Resource proxy
 
-`next.config.ts` rewrites `/resource/*` to the agent server, so plot PNGs served by
-`session_server.py`'s `/resource/{path}` endpoint are accessible at the same path
-on the Next.js origin.
+`src/app/resource/[[...path]]/route.ts` proxies `/resource/*` to
+`${getAgentUrl()}/resource/{path}` at request time (`getAgentUrl()` resolves
+`SC_AGENT_URL || AGENT_URL || LANGGRAPH_DEPLOYMENT_URL || http://localhost:8123`),
+so plot PNGs served by `session_server.py` are accessible at the same path on the
+Next.js origin — no build-time rewrites.
 
 ---
 
@@ -465,10 +475,12 @@ The `docker-compose.test.yml` stack runs three services: `aimock` (mock LLM),
 | `SC_MCP_WORKING_DIRECTORY` | Data directory for MCP tools; scanned for scRNA-seq datasets (default: `./workdir`) |
 | `SC_MCP_SERVER` | External MCP server URL; when set, uses streamable HTTP instead of STDIO |
 | `SC_AGENT_URL` | Agent server URL for both middleware and config (default: `http://localhost:8123`) |
-| `SC_PORT` | Next.js dev server port (default: 7578) |
 | `AGENT_URL` | Agent server URL for frontend API proxies (default: `http://localhost:8123`) |
 | `LANGGRAPH_DEPLOYMENT_URL` | Fallback agent URL for frontend (default: `http://localhost:8123`) |
 | `LANGSMITH_API_KEY` | LangSmith tracing (optional) |
+| `LANGSMITH_PROJECT` | LangSmith project name (optional) |
+| `LANGSMITH_TRACING` | Set to `true` to enable LangSmith tracing |
+| `LANGSMITH_ENDPOINT` | Custom LangSmith endpoint (optional) |
 | `COPILOTKIT_TELEMETRY_DISABLED` | Set to `true` to disable telemetry |
 
 ### How `resolve_workdir` works
