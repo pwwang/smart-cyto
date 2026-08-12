@@ -8,11 +8,32 @@ Uses FastMCP with streamable HTTP transport. Tools are loaded by the
 agent via langchain-mcp-adapters MultiServerMCPClient.
 """
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server.utils import (
-    samples_table_path, write_samples_table, build_samples_table_preview
+    samples_table_path, write_samples_table, build_samples_table_preview,
+    call_rfunction,
 )
+
+SEURAT_FUNCTIONS_PATH = Path(__file__).parent / "seurat" / "functions.json"
+SCPLOTTER_FUNCTIONS_PATH = Path(__file__).parent / "scplotter" / "functions.json"
+
+
+@lru_cache()
+def _get_seurat_functions() -> dict:
+    """Get Seurat functions from the catalog"""
+    with SEURAT_FUNCTIONS_PATH.open() as f:
+        return json.load(f)
+
+
+@lru_cache()
+def _get_scplotter_functions() -> dict:
+    """Get scplotter functions from the catalog"""
+    with SCPLOTTER_FUNCTIONS_PATH.open() as f:
+        return json.load(f)
 
 mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
 
@@ -107,6 +128,426 @@ async def edit_sampletable(
         "columns": df.columns.tolist(),
         "group_counts": group_counts,
         "message": "Clinical info added successfully.",
+    }
+
+
+@mcp.tool()
+def get_load_seurat_args() -> str:
+    """Get the documentation for ``LoadSeuratAndPerformQC()`` arguments.
+
+    Always call this BEFORE ``load_seurat`` to discover what QC and loading
+    parameters are available.
+
+    Returns:
+        Full documentation of all arguments accepted by
+        ``biopipen.utils::LoadSeuratAndPerformQC()``.
+    """
+    docfile = Path(__file__).parent / "seurat" / "LoadSeuratAndPerformQC.md"
+    if not docfile.exists():
+        return "Documentation for LoadSeuratAndPerformQC not found."
+    return docfile.read_text()
+
+
+@mcp.tool()
+async def load_seurat(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Load a Seurat object from the session's sample table and perform QC.
+
+    Calls ``biopipen.utils::LoadSeuratAndPerformQC()`` via the R daemon.
+    The ``meta`` (sample table) argument is injected automatically — do
+    NOT pass it in ``params``.
+
+    **IMPORTANT:** Call ``get_load_seurat_args`` FIRST to see the full list
+    of available QC and loading parameters. Then construct ``params`` using
+    only the argument names documented there.
+
+    Args:
+        session_id: Session ID provided in your task description.
+            Required to locate the sample table.
+        params: JSON string of keyword arguments forwarded to
+            ``LoadSeuratAndPerformQC()``. Use ``get_load_seurat_args``
+            to discover valid argument names and their meanings.
+            Common example: ``{"min_cells": 3, "min_features": 200}``
+
+    Returns:
+        Dict with status and content keys.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    # Parse params JSON
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+
+    # Locate the sample table
+    table_path = await samples_table_path(session_id)
+    if not table_path.exists():
+        return {
+            "status": "error",
+            "content": (
+                f"No sample table found for session '{session_id}'. "
+                f"Expected at: {table_path}\n"
+                f"Run the discover_dataset_agent before loading Seurat data."
+            ),
+        }
+
+    # Build R setup: load biopipen and read the sample table
+    setup = (
+        f"library(biopipen.utils)\n"
+        f"samples <- read.csv('{table_path}', sep='\\t', check.names=FALSE)\n"
+    )
+
+    # The sample table data frame is the primary input
+    r_args["meta"] = "r:samples"
+
+    tag = "seurat_analysis"
+
+    try:
+        result = await call_rfunction(
+            rfunction="biopipen.utils::LoadSeuratAndPerformQC",
+            args=r_args,
+            tag=tag,
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1200,  # 20 min — Seurat loading + QC can be slow
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": (
+                "Seurat loading timed out (20 minute limit). "
+                "The dataset may be too large or there may be an issue with the data."
+            ),
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error loading Seurat object: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    return {
+        "status": "success",
+        "content": result,
+    }
+
+
+@mcp.tool()
+def list_seurat_functions() -> str:
+    """List available Seurat analysis functions and their descriptions.
+
+    Returns:
+        A list of function names with their descriptions.
+    """
+    out = []
+    for key, val in _get_seurat_functions().items():
+        out.append(f"- {key}: {val}")
+    return "\n".join(out)
+
+
+@mcp.tool()
+def validate_seurat_function(func: str) -> bool:
+    """Validate whether a function name is in the Seurat analysis catalog.
+
+    Args:
+        func: The function name to validate.
+
+    Returns:
+        True if the function is in the catalog, False otherwise.
+    """
+    return func in _get_seurat_functions()
+
+
+@mcp.tool()
+def get_seurat_function_args(func: str) -> str:
+    """Get the documentation (parameters) for a Seurat analysis function.
+
+    Args:
+        func: The name of the Seurat function (e.g. "NormalizeData").
+
+    Returns:
+        The R documentation text for the function, listing all parameters.
+    """
+    func_file = Path(__file__).parent / "seurat" / f"{func}.md"
+    if not func_file.exists():
+        return f"No documentation found for '{func}'."
+    return func_file.read_text()
+
+
+@mcp.tool()
+async def call_seurat_function(
+    function_name: str = "",
+    params: str = "{}",
+    session_id: str = "",
+) -> dict:
+    """Call a Seurat analysis function on the loaded Seurat object via the R daemon.
+
+    The Seurat object must already be loaded via ``load_seurat`` (or a prior
+    ``call_seurat_function`` that modified it).  The object is automatically
+    passed as the ``object`` argument via the ``r:`` protocol — do NOT pass
+    ``object`` yourself.  For functions that use ``x`` instead of ``object``
+    (e.g. ``subset``, ``merge``), pass ``x`` explicitly.
+
+    Args:
+        function_name: Name of the Seurat function to call
+            (e.g. "NormalizeData", "FindVariableFeatures", "RunPCA").
+            Use ``list_seurat_functions`` to see available functions.
+        params: JSON string of keyword arguments for the function
+            (excluding ``object``, which is auto-injected).
+            Example: ``{"normalization.method": "LogNormalize", "scale.factor": 10000}``
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with status and content keys.
+    """
+    if not function_name:
+        return {
+            "status": "error",
+            "content": "Call `list_seurat_functions` first to find the right function.",
+        }
+
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    # Parse params JSON
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+
+    # Auto-inject the Seurat object (unless the caller explicitly passes object or x)
+    if "object" not in r_args and "x" not in r_args:
+        r_args["object"] = "r:seurat_obj"
+
+    tag = "seurat_analysis"
+
+    try:
+        result = await call_rfunction(
+            rfunction=function_name,
+            args=r_args,
+            tag=tag,
+            setup="library(Seurat)",
+            force_setup=False,  # daemon should already be alive from load_seurat
+            session_id=session_id,
+            _timeout=600,  # 10 min — most Seurat ops complete within this
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": (
+                f"Seurat function '{function_name}' timed out (10 minute limit). "
+                f"Try a different approach or check the data."
+            ),
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error in '{function_name}': {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    return {
+        "status": "success",
+        "content": result,
+    }
+
+
+# -- scplotter visualization tools -----------------------------------------
+
+
+@mcp.tool()
+def list_scplotter_functions() -> str:
+    """List available scplotter visualization functions and their descriptions.
+
+    scplotter is an R package for scRNA-seq data visualization that works with
+    Seurat objects. Use these functions to create single-cell-specific plots:
+    UMAP/tSNE embeddings, feature expression, violin plots, dot plots,
+    heatmaps, composition plots, and more.
+
+    Returns:
+        A list of function names with their descriptions.
+    """
+    out = []
+    for key, val in _get_scplotter_functions().items():
+        out.append(f"- {key}: {val}")
+    return "\n".join(out)
+
+
+@mcp.tool()
+def validate_scplotter_function(func: str) -> bool:
+    """Validate whether a function name is in the scplotter catalog.
+
+    Args:
+        func: The function name to validate.
+
+    Returns:
+        True if the function is in the catalog, False otherwise.
+    """
+    return func in _get_scplotter_functions()
+
+
+@mcp.tool()
+def get_scplotter_function_args(func: str) -> str:
+    """Get the documentation (parameters) for a scplotter visualization function.
+
+    Args:
+        func: The name of the scplotter function (e.g. "DimPlot", "FeaturePlot").
+
+    Returns:
+        The R documentation text for the function, listing all parameters.
+    """
+    func_file = Path(__file__).parent / "scplotter" / f"{func}.md"
+    if not func_file.exists():
+        return f"No documentation found for '{func}'."
+    out = func_file.read_text()
+    out += (
+        "\n\nFootnotes:\n\n"
+        "     You can also pass an argument ``devpars`` to define the\n\n"
+        "     device parameters for saving the plot.\n\n"
+        "     It is a dict (R list) with 3 keys: res, width and\n\n"
+        "     height, for the resolution, width and height, respectively.\n\n"
+        "     The resolution defaults to 70. The default width and height will\n\n"
+        "     be obtained from attr(p, 'width') and attr(p, 'height'). If not\n\n"
+        "     available, 10 and 7 will be used, respectively.\n"
+    )
+    return out
+
+
+@mcp.tool()
+async def call_scplotter_function(
+    function_name: str = "",
+    params: str = "{}",
+    session_id: str = "",
+) -> dict:
+    """Call a scplotter visualization function on the loaded Seurat object.
+
+    The Seurat object must already be loaded via ``load_seurat`` (or a prior
+    ``call_seurat_function`` that modified it).  The object is automatically
+    passed as the ``object`` argument via the ``r:`` protocol — do NOT pass
+    ``object`` yourself.
+
+    Args:
+        function_name: Name of the scplotter function to call
+            (e.g. "DimPlot", "FeaturePlot", "ViolinPlot", "DotPlot").
+            Use ``list_scplotter_functions`` to see available functions.
+        params: JSON string of keyword arguments for the function
+            (excluding ``object``, which is auto-injected).
+            Example: ``{"reduction": "umap", "group.by": "seurat_clusters"}``
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with status and content keys.
+        On success, content is a ``/resource/`` URL to the plot image.
+    """
+    if not function_name:
+        return {
+            "status": "error",
+            "content": "Call `list_scplotter_functions` first to find the right function.",
+        }
+
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    # Parse params JSON
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+
+    # Auto-inject the Seurat object (unless the caller explicitly passes object or x)
+    if "object" not in r_args and "x" not in r_args:
+        r_args["object"] = "r:seurat_obj"
+
+    tag = "seurat_analysis"
+
+    try:
+        result = await call_rfunction(
+            rfunction=function_name,
+            args=r_args,
+            tag=tag,
+            setup="library(scplotter)",
+            force_setup=False,  # daemon should already be alive from load_seurat
+            session_id=session_id,
+            _timeout=600,  # 10 min — most plots complete within this
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": (
+                f"scplotter function '{function_name}' timed out (10 minute limit). "
+                f"Try a simpler plot or check the data."
+            ),
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error in '{function_name}': {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    # Plot results come back as plot:// paths — convert to /resource/ URLs
+    if isinstance(result, str) and result.startswith("plot://"):
+        return {
+            "status": "success",
+            "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
+        }
+
+    return {
+        "status": "success",
+        "content": result,
     }
 
 

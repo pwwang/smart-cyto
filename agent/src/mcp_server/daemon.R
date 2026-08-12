@@ -215,9 +215,16 @@ while (TRUE) {
             }
         }
 
-        # Look up the function
+        # Look up the function — handle pkg::func and pkg:::func notation
         fn <- tryCatch(
-            get(fn_name, mode = "function"),
+            {
+                if (grepl("[:]{2,3}", fn_name)) {
+                    parts <- strsplit(fn_name, "[:]{2,3}")[[1]]
+                    get(parts[[2]], envir = asNamespace(parts[[1]]), mode = "function")
+                } else {
+                    get(fn_name, mode = "function")
+                }
+            },
             error = function(e) {
                 .log_message("ERROR", paste("Unknown function:", fn_name))
                 dbExecute(conn,
@@ -239,6 +246,19 @@ while (TRUE) {
                 if (is.null(devpars)) devpars <- list()
                 parsed_args$devpars <- NULL
                 result <- do_call(fn, parsed_args)
+
+                # Seurat objects can't be serialized — store in .GlobalEnv
+                # so subsequent calls can reference it via the r: protocol,
+                # and return a JSON-serializable status instead.
+                if (inherits(result, "Seurat")) {
+                    .GlobalEnv$seurat_obj <- result
+                    result <- list(
+                        ok = TRUE,
+                        message = paste0(fn_name, ": Seurat object updated (",
+                                         ncol(result), " cells x ",
+                                         nrow(result), " features)")
+                    )
+                }
 
                 # Serialize to JSON.  NULL needs special handling because
                 # jsonlite::toJSON(NULL) produces "{}", not "null".
