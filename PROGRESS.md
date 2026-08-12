@@ -8,7 +8,7 @@ starter-template remnants.
 
 ## What shipped this month
 
-### Jul 15 — feature burst 1 (6 commits)
+### feature burst 1 (6 commits)
 
 - **Resource handling & session management** (`314a442`) — plot PNGs served
   through the session server, `/resource/` path infrastructure
@@ -20,7 +20,7 @@ starter-template remnants.
   SelectIntegrationFeatures, SketchData, TopFeatures, TransferData
 - **Architecture docs** (`1c1efeb`) — first detailed CLAUDE.md
 
-### Aug 12 — feature burst 2 (5 commits)
+### feature burst 2 (5 commits)
 
 - **Seurat analysis + scplotter visualization toolsets** (`3c37093`) — 39
   Seurat analysis functions and 7 scplotter plot functions registered on the
@@ -35,7 +35,7 @@ starter-template remnants.
 - **Session history stability** (`80a7fc6`) — reliable history loading and
   auto-title refresh
 
-### Aug 12 — audit, fixes, cleanup, QC feature (15 commits, this session)
+### audit, fixes, cleanup, QC feature (15 commits, this session)
 
 A full code review pass per the standing instructions: verify the code, fix
 what's broken, and never trust the `.md` files.
