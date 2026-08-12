@@ -240,10 +240,14 @@ async def call_rfunction(
                 # plot:// paths are file paths, not JSON
                 if result and result.startswith("plot://"):
                     return result
-
-                raise RuntimeError(
-                    f"Unexpected result {result}. Expecting plot://..."
-                )
+                # NULL result — function returned nothing
+                if result == "null":
+                    return None
+                # Normal JSON result
+                try:
+                    return json.loads(result)
+                except (json.JSONDecodeError, TypeError):
+                    return result
             elif status == "error":
                 raise RuntimeError(error or "Unknown R error")
 
