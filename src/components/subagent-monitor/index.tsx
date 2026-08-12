@@ -46,6 +46,7 @@ function statusColor(status: string): string {
     case "running":
       return "bg-yellow-500";
     case "success":
+    case "completed":
       return "bg-green-500";
     case "error":
       return "bg-red-500";
@@ -63,6 +64,7 @@ function statusLabel(status: string): string {
     case "running":
       return "Running";
     case "success":
+    case "completed":
       return "Done";
     case "error":
       return "Error";
