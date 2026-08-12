@@ -345,7 +345,59 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    // Delete from both our SQLite table and the platform
+    // ── Cancel all running runs before deleting the thread ──────────────
+    // Without this, async subagents (which run on their own thread_ids)
+    // continue executing even after the parent session is gone.
+
+    // 1. Cancel subagent runs tracked in the parent thread's state.
+    try {
+      const stateRes = await proxyToAgent(`/threads/${slug}/state`);
+      if (stateRes.ok) {
+        const state = await stateRes.json();
+        const asyncTasks: Record<string, Record<string, unknown>> =
+          state?.values?.async_tasks ?? {};
+        const cancels: Promise<unknown>[] = [];
+        for (const task of Object.values(asyncTasks)) {
+          if (task.status === "running" || task.status === "pending") {
+            cancels.push(
+              proxyToAgent(
+                `/threads/${task.thread_id}/runs/${task.run_id}/cancel`,
+                { method: "POST" }
+              ).catch(() => {}) // best-effort — don't block delete on failure
+            );
+          }
+        }
+        // Fire all cancels concurrently
+        if (cancels.length > 0) await Promise.allSettled(cancels);
+      }
+    } catch {
+      // State fetch failed — proceed with delete anyway
+    }
+
+    // 2. Cancel any runs still active on the parent thread itself.
+    try {
+      const runsRes = await proxyToAgent(`/threads/${slug}/runs`);
+      if (runsRes.ok) {
+        const runs: Array<{ run_id: string; status: string }> =
+          await runsRes.json();
+        const cancels: Promise<unknown>[] = [];
+        for (const run of runs) {
+          if (run.status === "running" || run.status === "pending") {
+            cancels.push(
+              proxyToAgent(
+                `/threads/${slug}/runs/${run.run_id}/cancel`,
+                { method: "POST" }
+              ).catch(() => {})
+            );
+          }
+        }
+        if (cancels.length > 0) await Promise.allSettled(cancels);
+      }
+    } catch {
+      // Runs fetch failed — proceed with delete anyway
+    }
+
+    // ── Delete from both our SQLite table and the platform ──────────────
     const [sqliteRes] = await Promise.allSettled([
       proxyToAgent(`/sessions/${slug}`, { method: "DELETE" }),
       proxyToAgent(`/threads/${slug}`, { method: "DELETE" }),
