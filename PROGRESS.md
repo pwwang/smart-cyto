@@ -1,6 +1,6 @@
 # Smart-Cyto — Progress Report (Jul 15 → Aug 12, 2026)
 
-**26 commits** across three work bursts. The project went from "agent that can
+**27 commits** across three work bursts. The project went from "agent that can
 discover datasets and render sample-table plots" to "full scRNA-seq analysis
 agent" — Seurat analysis + scplotter visualization toolsets, automated QC
 reporting, a hardened resource-serving pipeline, and a codebase cleaned of all
@@ -90,6 +90,14 @@ what's broken, and never trust the `.md` files.
   plot failures return a note, not an error. The R daemon gained a guard so a
   missing `r:seurat_obj` writes a clean "call `load_seurat` first" error
   instead of crashing the daemon.
+- **Popup-able HTML QC report** — `run_qc_report` now also writes a
+  self-contained HTML report (summary table + violin plots) next to the plots,
+  served through the same `/resource/` pipeline, and returns its URL. The chat
+  message keeps just the summary table plus a `[View detailed QC report]`
+  link — clicking it opens a modal popup (new `ReportViewer` in the chat
+  layout, triggered by any `/resource/*.html` link) instead of navigating away.
+  The tool deliberately does not return the plot images inline, so the chat
+  stays compact and deterministic.
 
 #### Docs
 
@@ -112,6 +120,8 @@ what's broken, and never trust the `.md` files.
 | — run_qc_report on real data | ✅ per-sample summary (12 groups, pass rates, medians/means) + 3 violin plots |
 | — plot PNGs | ✅ on disk, served via `/resource/` (200, image/png, 1080×720) |
 | — plots in chat | ✅ embedded as markdown images (`![QC violin plots](/resource/…)`), served via the frontend proxy (200, image/png) |
+| — QC report in chat | ✅ summary table + `[View detailed QC report](/resource/…/qc_report.html)` link, no inline images (0 `![` occurrences); verified in a third end-to-end run |
+| — report popup | ✅ HTML report serves 200 text/html via the frontend proxy; its 3 violin PNGs serve 200 image/png; chat layout opens `/resource/*.html` links in a modal |
 | `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
 | `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
 | Agent import smoke (`SC_TESTING=true`) | ✅ |

@@ -7,6 +7,7 @@ from __future__ import annotations
 Uses FastMCP with streamable HTTP transport. Tools are loaded by the
 agent via langchain-mcp-adapters MultiServerMCPClient.
 """
+import asyncio
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from functools import lru_cache
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
-    call_rfunction,
+    call_rfunction, workdir,
 )
 
 SEURAT_FUNCTIONS_PATH = Path(__file__).parent / "seurat" / "functions.json"
@@ -560,6 +561,69 @@ async def call_scplotter_function(
 # -- QC reporting ------------------------------------------------------------
 
 
+def _render_qc_report_html(summary: dict, plot_urls: list[str], group_by: str, note: str = "") -> str:
+    """Build a self-contained HTML QC report (summary table + violin plots).
+
+    The images reference ``/resource/`` URLs, which the frontend proxies to
+    the agent server — the report works from any origin that proxies them.
+    """
+    import html as _html
+
+    thresholds = summary.get("thresholds", {})
+    rows = summary.get("summary", [])
+
+    head = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QC Report</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #1c1917; }}
+  h1 {{ font-size: 1.5rem; margin-bottom: .25rem; }}
+  .meta {{ color: #57534e; margin-bottom: 1.5rem; }}
+  table {{ border-collapse: collapse; font-size: .875rem; margin-bottom: 2rem; }}
+  th, td {{ border: 1px solid #d6d3d1; padding: .4rem .7rem; text-align: right; }}
+  th {{ background: #f5f5f4; }}
+  td:first-child, th:first-child {{ text-align: left; }}
+  img {{ max-width: 100%; border: 1px solid #e7e5e4; border-radius: .5rem; margin-bottom: 1rem; }}
+  .note {{ color: #b45309; }}
+</style>
+</head>
+<body>
+<h1>QC Report</h1>
+<p class="meta">Grouped by: {_html.escape(group_by)}"""
+    if thresholds:
+        head += (
+            " · Thresholds: min_features "
+            f"{_html.escape(str(thresholds.get('min_features', '')))}"
+            ", min_counts "
+            f"{_html.escape(str(thresholds.get('min_counts', '')))}"
+            ", max_percent_mt "
+            f"{_html.escape(str(thresholds.get('max_percent_mt', '')))}"
+        )
+    head += "</p>\n<table><thead><tr>"
+    cols = ("group", "n_cells", "n_passing", "pass_rate",
+            "median_nCount_RNA", "median_nFeature_RNA", "median_percent.mt")
+    for c in cols:
+        head += f"<th>{_html.escape(c)}</th>"
+    head += "</tr></thead><tbody>\n"
+    body = ""
+    for r in rows:
+        body += "<tr>"
+        for c in cols:
+            v = r.get(c, "")
+            body += f"<td>{_html.escape(str(v))}</td>"
+        body += "</tr>\n"
+    body += "</tbody></table>\n"
+    if plot_urls:
+        body += "<h2>Violin plots</h2>\n"
+        for u in plot_urls:
+            body += f'<img src="{_html.escape(u)}" alt="QC violin plot">\n'
+    if note:
+        body += f'<p class="note">{_html.escape(note)}</p>\n'
+    return head + body + "</body>\n</html>\n"
+
+
 @mcp.tool()
 async def run_qc_report(
     session_id: str = "",
@@ -582,8 +646,11 @@ async def run_qc_report(
         Dict with status and content keys.
         On success, content is a dict with:
         - ``summary``: per-group table of QC metrics
-        - ``plot_urls``: list of ``/resource/`` URLs for the violin plots
-          (embed each in your response as ``![plot title](<url>)``)
+        - ``report_url``: ``/resource/`` URL of a self-contained HTML report
+          with the summary table and the violin plots. Present the summary
+          in chat and link the report as
+          ``[View detailed QC report](<report_url>)`` — the plot images are
+          inside the report page, NOT returned inline.
         - ``note``: any non-fatal issues (e.g. a plot that failed to render)
     """
     if not session_id:
@@ -665,11 +732,26 @@ async def run_qc_report(
         except Exception as e:
             notes.append(f"plot failed for {metric}: {e}")
 
+    # Write a self-contained HTML report next to the plots so it's served
+    # through the same /resource/ pipeline (working-directory restricted).
+    report_url = ""
+    try:
+        wdir = await workdir(session_id)
+        report_path = wdir / "seurat_analysis-output" / "qc_report.html"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        html = _render_qc_report_html(
+            result, plot_urls, group_by, note="; ".join(notes) if notes else ""
+        )
+        await asyncio.to_thread(report_path.write_text, html)
+        report_url = "/resource/" + str(report_path).lstrip("/")
+    except Exception as e:
+        notes.append(f"report file failed: {e}")
+
     return {
         "status": "success",
         "content": {
             "summary": result,
-            "plot_urls": plot_urls,
+            "report_url": report_url,
             "note": "; ".join(notes) if notes else "",
         },
     }

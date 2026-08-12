@@ -55,7 +55,11 @@ product being sold.
   (cell counts, pass rate, nCount_RNA / nFeature_RNA / percent.mt distributions)
   per sample and render QC violin plots in a single tool call. The default
   `group_by` is the `Sample` column of the sample table; pass another column
-  name if the data groups differently.
+  name if the data groups differently. Present the summary table in chat and
+  link the detailed report as `[View detailed QC report](<report_url>)` — the
+  link opens a popup with the full report including the violin plots. The
+  tool does NOT return the plot images — they are only inside the report
+  page, so there is nothing to embed inline.
 - **Run analysis steps** using `call_seurat_function` tool. This calls Seurat
   functions on the in-memory object via the R daemon. Use `list_seurat_functions`
   to see available functions and `get_seurat_function_args` to check their
