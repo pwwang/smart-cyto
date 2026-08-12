@@ -74,6 +74,16 @@ for (f in sort(plot_funcs)) {
     close(fcon)
 }
 
+# Remove stale docs for functions no longer in the catalog
+stale <- setdiff(
+    list.files(PLOTTHIS_DIR, pattern = "\\.md$"),
+    paste0(names(func_descr), ".md")
+)
+if (length(stale)) {
+    unlink(file.path(PLOTTHIS_DIR, stale))
+    cat(sprintf("Removed %d stale doc(s): %s\n", length(stale), paste(stale, collapse = ", ")))
+}
+
 con <- file(file.path(PLOTTHIS_DIR, "functions.json"), "w")
 writeLines(jsonlite::toJSON(func_descr, auto_unbox = TRUE, pretty = TRUE), con)
 close(con)
