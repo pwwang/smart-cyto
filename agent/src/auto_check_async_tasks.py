@@ -13,7 +13,7 @@ from src.config import AGENT_URL
 
 
 class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
-    def __init__(self, deployment_url: str | None = None):
+    def __init__(self):
         super().__init__()
         self.deployment_url = AGENT_URL
         self._async_client = None

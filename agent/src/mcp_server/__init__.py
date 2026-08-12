@@ -149,7 +149,12 @@ def get_client() -> MultiServerMCPClient:
 
 
 def get_tools(agent: str):
-    """Get the tools for an MCP server."""
+    """Get the tools for an MCP server.
+
+    Runs at import time: every graph-import path (main agent, subagents)
+    needs the tool schemas synchronously, so an asyncio.run here is the
+    intended blocking entry point.
+    """
     if _IS_MCP_SERVER:
         return []  # server-side: no tools to return
     client = get_client()
