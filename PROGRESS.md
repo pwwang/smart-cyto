@@ -111,11 +111,13 @@ what's broken, and never trust the `.md` files.
 | — load_seurat on real data | ✅ 43,194 cells × 18,931 features, first try |
 | — run_qc_report on real data | ✅ per-sample summary (12 groups, pass rates, medians/means) + 3 violin plots |
 | — plot PNGs | ✅ on disk, served via `/resource/` (200, image/png, 1080×720) |
+| — plots in chat | ✅ embedded as markdown images (`![QC violin plots](/resource/…)`), served via the frontend proxy (200, image/png) |
 | `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
 | `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
 | Agent import smoke (`SC_TESTING=true`) | ✅ |
 
-The end-to-end run found three real bugs (all fixed and regression-tested):
+The end-to-end runs found four real bugs (all fixed; the daemon bugs
+regression-tested):
 
 1. **Daemon split-brain** — heartbeat freezes during long calls, so Python
    falsely declared the daemon dead mid-`load_seurat`, relaunched a second
@@ -127,6 +129,11 @@ The end-to-end run found three real bugs (all fixed and regression-tested):
 3. **Broken scplotter calls** — the LLM's bare function names (`CellStatPlot`)
    were passed to the daemon unqualified; scplotter functions only resolve in
    the package namespace. The tool now prefixes `scplotter::`.
+4. **Plots invisible in chat** — `run_qc_report` returned working plot URLs,
+   but the system prompt only said they "render as images" without giving the
+   markdown syntax, so the LLM pasted them as bare text. `main_sys.md` and the
+   plot-tool docstrings now instruct embedding each `/resource/` URL as a
+   markdown image (`![title](/resource/…)`); verified in a second end-to-end run.
 
 **Not re-verified:** the Docker image build (static verification only — the
 previously failing import is fixed; no Docker daemon in this environment).

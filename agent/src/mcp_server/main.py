@@ -474,7 +474,8 @@ async def call_scplotter_function(
 
     Returns:
         Dict with status and content keys.
-        On success, content is a ``/resource/`` URL to the plot image.
+        On success, content is a ``/resource/`` URL to the plot image —
+        embed it in your response as a markdown image: ``![plot title](<url>)``.
     """
     if not function_name:
         return {
@@ -582,6 +583,7 @@ async def run_qc_report(
         On success, content is a dict with:
         - ``summary``: per-group table of QC metrics
         - ``plot_urls``: list of ``/resource/`` URLs for the violin plots
+          (embed each in your response as ``![plot title](<url>)``)
         - ``note``: any non-fatal issues (e.g. a plot that failed to render)
     """
     if not session_id:
