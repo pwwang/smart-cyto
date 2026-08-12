@@ -32,6 +32,66 @@ mcp = FastMCP(
 
 
 @mcp.tool()
+async def read_sampletable(session_id: str = "") -> dict:
+    """Read the session's sample table and return column metadata.
+
+    Call this FIRST before choosing plot parameters — it tells you exactly
+    which columns exist, their data types, and unique values for categorical
+    columns so you can pick valid column names for ``x``, ``y``, ``group_by``,
+    ``fill_by``, etc.
+
+    Args:
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with ``columns`` (list of {name, type, unique_values?} objects),
+        ``preview`` (first 5 rows as list of dicts), and ``row_count``.
+    """
+    import pandas as pd
+
+    if not session_id:
+        return {"error": "`session_id` is required but was not provided."}
+
+    table_path = await samples_table_path(session_id)
+    if not table_path.exists():
+        return {
+            "error": (
+                f"No sample table found for session '{session_id}'. "
+                f"Run the discover_dataset_agent before visualizing."
+            )
+        }
+
+    try:
+        df = pd.read_csv(table_path, sep="\t")
+    except Exception as e:
+        return {"error": f"Error reading sample table: {e}"}
+
+    columns = []
+    for col in df.columns:
+        dtype = df[col].dtype
+        if dtype == "object" or dtype == "category":
+            col_type = "categorical"
+            unique_vals = df[col].dropna().unique().tolist()[:20]
+        elif "int" in str(dtype) or "float" in str(dtype):
+            col_type = "numeric"
+            unique_vals = None
+        else:
+            col_type = str(dtype)
+            unique_vals = None
+
+        col_info: dict = {"name": col, "type": col_type}
+        if unique_vals is not None:
+            col_info["unique_values"] = unique_vals
+        columns.append(col_info)
+
+    return {
+        "columns": columns,
+        "preview": df.head(5).to_dict(orient="records"),
+        "row_count": len(df),
+    }
+
+
+@mcp.tool()
 def list_plot_functions() -> str:
     """List plotting functions and their descriptions from the plotthis package
     so that the agent can choose the best one for the request.
