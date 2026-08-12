@@ -1,7 +1,7 @@
 [project]
-name="sample-agent"
+name="smart-cyto-agent"
 version="0.1.0"
-description="A LangGraph agent"
+description="Smart-Cyto scRNA-seq analysis agent"
 requires-python=">=3.12"
 dependencies=[
   "langchain>=1.2.15",
@@ -23,13 +23,14 @@ dependencies=[
   "aiosqlite>=0.20.0",
   "mcp>=1.12.0",
   "langchain-mcp-adapters>=0.1.0",
+  "httpx>=0.28.0",
+  "langgraph-sdk>=0.1.0",
+  "pandas>=3.0.3",
+  "h5py>=3.16.0",
 ]
 
 [project.optional-dependencies]
 mcp = [
-    "h5py>=3.16.0",
-    "liquidpy>=0.9.0",
-    "pandas>=3.0.3",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
 ]
