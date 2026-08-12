@@ -168,6 +168,17 @@ for (f in sort(include)) {
     close(fcon)
 }
 
+# Remove stale docs for functions no longer in the catalog. Keep
+# LoadSeuratAndPerformQC.md — an intentional workflow doc, not a catalog entry.
+stale <- setdiff(
+    list.files(SEURAT_DIR, pattern = "\\.md$"),
+    c(paste0(names(func_descr), ".md"), "LoadSeuratAndPerformQC.md")
+)
+if (length(stale)) {
+    unlink(file.path(SEURAT_DIR, stale))
+    cat(sprintf("Removed %d stale doc(s): %s\n", length(stale), paste(stale, collapse = ", ")))
+}
+
 con <- file(file.path(SEURAT_DIR, "functions.json"), "w")
 writeLines(jsonlite::toJSON(func_descr, auto_unbox = TRUE, pretty = TRUE), con)
 close(con)
