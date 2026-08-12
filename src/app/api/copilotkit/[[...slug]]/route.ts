@@ -66,6 +66,9 @@ const defaultAgent = new LangGraphAgent({
     "http://localhost:8123",
   graphId: "main_agent",
   langsmithApiKey: process.env.LANGSMITH_API_KEY || "",
+  assistantConfig: {
+    recursion_limit: 10000,
+  },
 });
 
 // Patch runAgentStream on the PROTOTYPE (not the instance) because the

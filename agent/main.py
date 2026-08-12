@@ -2,6 +2,7 @@
 This is the main entry point for the agent.
 It defines the workflow graph, state, tools, nodes and edges.
 """
+
 from pathlib import Path
 from copilotkit import CopilotKitMiddleware
 from deepagents import create_deep_agent
@@ -12,6 +13,7 @@ import src.patches  # noqa: F401 — monkey-patches deepagents for session_id sh
 from src.auto_check_async_tasks import AutoCheckAsyncTasksMiddleware
 from src.auto_title_middleware import AutoTitleMiddleware
 from src.config import model
+
 # from src.subagents.demo import spec as demo_subagent
 from src.subagents.discover_dataset import agent as dd_subagent
 from src.subagents.visualize_sampletable import spec as viz_subagent
@@ -30,6 +32,6 @@ agent = create_deep_agent(
     system_prompt=(
         Path(__file__).parent.joinpath("src", "prompts", "main_sys.md").read_text()
     ),
-)
+).with_config({"recursion_limit": 200})
 
 graph = agent
