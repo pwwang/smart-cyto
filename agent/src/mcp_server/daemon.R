@@ -208,10 +208,32 @@ while (TRUE) {
             error = function(e) list()
         )
         if (is.null(parsed_args)) parsed_args <- list()
+
+        # Evaluate r: args. An uncaught eval error (e.g. a missing
+        # r:seurat_obj) would crash the whole daemon loop — write a clean
+        # call error instead, and skip execution.
+        r_args_ok <- TRUE
         for (key in names(parsed_args)) {
             val <- parsed_args[[key]]
             if (is.character(val) && length(val) == 1 && startsWith(val, "r:")) {
-                parsed_args[[key]] <- eval(parse(text = substring(val, 3)))
+                evaled <- tryCatch(
+                    eval(parse(text = substring(val, 3))),
+                    error = function(e) {
+                        .log_message("ERROR", paste("Bad r: argument", key, ":", conditionMessage(e)))
+                        dbExecute(conn,
+                            paste0("UPDATE calls SET status = 'error',",
+                                   " finished_at = datetime('now'),",
+                                   " error = ? WHERE id = ?"),
+                            list(paste("Error evaluating r: argument '", key, "': ", conditionMessage(e), sep = ""), call_id)
+                        )
+                        NULL
+                    }
+                )
+                if (is.null(evaled)) {
+                    r_args_ok <- FALSE
+                    break
+                }
+                parsed_args[[key]] <- evaled
             }
         }
 
@@ -237,7 +259,7 @@ while (TRUE) {
             }
         )
 
-        if (!is.null(fn)) {
+        if (!is.null(fn) && r_args_ok) {
             # Execute — wrap everything (including JSON serialization) so
             # a non-serializable return value (e.g. ggplot) doesn't crash the daemon.
             .log_message("DEBUG", sprintf("Call #%d: executing", call_id))

@@ -51,6 +51,11 @@ product being sold.
   quality control, and stores the object in memory for downstream analysis.
   **Always call `get_load_seurat_args` first** to discover available QC and
   loading parameters before constructing the `params` JSON.
+- **Report QC** — after loading, call `run_qc_report` to summarize QC metrics
+  (cell counts, pass rate, nCount_RNA / nFeature_RNA / percent.mt distributions)
+  per sample and render QC violin plots in a single tool call. The default
+  `group_by` is the `Sample` column of the sample table; pass another column
+  name if the data groups differently.
 - **Run analysis steps** using `call_seurat_function` tool. This calls Seurat
   functions on the in-memory object via the R daemon. Use `list_seurat_functions`
   to see available functions and `get_seurat_function_args` to check their

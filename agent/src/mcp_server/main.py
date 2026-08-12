@@ -551,5 +551,122 @@ async def call_scplotter_function(
     }
 
 
+# -- QC reporting ------------------------------------------------------------
+
+
+@mcp.tool()
+async def run_qc_report(
+    session_id: str = "",
+    group_by: str = "Sample",
+) -> dict:
+    """Generate an automated QC report for the loaded Seurat object.
+
+    Call this AFTER ``load_seurat``. Computes per-group QC summary
+    statistics (cell counts, pass rate against standard QC thresholds,
+    median/mean of nCount_RNA / nFeature_RNA / percent.mt) and renders
+    violin plots of each metric per group.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        group_by: Metadata column that defines the QC groups
+            (default: "Sample"). Falls back to a single "All" group if
+            the column does not exist.
+
+    Returns:
+        Dict with status and content keys.
+        On success, content is a dict with:
+        - ``summary``: per-group table of QC metrics
+        - ``plot_urls``: list of ``/resource/`` URLs for the violin plots
+        - ``note``: any non-fatal issues (e.g. a plot that failed to render)
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    qc_report_r = Path(__file__).parent / "qc_report.R"
+    setup = f"source('{qc_report_r}')\n"
+
+    tag = "seurat_analysis"
+
+    # Call 1: QC summary table. force_setup re-sources the helper while the
+    # daemon's .GlobalEnv (with seurat_obj from load_seurat) survives.
+    # The in-memory Seurat object is passed via the r: protocol.
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_qc_report",
+            args={"object": "r:seurat_obj", "group_by": group_by},
+            tag=tag,
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=600,
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": "QC report timed out (10 minute limit).",
+        }
+    except RuntimeError as e:
+        msg = str(e)
+        if "not found" in msg.lower() and "seurat_obj" in msg:
+            return {
+                "status": "error",
+                "content": (
+                    "No Seurat object is loaded. "
+                    "Call `load_seurat` first, then re-run `run_qc_report`."
+                ),
+            }
+        return {
+            "status": "error",
+            "content": f"R error generating QC report: {msg}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    # Call 2 (best-effort): one violin plot per QC metric, per group.
+    # A plot failure never fails the whole tool — the table is the report.
+    plot_urls = []
+    notes = []
+    for metric in ("nCount_RNA", "nFeature_RNA", "percent.mt"):
+        try:
+            plot = await call_rfunction(
+                rfunction="scplotter::CellStatPlot",
+                args={
+                    "object": "r:seurat_obj",
+                    "ident": metric,
+                    "group_by": group_by,
+                    "plot_type": "violin",
+                    "devpars": {"res": 90, "width": 12, "height": 8},
+                },
+                tag=tag,
+                setup="library(scplotter)",
+                force_setup=False,
+                session_id=session_id,
+                _timeout=600,
+            )
+            if isinstance(plot, str) and plot.startswith("plot://"):
+                plot_urls.append(
+                    "/resource/" + plot.removeprefix("plot://").lstrip("/")
+                )
+            else:
+                notes.append(f"no plot returned for {metric}")
+        except Exception as e:
+            notes.append(f"plot failed for {metric}: {e}")
+
+    return {
+        "status": "success",
+        "content": {
+            "summary": result,
+            "plot_urls": plot_urls,
+            "note": "; ".join(notes) if notes else "",
+        },
+    }
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")
