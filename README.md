@@ -1,206 +1,122 @@
-# CopilotKit <> LangGraph Starter
+# Smart-Cyto
 
-This is a starter template for building AI agents using [LangGraph](https://www.langchain.com/langgraph) and [CopilotKit](https://copilotkit.ai). It provides a modern Next.js application with an integrated LangGraph agent to be built on top of.
+An AI agent for single-cell RNA-sequencing data analysis. Built with
+[CopilotKit v2](https://copilotkit.ai) (Next.js frontend) and
+[LangGraph](https://www.langchain.com/langgraph) (Python agent) using the
+ReAct pattern — the agent plans the analysis, executes it through tools, and
+interprets the results in biological terms.
 
-https://github.com/user-attachments/assets/47761912-d46a-4fb3-b9bd-cb41ddd02e34
+The agent discovers scRNA-seq datasets on disk, builds a sample table, loads
+Seurat objects, runs standard analysis workflows (normalization, PCA/UMAP,
+clustering, differential expression), and produces publication-quality
+plots — all through a chat interface.
+
+## Architecture at a glance
+
+Two servers run concurrently during development:
+
+| Server | Port | What it does |
+|--------|------|--------------|
+| Next.js (`npm run dev:ui`) | 3000 | Chat UI, session management, `/api/copilotkit` runtime, `/resource/` plot proxy |
+| LangGraph agent (`npm run dev:agent`) | 8123 | `langgraph-cli dev` serving the agent graph + FastMCP tool servers |
+
+Requests flow: **browser → `/api/copilotkit` → LangGraph agent → MCP tools / subagents → R daemon → results back as chat messages and `/resource/` plot URLs**.
+
+Key components:
+
+- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 13 MCP tools
+  (sample table editing, Seurat function calls, scplotter visualizations,
+  automated QC reports) plus two subagents for dataset discovery and
+  sample-table plotting.
+- **MCP servers** (`agent/src/mcp_server/`) — three FastMCP servers that run
+  either as local STDIO subprocesses or over streamable HTTP for cloud
+  deployment.
+- **R daemon** — a long-lived R subprocess (SQLite-backed IPC) that keeps
+  Seurat objects and loaded packages in memory across tool calls, avoiding
+  30–60s reloads on every call.
+- **Sessions** — SQLite-backed checkpoints and session metadata; conversation
+  state survives server restarts.
+
+See [CLAUDE.md](CLAUDE.md) for the full architecture: the R daemon protocol,
+MCP transport modes, subagent design, state persistence, and API routes.
 
 ## Prerequisites
 
-- Node.js 18+
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) (Python package manager)
-- Any of the following package managers:
-  - npm (default)
-  - [pnpm](https://pnpm.io/installation)
-  - [yarn](https://classic.yarnpkg.com/lang/en/docs/install/)
-  - [bun](https://bun.sh/)
-- OpenAI API Key (for the LangGraph agent)
+- Node.js 20+
+- Python 3.13 and [uv](https://docs.astral.sh/uv/) (Python package manager)
+- An LLM API key — the model is configured via `SC_LLM_*` env vars (any
+  OpenAI-compatible endpoint; DeepSeek thinking models supported)
+- Optional: an R installation with Seurat / plotthis / scplotter for the
+  analysis tools
 
-## Getting Started
-
-1. Install dependencies using your preferred package manager:
+## Getting started
 
 ```bash
-# Using npm (default)
-npm install
-
-# Using pnpm
-pnpm install
-
-# Using yarn
-yarn install
-
-# Using bun
-bun install
+npm install          # frontend deps (also runs `uv sync` for the agent)
+cp .env.example .env # then fill in SC_LLM_MODEL and SC_LLM_API_KEY
+npm run dev          # starts Next.js on :3000 + agent on :8123
 ```
 
-This will also install the Python agent dependencies via `uv sync`.
+Environment variables: see [.env.example](.env.example) and the table in
+[CLAUDE.md](CLAUDE.md#environment-variables). `SC_LLM_MODEL` is required;
+set `SC_TESTING=true` to run with a mock LLM.
 
-2. Set up your environment variables:
+## Available scripts
 
-```bash
-cp .env.example .env
-```
+| Script | Purpose |
+|--------|---------|
+| `dev` | Starts both UI and agent servers concurrently |
+| `dev:debug` | Development servers with debug logging |
+| `dev:ui` | Next.js only |
+| `dev:agent` | LangGraph agent only (`langgraph-cli dev`) |
+| `build` | Next.js production build (standalone output) |
+| `start` | Run the production build |
+| `install:agent` | `uv sync` in `agent/` |
 
-Then edit the `.env` file and add your OpenAI API key:
-
-```bash
-OPENAI_API_KEY=your-openai-api-key-here
-```
-
-3. Start the development server:
-
-```bash
-# Using npm (default)
-npm run dev
-
-# Using pnpm
-pnpm dev
-
-# Using yarn
-yarn dev
-
-# Using bun
-bun run dev
-```
-
-This will start both the UI and agent servers concurrently.
-
-## Available Scripts
-
-The following scripts can also be run using your preferred package manager:
-
-- `dev` - Starts both UI and agent servers in development mode
-- `dev:debug` - Starts development servers with debug logging enabled
-- `dev:ui` - Starts only the Next.js UI server
-- `dev:agent` - Starts only the LangGraph agent server
-- `build` - Builds the Next.js application for production
-- `start` - Starts the production server
-- `install:agent` - Installs Python dependencies for the agent
-
-## Project Structure
+## Project structure
 
 ```
-├── src/                         # Next.js frontend source
+├── src/                    # Next.js frontend
 │   ├── app/
-│   │   ├── page.tsx             # Main page
-│   │   └── api/copilotkit/      # CopilotKit API route
-│   ├── components/
-│   │   ├── example-canvas/      # Todo list UI
-│   │   ├── example-layout/      # Layout: chat + canvas side-by-side
-│   │   └── generative-ui/       # Example generative UI components
-│   └── hooks/
-├── agent/                       # LangGraph Python agent
-│   ├── main.py                  # Agent entry point
+│   │   ├── page.tsx        # Chat + session sidebar
+│   │   ├── api/copilotkit/ # CopilotKit runtime ↔ LangGraph bridge
+│   │   ├── api/sessions/   # Session CRUD proxy
+│   │   ├── api/subagent-*  # Async subagent status/result polling
+│   │   └── resource/       # Plot PNG proxy to the agent server
+│   ├── components/         # Chat UI, session list, subagent monitor
+│   └── hooks/              # Theme, session context, suggestions
+├── agent/                  # Python LangGraph agent
+│   ├── main.py             # Agent entry point (create_deep_agent)
+│   ├── langgraph.json      # Graph/checkpointer/env config
 │   └── src/
-│       ├── todos.py             # Todo tools and state schema
-│       └── query.py             # Example data query tool
-├── scripts/                     # Agent setup and run scripts
-│   ├── setup-agent.sh / .bat
-│   └── run-agent.sh / .bat
-├── public/                      # Static assets
-├── next.config.ts
-├── tsconfig.json
-└── package.json
+│       ├── config.py       # SC_* env-driven model configuration
+│       ├── mcp_server/     # FastMCP servers, R daemon, QC report
+│       ├── subagents/      # discover_dataset, visualize_sampletable
+│       ├── patches/        # Import-time library patches
+│       └── session_server.py  # Sessions REST API + /resource/ serving
+├── scripts/                # Agent setup and run scripts
+└── docker-compose.test.yml # aimock + agent + app test stack
 ```
 
-## A2UI — Agent-to-User Interface
+## Testing
 
-This starter includes [A2UI](https://a2ui.org/specification/) support, allowing the agent to generate rich, interactive UI surfaces declaratively. Instead of returning plain text, the agent sends a JSON description of the UI it wants to render, and the frontend turns it into real components.
+The agent has 7 pytest tests for the R daemon IPC layer. From `agent/`:
 
-### How it works
+```bash
+SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
+```
 
-A2UI uses three concepts:
+The frontend type-checks with `npx tsc --noEmit` (enforced during `next build`).
 
-1. **Catalog** — a set of component definitions (schema) paired with React renderers. Registered once in `layout.tsx` via `<CopilotKitProvider a2ui={{ catalog: demonstrationCatalog }}>`.
-2. **Surface** — a rendered UI instance. The agent creates a surface, sets its components, and binds data to it.
-3. **Operations** — the agent returns `a2ui.render(operations=[...])` from a tool, which the middleware streams to the frontend.
+## Deployment
 
-### Two patterns
-
-| Pattern            | Description                                                                   | Agent tool       | Frontend                                    |
-| ------------------ | ----------------------------------------------------------------------------- | ---------------- | ------------------------------------------- |
-| **Fixed schema**   | Pre-defined component layout. Only the data changes per invocation.           | `search_flights` | Schema in `a2ui/schemas/flight_schema.json` |
-| **Dynamic schema** | A secondary LLM generates both components and data based on the conversation. | `generate_a2ui`  | Components decided at runtime               |
-
-Both patterns use the same catalog on the frontend — the difference is where the component tree comes from.
-
-### Key files
-
-| Purpose                              | Path                                               |
-| ------------------------------------ | -------------------------------------------------- |
-| Catalog definitions (Zod schemas)    | `src/app/declarative-generative-ui/definitions.ts` |
-| Catalog renderers (React components) | `src/app/declarative-generative-ui/renderers.tsx`  |
-| Catalog registration                 | `src/app/layout.tsx`                               |
-| Fixed-schema agent tool              | `agent/src/a2ui_fixed_schema.py`                   |
-| Dynamic-schema agent tool            | `agent/src/a2ui_dynamic_schema.py`                 |
-| Flight schema JSON                   | `agent/src/a2ui/schemas/flight_schema.json`        |
-| Showcase config                      | `showcase.json`                                    |
-
-### Adding a custom component
-
-1. **Define** the component schema in `definitions.ts`:
-
-   ```typescript
-   MyWidget: {
-     description: "A brief description for the agent.",
-     props: z.object({ title: z.string(), value: z.number() }),
-   },
-   ```
-
-2. **Render** it in `renderers.tsx`:
-
-   ```typescript
-   MyWidget: ({ props }) => (
-     <div>{props.title}: {props.value}</div>
-   ),
-   ```
-
-   Renderers are type-checked against the definitions — TypeScript will error if props don't match.
-
-3. **Use it** from the agent. The component is automatically available to both fixed-schema templates and the dynamic-schema LLM.
-
-### Adding a new fixed-schema tool
-
-1. Create a JSON schema file in `agent/src/a2ui/schemas/` describing the component tree.
-2. Create a Python tool that loads the schema with `a2ui.load_schema()` and returns `a2ui.render(operations=[...])` with your data. See `a2ui_fixed_schema.py` for the pattern.
-
-### Showcase mode
-
-`showcase.json` controls which suggestion pills are visually highlighted. Set `"showcase": "a2ui"` to highlight the A2UI demos, or `"showcase": "default"` for no highlights. This is configured automatically when scaffolding via `npx copilotkit create --framework a2ui`.
-
-### Further reading
-
-- [A2UI Specification](https://a2ui.org/specification/)
-- [CopilotKit A2UI Documentation](https://docs.copilotkit.ai)
+In Docker, the agent must be deployed separately (LangGraph Cloud or `langgraph
+up`) — `langgraph-cli dev` requires Docker-in-Docker. The Docker image contains
+only the Next.js frontend; `docker-compose.test.yml` runs the full stack with a
+mock LLM.
 
 ## Documentation
 
-- [LangGraph Documentation](https://langchain-ai.github.io/langgraph/) - Learn more about LangGraph and its features
-- [CopilotKit Documentation](https://docs.copilotkit.ai) - Explore CopilotKit's capabilities
-
-## Contributing
-
-Feel free to submit issues and enhancement requests! This starter is designed to be easily extensible.
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Troubleshooting
-
-### Agent Connection Issues
-
-If you see "I'm having trouble connecting to my tools", make sure:
-
-1. The LangGraph agent is running on port 8123
-2. Your OpenAI API key is set correctly
-3. Both servers started successfully
-
-### Python Dependencies
-
-If you encounter Python import errors:
-
-```bash
-npm run install:agent
-```
+- [CLAUDE.md](CLAUDE.md) — detailed architecture and environment reference
+- [LangGraph Documentation](https://langchain-ai.github.io/langgraph/)
+- [CopilotKit Documentation](https://docs.copilotkit.ai)
