@@ -104,18 +104,33 @@ what's broken, and never trust the `.md` files.
 
 | Check | Result |
 |-------|--------|
-| pytest suite (R daemon IPC, 7 tests) | ✅ 7/7, ran twice |
+| pytest suite (R daemon IPC, now 8 tests) | ✅ 8/8 |
 | `npx tsc --noEmit` | ✅ clean |
 | `next build` with `ignoreBuildErrors: false` | ✅ green |
-| `run_qc_report` happy path through real R daemon | ✅ summary + 3 violin plots (300-cell test object, S1/S2 groups) |
+| **End-to-end via API on real data** (live deepseek LLM, `workdir/prepared-data`, 12 samples / 343MB) | ✅ discover → load_seurat → run_qc_report in one conversation |
+| — load_seurat on real data | ✅ 43,194 cells × 18,931 features, first try |
+| — run_qc_report on real data | ✅ per-sample summary (12 groups, pass rates, medians/means) + 3 violin plots |
+| — plot PNGs | ✅ on disk, served via `/resource/` (200, image/png, 1080×720) |
 | `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
 | `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
 | Agent import smoke (`SC_TESTING=true`) | ✅ |
 
-**Not re-verified this session (offline):** live-LLM chat flows end-to-end
-(no API key/network available) and the Docker image build (static verification
-only — the previously failing import is fixed). Neither is known-broken; both
-need a networked environment.
+The end-to-end run found three real bugs (all fixed and regression-tested):
+
+1. **Daemon split-brain** — heartbeat freezes during long calls, so Python
+   falsely declared the daemon dead mid-`load_seurat`, relaunched a second
+   daemon on the same DB, and the two processes split the queue (session state
+   landed in one, later calls ran in the other). Liveness is now PID-based.
+2. **Masked errors** — a failed `r:` argument evaluation was overwritten by a
+   misleading "Unknown function" from the function lookup. Lookup is skipped
+   when the `r:` eval fails, so errors name the real cause.
+3. **Broken scplotter calls** — the LLM's bare function names (`CellStatPlot`)
+   were passed to the daemon unqualified; scplotter functions only resolve in
+   the package namespace. The tool now prefixes `scplotter::`.
+
+**Not re-verified:** the Docker image build (static verification only — the
+previously failing import is fixed; no Docker daemon in this environment).
+Needs a networked/CI environment.
 
 ## Next steps
 

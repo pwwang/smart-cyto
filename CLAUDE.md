@@ -256,9 +256,12 @@ without corruption. The DB has two tables:
 2. **Subsequent calls**: Same daemon process handles new jobs. Data/packages
    loaded by `setup` remain in memory — **no reload needed**.
 
-3. **Heartbeat**: Daemon writes `Systime()` to `daemon_state.heartbeat` every
-   second. Python considers the daemon dead if heartbeat is stale >30s or PID
-   is no longer running (`os.kill(pid, 0)`).
+3. **Liveness**: The daemon writes `Systime()` to `daemon_state.heartbeat` every
+   second, but Python bases liveness on the PID alone (`os.kill(pid, 0)`). The
+   heartbeat freezes during any long call (it's written only between calls), so
+   staleness must not be treated as death — doing so relaunched a second daemon
+   on the same DB and split the job queue (and the `.GlobalEnv` state) between
+   two processes. A PID that no longer exists still fails fast.
 
 4. **Idle shutdown**: After `--stop-after` seconds (default 3600) with no pending
    calls, the daemon exits cleanly (`DELETE FROM daemon_state`, disconnect DB).
