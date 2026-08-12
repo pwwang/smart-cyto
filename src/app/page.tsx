@@ -34,19 +34,34 @@ export default function HomePage() {
 
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
-  // Timers for delayed sidebar refresh after first exchange
-  const titleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  // Keep a stable ref to the agent so effects don't depend on the unstable
+  // CopilotKit proxy reference (which changes on every streaming update).
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
+
+  // Track whether title-refresh timers have been scheduled for this session.
+  // Use a string (session ID) rather than a boolean so the flag resets
+  // automatically when the session changes.
+  const titleTimersScheduledRef = useRef<string | null>(null);
+  // Track pending timer IDs so we can clean them up on session switch
+  const titleTimerIdsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   // Clear any pending title-refresh timers when switching sessions
   useEffect(() => {
-    for (const t of titleTimersRef.current) clearTimeout(t);
-    titleTimersRef.current = [];
+    for (const t of titleTimerIdsRef.current) clearTimeout(t);
+    titleTimerIdsRef.current = [];
+    titleTimersScheduledRef.current = null;
   }, [currentSessionId]);
 
+  // Only re-run when the session changes. The agent ref gives us stable
+  // access to the latest agent methods without triggering on every render.
   useEffect(() => {
-    if (!currentSessionId || !agent) return;
+    if (!currentSessionId) return;
     if (lastLoadedRef.current === currentSessionId) return;
-    lastLoadedRef.current = currentSessionId;
+
+    const ag = agentRef.current;
+    if (!ag) return;
 
     let cancelled = false;
     async function loadHistory() {
@@ -57,10 +72,15 @@ export default function HomePage() {
         if (!res.ok || cancelled) return;
         const { messages, async_tasks } = await res.json();
         if (!cancelled && messages.length > 0) {
-          agent.setMessages(messages);
+          ag.setMessages(messages);
         }
         if (!cancelled && async_tasks && Object.keys(async_tasks).length > 0) {
-          agent.setState({ ...agent.state, async_tasks });
+          ag.setState({ ...ag.state, async_tasks });
+        }
+        // Only mark as loaded after successful fetch — prevents React Strict
+        // Mode double-invocation from skipping the real load.
+        if (!cancelled) {
+          lastLoadedRef.current = currentSessionId;
         }
       } catch (err) {
         console.warn("Failed to load thread history:", err);
@@ -71,33 +91,52 @@ export default function HomePage() {
     return () => {
       cancelled = true;
     };
-  }, [currentSessionId, agent]);
+  }, [currentSessionId]);
 
   // After the first exchange completes, refresh the session list so the
   // auto-generated title appears in the sidebar. The title middleware runs
   // asynchronously (LLM call + thread update), so we schedule a delayed
   // refresh to give it time to finish.
+  //
+  // Dependencies: currentSessionId (session switch), sessions (title may
+  // appear after refreshSessions), refreshSessions (stable), and
+  // agent.state?.messages?.length (a number — only changes when messages
+  // are added, NOT on every streaming token, so the effect fires when the
+  // first exchange completes without the old re-render storm).
   useEffect(() => {
-    if (!currentSessionId || !agent) return;
-    const messages = agent.state?.messages;
-    if (!messages || messages.length < 2) return;
-    // Skip if this session already has a title or pending timers
-    if (titleTimersRef.current.length > 0) return;
-    const current = sessions.find((s) => s.thread_id === currentSessionId);
-    if (current?.name) return;
+    if (!currentSessionId) return;
+    // Already scheduled title-refresh timers for this session
+    if (titleTimersScheduledRef.current === currentSessionId) return;
 
-    // First refresh at 3s (typical LLM latency), retry at 6s
-    titleTimersRef.current = [
-      setTimeout(() => {
-        refreshSessions();
-        titleTimersRef.current = [];
-      }, 3000),
-      setTimeout(() => {
-        refreshSessions();
-        titleTimersRef.current = [];
-      }, 6000),
-    ];
-  }, [currentSessionId, agent, agent?.state, sessions, refreshSessions]);
+    const ag = agentRef.current;
+    if (!ag) return;
+    const messages = ag.state?.messages;
+    if (!messages || messages.length < 2) return;
+
+    // If this session already has a title, no need to refresh
+    const current = sessions.find((s) => s.thread_id === currentSessionId);
+    if (current?.name) {
+      // Mark as done so we don't keep checking
+      titleTimersScheduledRef.current = currentSessionId;
+      return;
+    }
+
+    // Schedule delayed refreshes. Store timer IDs for cleanup on session
+    // switch (in the effect above). We intentionally do NOT return a
+    // cleanup function here — cleanups run when deps change (e.g. sessions
+    // updates from the 3s refreshSessions call), which would cancel the
+    // 6s retry before it fires. Timer cleanup only happens on session switch.
+    titleTimersScheduledRef.current = currentSessionId;
+
+    const t1 = setTimeout(() => {
+      refreshSessions();
+    }, 3000);
+    const t2 = setTimeout(() => {
+      refreshSessions();
+    }, 6000);
+
+    titleTimerIdsRef.current = [t1, t2];
+  }, [currentSessionId, sessions, refreshSessions, agent.state?.messages?.length]);
 
   return (
     <SmartCytoLayout
