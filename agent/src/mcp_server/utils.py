@@ -91,23 +91,14 @@ async def _init_db(db_path: str) -> aiosqlite.Connection:
 
 
 async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
-    """Return True if the R daemon has a recent heartbeat and a live PID."""
-    cursor = await conn.execute(
-        "SELECT value FROM daemon_state WHERE key = 'heartbeat'"
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return False
+    """Return True if the R daemon process is still running.
 
-    try:
-        last_hb = float(row[0])
-    except (ValueError, TypeError):
-        return False
-
-    if time.time() - last_hb > _HEARTBEAT_STALE_SECONDS:
-        return False
-
-    # Double-check PID is still a running process
+    Liveness is PID-based only. The daemon's heartbeat is written between
+    calls, so it goes stale during any call longer than a few seconds
+    (e.g. loading a Seurat object) — treating staleness as death would
+    falsely relaunch a second daemon on the same DB and split the job
+    queue (and the daemon's .GlobalEnv state) between two processes.
+    """
     cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'pid'"
     )
@@ -118,7 +109,6 @@ async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
         os.kill(int(pid_row[0]), 0)
     except (OSError, ValueError):
         return False
-
     return True
 
 
@@ -202,10 +192,10 @@ async def call_rfunction(
         if not alive:
             await _launch_daemon(db_path, rscript=rscript, stop_after=_stop_after)
             # R cold start (loading RSQLite/DBI/jsonlite) takes seconds.
-            # Wait until the daemon registers its PID/heartbeat before
-            # enqueueing the call — otherwise the poll loop below sees a
-            # missing heartbeat and raises "R daemon died unexpectedly"
-            # while the daemon is still starting.
+            # Wait until the daemon registers its PID before enqueueing
+            # the call — otherwise the poll loop below sees no daemon and
+            # raises "R daemon died unexpectedly" while it's still
+            # starting.
             for _ in range(int(_HEARTBEAT_STALE_SECONDS / 0.5)):
                 await asyncio.sleep(0.5)
                 if await _daemon_alive(conn):
