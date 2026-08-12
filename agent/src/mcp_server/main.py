@@ -428,7 +428,7 @@ def get_scplotter_function_args(func: str) -> str:
     """Get the documentation (parameters) for a scplotter visualization function.
 
     Args:
-        func: The name of the scplotter function (e.g. "DimPlot", "FeaturePlot").
+        func: The name of the scplotter function (e.g. "CellDimPlot", "CellStatPlot").
 
     Returns:
         The R documentation text for the function, listing all parameters.
@@ -465,7 +465,7 @@ async def call_scplotter_function(
 
     Args:
         function_name: Name of the scplotter function to call
-            (e.g. "DimPlot", "FeaturePlot", "ViolinPlot", "DotPlot").
+            (e.g. "CellDimPlot", "CellStatPlot", "CellVelocityPlot", "MarkersPlot").
             Use ``list_scplotter_functions`` to see available functions.
         params: JSON string of keyword arguments for the function
             (excluding ``object``, which is auto-injected).
