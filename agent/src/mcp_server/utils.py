@@ -202,8 +202,17 @@ async def call_rfunction(
         # Launch daemon if needed.
         if not alive:
             await _launch_daemon(db_path, rscript=rscript, stop_after=_stop_after)
-            # Give the daemon a moment to write its PID and heartbeat.
-            await asyncio.sleep(0.5)
+            # R cold start (loading RSQLite/DBI/jsonlite) takes seconds.
+            # Wait until the daemon registers its PID/heartbeat before
+            # enqueueing the call — otherwise the poll loop below sees a
+            # missing heartbeat and raises "R daemon died unexpectedly"
+            # while the daemon is still starting.
+            for _ in range(int(_HEARTBEAT_STALE_SECONDS / 0.5)):
+                await asyncio.sleep(0.5)
+                if await _daemon_alive(conn):
+                    break
+            else:
+                raise RuntimeError("R daemon failed to start")
 
         # Enqueue the actual call.
         cursor = await conn.execute(
