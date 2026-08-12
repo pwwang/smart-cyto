@@ -12,34 +12,14 @@ import logging
 import threading
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage
-from src.config import AGENT_URL, model
+from src.config import model
 
 _log = logging.getLogger(__name__)
 
 
 class AutoTitleMiddleware(AgentMiddleware):
     """Auto-generate a 2-5 word thread title after the first user/assistant exchange."""
-
-    def __init__(self, deployment_url: str | None = None):
-        super().__init__()
-        self.deployment_url = AGENT_URL
-        self._title_model = None
-
-    def _get_title_model(self):
-        if self._title_model is None:
-            # kwargs: dict[str, Any] = {}
-            # kwargs["model"] = os.environ.get("SC_LLM_MODEL", "gpt-4.1-mini")
-            # if os.environ.get("SC_LLM_PROVIDER"):
-            #     kwargs["model_provider"] = os.environ.get("SC_LLM_PROVIDER")
-            # if os.environ.get("SC_LLM_BASE_URL"):
-            #     kwargs["base_url"] = os.environ.get("SC_LLM_BASE_URL")
-            # if os.environ.get("SC_LLM_API_KEY"):
-            #     kwargs["api_key"] = os.environ.get("SC_LLM_API_KEY")
-            # self._title_model = init_chat_model(**kwargs)
-            return model
-        return self._title_model
 
     @staticmethod
     def _first_exchange(messages: list) -> tuple[str, str] | None:
@@ -55,20 +35,6 @@ class AutoTitleMiddleware(AgentMiddleware):
             return str(human_msgs[0].content), str(ai_msgs[0].content)
         return None
 
-    def _thread_already_titled(self, thread_id: str) -> bool:
-        """Check whether the thread already has a name in the sessions table."""
-        try:
-            from src.sqlite_checkpointer import get_session
-
-            session = get_session(thread_id)
-            return bool(session and session.get("name"))
-        except Exception:
-            return False
-
-    async def _athread_already_titled(self, thread_id: str) -> bool:
-        """Async: check whether the thread already has a name in the sessions table."""
-        return self._thread_already_titled(thread_id)
-
     def _generate_and_update_title(
         self, user_msg: str, assistant_msg: str, thread_id: str
     ) -> None:
@@ -80,7 +46,6 @@ class AutoTitleMiddleware(AgentMiddleware):
         if existing and existing.get("name"):
             return  # already titled
 
-        model = self._get_title_model()
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
             f"User: {user_msg[:200]}\n"
@@ -103,15 +68,12 @@ class AutoTitleMiddleware(AgentMiddleware):
         self, user_msg: str, assistant_msg: str, thread_id: str
     ) -> None:
         """Generate a title and persist via the SQLite sessions table (async)."""
-        import asyncio
-
         from src.sqlite_checkpointer import get_session, upsert_session
 
         existing = await asyncio.to_thread(get_session, thread_id)
         if existing and existing.get("name"):
             return
 
-        model = self._get_title_model()
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
             f"User: {user_msg[:200]}\n"

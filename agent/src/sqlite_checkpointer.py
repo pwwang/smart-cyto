@@ -13,9 +13,9 @@ Used by langgraph.json:
 - checkpointer config → create_checkpointer()
 - http.app config → session_server.py:app
 
-IMPORTANT: This module must NOT import from src.config because config.py
-requires SC_LLM_MODEL env var at import time, which may not be set when
-langgraph dev first loads the checkpointer factory.
+Imports WORKDIR from src.config — safe because langgraph.json loads the
+parent ``.env`` (``"env": "../.env"``) before any graph import, so
+SC_LLM_MODEL is present whenever this module is imported.
 """
 
 from __future__ import annotations
