@@ -7,3 +7,8 @@ Each sub-module applies its own patch and is idempotent (safe to import multiple
 from src.patches.deepagents_async import apply_patch as _apply_async_patch
 
 _apply_async_patch()
+
+# Wire the DeepSeek reasoning_content round-trip patch. Imported here (not
+# in config.py) so importing src.patches is the single side-effect entry
+# point. No-op when langchain-deepseek is not installed.
+import src.patch  # noqa: F401
