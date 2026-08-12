@@ -2,7 +2,6 @@ from __future__ import annotations
 
 """Shared utilities: gzip handling, session directory management, R daemon IPC."""
 
-import base64
 import json
 import os
 import aiosqlite
