@@ -1,23 +1,10 @@
 import os
-import socket
 from pathlib import Path
 from langchain.chat_models import init_chat_model
 from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv(".env", override=True)
-
-
-def find_next_available_port(start_port, host="127.0.0.1"):
-    port = start_port
-
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind((host, port))
-                return port
-            except OSError:
-                port += 1
 
 
 def resolve_workdir(workdir: str) -> str:
@@ -43,10 +30,6 @@ WORKDIR = resolve_workdir(os.environ.get("SC_WORKING_DIRECTORY", "~/.smart-cyto"
 MCP_WORKDIR = resolve_workdir(os.environ.get("SC_MCP_WORKING_DIRECTORY", "./workdir"))
 MCP_SERVER = os.environ.get("SC_MCP_SERVER", "").strip()
 AGENT_URL = os.environ.get("SC_AGENT_URL", "http://localhost:8123")
-# AGENT_PORT = find_next_available_port(11111)
-# os.environ["SC_AGENT_PORT"] = str(AGENT_PORT)
-UI_PORT = os.environ.get("SC_PORT", 7578)
-UI_PORT = int(UI_PORT)
 
 if TESTING:
     from .mock_model import model  # type: ignore

@@ -13,7 +13,6 @@
     "path": "./src/sqlite_checkpointer.py:create_checkpointer"
   },
   "http": {
-    "app": "./src/session_server.py:app",
-    "resource_app": "./src/resource_server.py:app"
+    "app": "./src/session_server.py:app"
   }
 }
