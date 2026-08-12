@@ -237,27 +237,34 @@ while (TRUE) {
             }
         }
 
-        # Look up the function — handle pkg::func and pkg:::func notation
-        fn <- tryCatch(
-            {
-                if (grepl("[:]{2,3}", fn_name)) {
-                    parts <- strsplit(fn_name, "[:]{2,3}")[[1]]
-                    get(parts[[2]], envir = asNamespace(parts[[1]]), mode = "function")
-                } else {
-                    get(fn_name, mode = "function")
+        # Look up the function — handle pkg::func and pkg:::func notation.
+        # Skip when an r: arg already failed: the call row is already
+        # marked 'error' with the real message (e.g. missing seurat_obj) —
+        # overwriting it with "Unknown function" would mask the cause.
+        if (!r_args_ok) {
+            fn <- NULL
+        } else {
+            fn <- tryCatch(
+                {
+                    if (grepl("[:]{2,3}", fn_name)) {
+                        parts <- strsplit(fn_name, "[:]{2,3}")[[1]]
+                        get(parts[[2]], envir = asNamespace(parts[[1]]), mode = "function")
+                    } else {
+                        get(fn_name, mode = "function")
+                    }
+                },
+                error = function(e) {
+                    .log_message("ERROR", paste("Unknown function:", fn_name))
+                    dbExecute(conn,
+                        paste0("UPDATE calls SET status = 'error',",
+                               " finished_at = datetime('now'),",
+                               " error = ? WHERE id = ?"),
+                        list(paste("Unknown function:", fn_name), call_id)
+                    )
+                    NULL
                 }
-            },
-            error = function(e) {
-                .log_message("ERROR", paste("Unknown function:", fn_name))
-                dbExecute(conn,
-                    paste0("UPDATE calls SET status = 'error',",
-                           " finished_at = datetime('now'),",
-                           " error = ? WHERE id = ?"),
-                    list(paste("Unknown function:", fn_name), call_id)
-                )
-                NULL
-            }
-        )
+            )
+        }
 
         if (!is.null(fn) && r_args_ok) {
             # Execute — wrap everything (including JSON serialization) so
