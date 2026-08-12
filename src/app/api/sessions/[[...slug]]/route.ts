@@ -1,9 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-
-const AGENT_SERVER =
-  process.env.AGENT_URL ||
-  process.env.LANGGRAPH_DEPLOYMENT_URL ||
-  "http://localhost:8123";
+import { getAgentUrl } from "@/lib/agent-url";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -75,7 +71,7 @@ function langChainToAGUIMessage(msg: Record<string, unknown>): Record<string, un
  */
 
 async function proxyToAgent(path: string, options: RequestInit = {}) {
-  const url = `${AGENT_SERVER}${path}`;
+  const url = `${getAgentUrl()}${path}`;
   const res = await fetch(url, {
     ...options,
     headers: {

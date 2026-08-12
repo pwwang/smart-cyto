@@ -1,9 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-
-const AGENT_SERVER =
-  process.env.AGENT_URL ||
-  process.env.LANGGRAPH_DEPLOYMENT_URL ||
-  "http://localhost:8123";
+import { getAgentUrl } from "@/lib/agent-url";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -70,7 +66,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Fetch the subagent thread's state from the LangGraph server
-    const stateUrl = `${AGENT_SERVER}/threads/${encodeURIComponent(threadId)}/state`;
+    const stateUrl = `${getAgentUrl()}/threads/${encodeURIComponent(threadId)}/state`;
     const stateRes = await fetch(stateUrl);
 
     if (!stateRes.ok) {

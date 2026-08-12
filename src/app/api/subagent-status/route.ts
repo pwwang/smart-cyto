@@ -1,9 +1,5 @@
 import { NextResponse } from "next/server";
-
-const AGENT_URL =
-  process.env.AGENT_URL ||
-  process.env.LANGGRAPH_DEPLOYMENT_URL ||
-  "http://localhost:8123";
+import { getAgentUrl } from "@/lib/agent-url";
 
 export async function POST(req: Request) {
   try {
@@ -18,7 +14,7 @@ export async function POST(req: Request) {
     await Promise.all(
       tasks.map(async ({ task_id, thread_id, run_id }) => {
         try {
-          const url = `${AGENT_URL}/threads/${thread_id}/runs/${run_id}`;
+          const url = `${getAgentUrl()}/threads/${thread_id}/runs/${run_id}`;
           const res = await fetch(url);
           if (res.ok) {
             const run = await res.json();
