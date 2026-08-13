@@ -112,6 +112,39 @@ what's broken, and never trust the `.md` files.
   while the sample-table visualizer keeps its own `viz_sampletable` daemon,
   so sample-table plots run concurrently with the load.
 
+#### New feature: Seurat object persistence (qs2) + unsupervised clustering
+
+- **Seurat object persistence** (`seurat_persist.R`) — after `load_seurat`
+  succeeds, the object is saved to the session's `seurat_object.qs2`
+  (biopipen.utils `save_obj`/`load_obj`, the qs2 format — like `samples.tsv`,
+  it lives in the session working directory and is shared by every agent in
+  the session). `get_seurat_object_status` lets the main agent distinguish
+  "load from `samples.tsv`" (no qs2 yet) from "reuse the persisted object"
+  (qs2 exists).
+- **Forced reload guard** — every `seurat_analysis`-tagged call
+  (`call_seurat_function`, `call_scplotter_function`, `run_qc_report`,
+  `run_seurat_prep`) sources the guard in its setup with `force_setup=True`:
+  if the qs2 file is newer than the in-memory object (or nothing is in
+  memory, e.g. after a daemon restart), the daemon reloads the object from
+  the qs2 file before the call. A reload is appended to the daemon log
+  (`[persist] reloading seurat_obj from …`). Persisted results therefore
+  reach every R session in the session, not just the one that produced them.
+- **`seurat_prep_agent`** (async subagent, `seurat_prep` MCP server) —
+  unsupervised clustering: NormalizeData → FindVariableFeatures → ScaleData →
+  RunPCA → FindNeighbors → FindClusters (multi-resolution, default 0.5).
+  Its tools live only on its own server, so the main agent must delegate
+  (enforced by tool availability). When the subagent finishes, it overwrites
+  the common `seurat_object.qs2` with the clustered object — the forced
+  reload guard then makes every other agent's R session pick up the
+  clustered object automatically.
+- **Seurat v5 multi-layer fix** — `LoadSeuratAndPerformQC` produces a v5
+  assay with per-sample split layers (25 layers), which breaks
+  `GetAssayData`-based access (`scplotter::FeatureStatPlot` — "GetAssayData
+  doesn't work for multiple layers in v5 assay"). The save step now joins
+  layers (`SeuratObject::JoinLayers`) before persisting, so the qs2 file —
+  and therefore every reloaded object — has plain `counts/data/scale.data`.
+  The violin plots in the QC report render again on real data.
+
 #### Docs
 
 - **CLAUDE.md + .env.example synced to code** (`ed6fbe1`) — 13 main-server
@@ -142,6 +175,23 @@ what's broken, and never trust the `.md` files.
 | `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
 | `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
 | Agent import smoke (`SC_TESTING=true`) | ✅ |
+| **qs2 persistence + clustering e2e** (live deepseek LLM, real data, one conversation, thread `d3591e00`) | ✅ |
+| — load → qs2 save | ✅ `load_seurat` → `seurat_object.qs2` (155.3 MB) saved automatically |
+| — QC report | ✅ 3 violin plots on the joined-layer object |
+| — main agent distinguishes samples.tsv vs qs2 | ✅ `get_seurat_object_status` → "found" → "analysis can start directly" (skips re-load) |
+| — forced reload #1 (daemon killed between turns) | ✅ fresh daemon reloaded from qs2 (`[persist] reloading` in daemon log, 2×), report regenerated with **no raw reload** (exactly 1 `LoadSeuratAndPerformQC` in the whole session log = the initial load; qs2 mtime unchanged) |
+| — `seurat_prep_agent` clustering | ✅ delegated via `start_async_task(subagent_type="seurat_prep_agent")`; summary presented: **22 clusters across 43,857 cells** (res 0.5, seed 42) |
+| — qs2 overwritten by prep | ✅ file grew 155.3 → 412.3 MB (PCA loadings, neighbor graphs, cluster labels) |
+| — forced reload #2 (daemon killed again) | ✅ fresh daemon reloaded the **clustered** qs2 (3rd `[persist] reloading` line, 412 MB load), QC report regenerated, no raw reload |
+| — post-prep analysis | ✅ UMAP colored by cluster rendered and embedded in chat (`![UMAP colored by cluster](/resource/…)`) — the main agent's R session picked up the clustered object automatically |
+
+**Known limitation (langgraph dev):** threads created by a previous server
+process aren't addressable via the API after an agent-server restart — the
+SQLite checkpoints persist, but `/threads/{id}` 404s (new threads work but
+live only for the current process). This forced the e2e to run start-to-finish
+in one server process; it may also make pre-restart sessions unopenable in
+the UI until the server is long-lived. Worth checking against a
+platform-deployed agent, which may not share the limitation.
 
 The end-to-end runs found four real bugs (all fixed; the daemon bugs
 regression-tested):
@@ -179,12 +229,15 @@ Needs a networked/CI environment.
 
 1. **Docker build on CI** — confirm the standalone image builds with the fixed
    import and request-time resource proxy.
-2. **End-to-end run with a real LLM** — the discover → sample table →
-   load_seurat → QC report leg is now covered (see the delegation e2e rows);
-   still to verify in one conversation: analysis (`call_seurat_function`
-   after the async load completes) → visualization (`call_scplotter_function`).
-3. **QC report extensions** — per-group threshold overrides, doublet scores,
+2. **`seurat_prep_agent` extensions** — the clustering skeleton is in place;
+   next: **cell type annotation** (marker-based and/or reference-based) and
+   **mapping to a reference** dataset, following the same
+   get-args → run → overwrite-qs2 → forced-reload pattern.
+3. **Thread lookup after agent-server restart** — investigate the langgraph
+   dev limitation (see Verification): pre-restart threads 404 via the API
+   even though checkpoints persist; confirm behavior on LangGraph Platform.
+4. **QC report extensions** — per-group threshold overrides, doublet scores,
    and a combined multipanel figure (single PNG instead of three) would round
    it out.
-4. **Frontend tests** — none exist yet; the session/render logic is the
+5. **Frontend tests** — none exist yet; the session/render logic is the
    highest-risk untested surface.

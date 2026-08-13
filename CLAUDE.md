@@ -61,7 +61,7 @@ MCP tools and three subagents (`discover_dataset_agent`, `visualize_sampletable_
 | Tool | Purpose |
 |------|---------|
 | `check_mcp` | Checks whether the MCP server (`SC_MCP_SERVER`) is configured and alive |
-| MCP tools (via `get_mcp_tools`) | All 10 tools from the `smart-cyto-main` MCP server (see the table below) |
+| MCP tools (via `get_mcp_tools`) | All 11 tools from the `smart-cyto-main` MCP server (see the table below) |
 
 The agent uses three middleware layers:
 
@@ -139,20 +139,23 @@ parent's session-scoped data.
 
 ## MCP server design (cloud-deployable)
 
-The agent uses four **FastMCP** servers, each with its own `mount_path`, that can run in
+The agent uses five **FastMCP** servers, each with its own `mount_path`, that can run in
 **two transport modes** — local or cloud:
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
+| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 | `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc_report` |
+| `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep` |
 
 The Seurat loading / QC / report tools live **only** on the `seurat_qc` server —
 the main agent physically cannot call them and must delegate the whole
 load/QC/report flow to the `seurat_qc_agent` async subagent (see below), which
-keeps the chat responsive while the heavy R work runs in the background.
+keeps the chat responsive while the heavy R work runs in the background. The
+clustering tools live **only** on the `seurat_prep` server, and the main agent
+delegates clustering to the `seurat_prep_agent` async subagent the same way.
 
 ### Dual transport architecture (`agent/src/mcp_server/__init__.py`)
 
@@ -186,16 +189,18 @@ by the framework, ensuring data isolation per conversation thread.
 
 ### MCP tools as subagent graphs
 
-`discover_dataset_agent`, `visualize_sampletable_agent`, and `seurat_qc_agent`
-are separate LangGraph agents whose tools come entirely from MCP servers
-(`get_mcp_tools("smart-cyto-discover_dataset")`,
-`get_mcp_tools("smart-cyto-visualize_sampletable")`, and
-`get_mcp_tools("smart-cyto-seurat_qc")`, respectively). This means the
+`discover_dataset_agent`, `visualize_sampletable_agent`, `seurat_qc_agent`, and
+`seurat_prep_agent` are separate LangGraph agents whose tools come entirely from
+MCP servers (`get_mcp_tools("smart-cyto-discover_dataset")`,
+`get_mcp_tools("smart-cyto-visualize_sampletable")`,
+`get_mcp_tools("smart-cyto-seurat_qc")`, and
+`get_mcp_tools("smart-cyto-seurat_prep")`, respectively). This means the
 subagents' tools can be served from a cloud MCP server — the subagent graph runs locally
 but its tools execute remotely, enabling compute-heavy work to be offloaded.
 
-The `seurat_qc_agent`'s tools (Seurat loading + QC + report) exist **only** on its
-own server, so the main agent must delegate that flow to the async subagent —
+The `seurat_qc_agent`'s tools (Seurat loading + QC + report) and the
+`seurat_prep_agent`'s tools (clustering) exist **only** on their own servers, so
+the main agent must delegate those flows to the async subagents —
 delegation is enforced by tool availability, not just prompt instructions.
 
 ### Data format detection (`agent/src/mcp_server/formats/`)
@@ -318,6 +323,30 @@ Seurat objects persist in the daemon's `.GlobalEnv` as `seurat_obj` (the daemon
 stores any `Seurat`-class result there and returns a status string instead).
 Downstream calls reference it via the `r:` protocol — `"r:seurat_obj"`.
 
+### Seurat object persistence (qs2)
+
+Beyond the in-memory `.GlobalEnv` copy, the session's Seurat object is persisted
+to `seurat_object.qs2` in the session's working directory
+(`{MCP_WORKDIR}/.smart-cyto/{session_id}/`), using `biopipen.utils`'s
+`save_obj()` / `load_obj()` with `type="qs2"` — the same pattern as
+`samples.tsv` (see [seurat_persist.R](agent/src/mcp_server/seurat/seurat_persist.R)):
+
+- **`load_seurat`** saves the QC'd object to `seurat_object.qs2` right after
+  loading (Call 2 on the same daemon: `smartcyto_save_seurat`).
+- **`run_seurat_prep`** overwrites `seurat_object.qs2` with the clustered
+  object when clustering finishes.
+- **`smartcyto_reload_seurat(qs2_file)`** — mtime-guarded reload: reloads
+  `seurat_obj` from the qs2 file into `.GlobalEnv` **only when** the file is
+  newer than the in-memory object (or when nothing is in memory yet). A no-op
+  when the file is missing. This is what forces every agent's R session to see
+  the latest persisted object after `seurat_prep_agent` overwrites the file —
+  the guard is part of the setup string of every `seurat_analysis` daemon call
+  (`call_seurat_function`, `call_scplotter_function`, `run_qc_report`,
+  `run_seurat_prep`), which run with `force_setup=True`.
+- **`get_seurat_object_status`** (main server) reports whether
+  `seurat_object.qs2` exists — the main agent calls it to decide whether to
+  delegate loading (`not_found`) or start analysis directly (`found`).
+
 ---
 
 ## Agent / subagent design
@@ -367,8 +396,25 @@ This pattern is specifically designed for **long-running tasks**:
   `call_seurat_function` / `call_scplotter_function` — the subagent shares the
   parent's session (via the deepagents_async patch), so `seurat_obj` loaded by
   the subagent persists for the main agent's downstream analysis
+- `load_seurat` also saves the QC'd object to `seurat_object.qs2` (via
+  `smartcyto_save_seurat`), so later agents can reload it from disk
 - The main agent returns control immediately after launching and presents the
   QC summary + report link when the user asks (via `check_async_task`)
+
+**`seurat_prep_agent`** ([agent/src/subagents/seurat_prep.py](agent/src/subagents/seurat_prep.py)):
+- Runs **unsupervised clustering** on the persisted Seurat object:
+  `get_seurat_prep_args` → `run_seurat_prep` (NormalizeData →
+  FindVariableFeatures → ScaleData → RunPCA → FindNeighbors → FindClusters,
+  one pass per resolution)
+- Its tools live **only** on the `seurat_prep` MCP server, so the main agent
+  must delegate via `start_async_task(subagent_type="seurat_prep_agent")`
+- Uses the same `seurat_analysis` R daemon as everything else; errors cleanly
+  if `seurat_object.qs2` does not exist (load must run first)
+- On success it **overwrites `seurat_object.qs2`** with the clustered object —
+  every other agent's R session reloads it on its next call (mtime guard, see
+  "Seurat object persistence (qs2)")
+- The main agent returns control immediately after launching and presents the
+  cluster summary when the user asks (via `check_async_task`)
 
 ### Async task lifecycle
 
@@ -394,7 +440,8 @@ Subagents are registered in two places:
     "main_agent": "./main.py:graph",
     "discover_dataset_agent": "./src/subagents/discover_dataset.py:graph",
     "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph",
-    "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph"
+    "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph",
+    "seurat_prep_agent": "./src/subagents/seurat_prep.py:graph"
 }
 ```
 

@@ -145,16 +145,44 @@ async def load_seurat(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    # Persist the loaded Seurat object to the session's seurat_object.qs2 so
+    # the main agent's R session and future agents can reload it from disk
+    # instead of re-reading the raw count matrices. The daemon already keeps
+    # the object in .GlobalEnv as `seurat_obj` (Seurat-class results are
+    # stored there automatically).
+    note = ""
+    try:
+        wdir = await workdir(session_id)
+        qs2_file = wdir / "seurat_object.qs2"
+        persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+        await call_rfunction(
+            rfunction="smartcyto_save_seurat",
+            args={"qs2_file": str(qs2_file)},
+            tag=tag,
+            setup=f"source('{persist_r}')\n",
+            force_setup=True,
+            session_id=session_id,
+            _timeout=600,
+        )
+        if qs2_file.exists():
+            note = (
+                "The loaded Seurat object was saved to seurat_object.qs2 "
+                f"({qs2_file.stat().st_size / 1e6:.1f} MB)."
+            )
+    except Exception as e:
+        note = f"The object stays in memory only — qs2 save failed: {e}"
+
     return {
         "status": "success",
         "content": result,
+        "note": note,
     }
 
 
 # -- QC reporting ------------------------------------------------------------
 
 
-def _render_qc_report_html(summary: dict, plot_urls: list[str], group_by: str, note: str = "") -> str:
+def _render_qc_report_html(summary: dict, plot_urls: list[str], group_by: str | None = None, note: str = "") -> str:
     """Build a self-contained HTML QC report (summary table + violin plots).
 
     The images reference ``/resource/`` URLs, which the frontend proxies to
@@ -184,7 +212,9 @@ def _render_qc_report_html(summary: dict, plot_urls: list[str], group_by: str, n
 </head>
 <body>
 <h1>QC Report</h1>
-<p class="meta">Grouped by: {_html.escape(group_by)}"""
+<p class="meta">"""
+    if group_by:
+        head += f"Grouped by: {_html.escape(group_by)}"
     if thresholds:
         head += (
             " · Thresholds: min_features "
@@ -220,7 +250,7 @@ def _render_qc_report_html(summary: dict, plot_urls: list[str], group_by: str, n
 @mcp.tool()
 async def run_qc_report(
     session_id: str = "",
-    group_by: str = "Sample",
+    group_by: str | None = None,
 ) -> dict:
     """Generate an automated QC report for the loaded Seurat object.
 
@@ -232,7 +262,7 @@ async def run_qc_report(
     Args:
         session_id: Session ID provided in your task description.
         group_by: Metadata column that defines the QC groups
-            (default: "Sample"). Falls back to a single "All" group if
+            (default: None). Falls back to a single "All" group if
             the column does not exist.
 
     Returns:
@@ -253,7 +283,18 @@ async def run_qc_report(
         }
 
     qc_report_r = Path(__file__).parent / "qc_report.R"
-    setup = f"source('{qc_report_r}')\n"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    # Reload the persisted object when it is newer than the in-memory one
+    # (e.g. seurat_prep_agent overwrote it) — QC then reflects the latest
+    # object. Also recovers when the daemon restarted and nothing is in
+    # memory: the guard loads from qs2 instead of erroring.
+    setup = (
+        f"source('{qc_report_r}')\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
 
     tag = "seurat_analysis"
 
@@ -263,7 +304,7 @@ async def run_qc_report(
     try:
         result = await call_rfunction(
             rfunction="smartcyto_qc_report",
-            args={"object": "r:seurat_obj", "group_by": group_by},
+            args={"object": "r:seurat_obj", "group_by": "Sample"},
             tag=tag,
             setup=setup,
             force_setup=True,
@@ -302,10 +343,11 @@ async def run_qc_report(
     for metric in ("nCount_RNA", "nFeature_RNA", "percent.mt"):
         try:
             plot = await call_rfunction(
-                rfunction="scplotter::CellStatPlot",
+                rfunction="scplotter::FeatureStatPlot",
                 args={
                     "object": "r:seurat_obj",
-                    "ident": metric,
+                    "ident": "Sample",
+                    "features": [metric],
                     "group_by": group_by,
                     "plot_type": "violin",
                     "devpars": {"res": 90, "width": 12, "height": 8},

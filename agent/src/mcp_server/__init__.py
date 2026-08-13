@@ -84,7 +84,8 @@ else:
     from .discover_dataset import mcp as dd_mcp
     from .visualize_sampletable import mcp as vs_mcp
     from .seurat_qc import mcp as sqc_mcp
-    mcp_servers: list[FastMCP] = [main_mcp, dd_mcp, vs_mcp, sqc_mcp]
+    from .seurat_prep import mcp as sp_mcp
+    mcp_servers: list[FastMCP] = [main_mcp, dd_mcp, vs_mcp, sqc_mcp, sp_mcp]
 
 
 def _mount_path_to_slug(mount_path: str):
