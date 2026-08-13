@@ -55,12 +55,13 @@ Requests flow: **browser → /api/copilotkit → LangGraph agent → LLM**.
 ### Agent entry point (`agent/main.py`)
 
 Uses `deepagents.create_deep_agent` (not `langchain.agents.create_agent`). Registers
-MCP tools and two subagents:
+MCP tools and three subagents (`discover_dataset_agent`, `visualize_sampletable_agent`,
+`seurat_qc_agent`):
 
 | Tool | Purpose |
 |------|---------|
 | `check_mcp` | Checks whether the MCP server (`SC_MCP_SERVER`) is configured and alive |
-| MCP tools (via `get_mcp_tools`) | All 13 tools from the `smart-cyto-main` MCP server (see the table below) |
+| MCP tools (via `get_mcp_tools`) | All 10 tools from the `smart-cyto-main` MCP server (see the table below) |
 
 The agent uses three middleware layers:
 
@@ -138,14 +139,20 @@ parent's session-scoped data.
 
 ## MCP server design (cloud-deployable)
 
-The agent uses three **FastMCP** servers, each with its own `mount_path`, that can run in
+The agent uses four **FastMCP** servers, each with its own `mount_path`, that can run in
 **two transport modes** — local or cloud:
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `edit_sampletable`, `get_load_seurat_args`, `load_seurat`, `run_qc_report`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
+| `main` | `/main` | `get_current_time`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
+| `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc_report` |
+
+The Seurat loading / QC / report tools live **only** on the `seurat_qc` server —
+the main agent physically cannot call them and must delegate the whole
+load/QC/report flow to the `seurat_qc_agent` async subagent (see below), which
+keeps the chat responsive while the heavy R work runs in the background.
 
 ### Dual transport architecture (`agent/src/mcp_server/__init__.py`)
 
@@ -179,11 +186,17 @@ by the framework, ensuring data isolation per conversation thread.
 
 ### MCP tools as subagent graphs
 
-Both `discover_dataset_agent` and `visualize_sampletable_agent` are separate LangGraph
-agents whose tools come entirely from MCP servers (`get_mcp_tools("smart-cyto-discover_dataset")`
-and `get_mcp_tools("smart-cyto-visualize_sampletable")`, respectively). This means the
+`discover_dataset_agent`, `visualize_sampletable_agent`, and `seurat_qc_agent`
+are separate LangGraph agents whose tools come entirely from MCP servers
+(`get_mcp_tools("smart-cyto-discover_dataset")`,
+`get_mcp_tools("smart-cyto-visualize_sampletable")`, and
+`get_mcp_tools("smart-cyto-seurat_qc")`, respectively). This means the
 subagents' tools can be served from a cloud MCP server — the subagent graph runs locally
 but its tools execute remotely, enabling compute-heavy work to be offloaded.
+
+The `seurat_qc_agent`'s tools (Seurat loading + QC + report) exist **only** on its
+own server, so the main agent must delegate that flow to the async subagent —
+delegation is enforced by tool availability, not just prompt instructions.
 
 ### Data format detection (`agent/src/mcp_server/formats/`)
 
@@ -342,6 +355,20 @@ This pattern is specifically designed for **long-running tasks**:
 - `call_plot_function` bridges to the R daemon via `call_rfunction()`
 - The plotthis function catalog (`agent/src/mcp_server/plotthis/functions.json`) has 31 functions with parameter metadata in JSON
 - Plot results are returned as `/resource/` URL paths that Next.js proxies to the agent server for filesystem serving
+- Uses the `viz_sampletable` R daemon — a separate daemon from `seurat_analysis`,
+  so sample-table plots run concurrently with Seurat loading/QC
+
+**`seurat_qc_agent`** ([agent/src/subagents/seurat_qc.py](agent/src/subagents/seurat_qc.py)):
+- Handles the whole **load → QC → report** flow: `get_load_seurat_args` → `load_seurat` → `run_qc_report`
+- Its tools live **only** on the `seurat_qc` MCP server, so the main agent must
+  delegate via `start_async_task(subagent_type="seurat_qc_agent")` — delegation
+  is enforced by tool availability, not prompt instructions
+- Uses the same `seurat_analysis` R daemon tag as the main agent's
+  `call_seurat_function` / `call_scplotter_function` — the subagent shares the
+  parent's session (via the deepagents_async patch), so `seurat_obj` loaded by
+  the subagent persists for the main agent's downstream analysis
+- The main agent returns control immediately after launching and presents the
+  QC summary + report link when the user asks (via `check_async_task`)
 
 ### Async task lifecycle
 
@@ -366,7 +393,8 @@ Subagents are registered in two places:
 "graphs": {
     "main_agent": "./main.py:graph",
     "discover_dataset_agent": "./src/subagents/discover_dataset.py:graph",
-    "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph"
+    "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph",
+    "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph"
 }
 ```
 

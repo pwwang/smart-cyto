@@ -1,10 +1,11 @@
 # Smart-Cyto — Progress Report (Jul 15 → Aug 12, 2026)
 
-**27 commits** across three work bursts. The project went from "agent that can
+**28 commits** across three work bursts. The project went from "agent that can
 discover datasets and render sample-table plots" to "full scRNA-seq analysis
 agent" — Seurat analysis + scplotter visualization toolsets, automated QC
-reporting, a hardened resource-serving pipeline, and a codebase cleaned of all
-starter-template remnants.
+reporting, async subagent delegation of the load/QC/report flow, a hardened
+resource-serving pipeline, and a codebase cleaned of all starter-template
+remnants.
 
 ## What shipped this month
 
@@ -98,6 +99,18 @@ what's broken, and never trust the `.md` files.
   layout, triggered by any `/resource/*.html` link) instead of navigating away.
   The tool deliberately does not return the plot images inline, so the chat
   stays compact and deterministic.
+- **Async Seurat subagent delegation** — Seurat object loading, QC, and
+  report generation now run in a dedicated `seurat_qc_agent` async subagent
+  (launched via `start_async_task(subagent_type="seurat_qc_agent")`). The
+  loading/QC/report tools moved to their own `seurat_qc` MCP server, so the
+  main agent **cannot** call them directly — delegation is enforced by tool
+  availability, not prompt instructions. The main agent returns control
+  immediately after launching (never auto-polls), and presents the QC summary
+  + report link when the user asks (`check_async_task`). The subagent shares
+  the session's `seurat_analysis` R daemon (deepagents_async session_id
+  patch), so `seurat_obj` persists for the main agent's downstream analysis —
+  while the sample-table visualizer keeps its own `viz_sampletable` daemon,
+  so sample-table plots run concurrently with the load.
 
 #### Docs
 
@@ -122,6 +135,10 @@ what's broken, and never trust the `.md` files.
 | — plots in chat | ✅ embedded as markdown images (`![QC violin plots](/resource/…)`), served via the frontend proxy (200, image/png) |
 | — QC report in chat | ✅ summary table + `[View detailed QC report](/resource/…/qc_report.html)` link, no inline images (0 `![` occurrences); verified in a third end-to-end run |
 | — report popup | ✅ HTML report serves 200 text/html via the frontend proxy; its 3 violin PNGs serve 200 image/png; chat layout opens `/resource/*.html` links in a modal |
+| **Async subagent delegation e2e** (live deepseek LLM, real data) | ✅ main agent called `start_async_task(subagent_type="seurat_qc_agent")` and returned control immediately — the load/QC/report tools are no longer on the main agent (10 tools, was 13) |
+| — concurrent sample-table work | ✅ the main agent launched `visualize_sampletable_agent` in the same batch — sample-table plotting ran concurrently with Seurat loading (both tasks "success") |
+| — subagent flow | ✅ `get_load_seurat_args` → `load_seurat` (43,194 × 18,931, first try) → `run_qc_report` (12-group summary + 3 violin PNGs + HTML report) on the shared `seurat_analysis` daemon |
+| — report presentation | ✅ follow-up message triggered `check_async_task`; final message = summary table + `[View detailed QC report]` link, 0 inline images; report serves 200 text/html via the frontend proxy |
 | `run_qc_report` before `load_seurat` | ✅ friendly error, daemon survives |
 | `qc_report.R` standalone (real R 4.4.3 + Seurat) | ✅ group split, percent.mt auto-compute |
 | Agent import smoke (`SC_TESTING=true`) | ✅ |
@@ -162,8 +179,10 @@ Needs a networked/CI environment.
 
 1. **Docker build on CI** — confirm the standalone image builds with the fixed
    import and request-time resource proxy.
-2. **End-to-end run with a real LLM** — exercise discover → sample table →
-   load_seurat → QC report → analysis → visualization in one conversation.
+2. **End-to-end run with a real LLM** — the discover → sample table →
+   load_seurat → QC report leg is now covered (see the delegation e2e rows);
+   still to verify in one conversation: analysis (`call_seurat_function`
+   after the async load completes) → visualization (`call_scplotter_function`).
 3. **QC report extensions** — per-group threshold overrides, doublet scores,
    and a combined multipanel figure (single PNG instead of three) would round
    it out.
