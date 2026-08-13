@@ -15,7 +15,7 @@ from functools import lru_cache
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
-    call_rfunction,
+    call_rfunction, workdir,
 )
 
 SEURAT_FUNCTIONS_PATH = Path(__file__).parent / "seurat" / "functions.json"
@@ -174,6 +174,55 @@ def get_seurat_function_args(func: str) -> str:
 
 
 @mcp.tool()
+async def get_seurat_object_status(session_id: str = "") -> dict:
+    """Check whether a prepared Seurat object (``seurat_object.qs2``) exists for this session.
+
+    The Seurat object produced by ``load_seurat`` (via the ``seurat_qc_agent``)
+    and overwritten by ``run_seurat_prep`` (via the ``seurat_prep_agent``) is
+    persisted to ``seurat_object.qs2`` in the session's working directory.
+    Call this BEFORE deciding how to get the Seurat object:
+
+    - ``found`` — the object is already prepared and persisted; analysis can
+      start directly (``call_seurat_function`` / ``call_scplotter_function``
+      reload it from the file automatically). Do NOT delegate loading again.
+    - ``not_found`` — no persisted object yet; delegate loading + QC to the
+      ``seurat_qc_agent`` first.
+
+    Args:
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with status and content keys.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return {
+            "status": "not_found",
+            "content": (
+                "No seurat_object.qs2 for this session yet. Delegate Seurat "
+                "loading + QC to the seurat_qc_agent (start_async_task with "
+                "subagent_type=\"seurat_qc_agent\") before analysis."
+            ),
+        }
+    stat = qs2_file.stat()
+    return {
+        "status": "found",
+        "content": (
+            f"seurat_object.qs2 exists ({stat.st_size / 1e6:.1f} MB, updated "
+            f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()}). "
+            "The Seurat object is prepared — analysis can start directly."
+        ),
+    }
+
+
+@mcp.tool()
 async def call_seurat_function(
     function_name: str = "",
     params: str = "{}",
@@ -232,13 +281,25 @@ async def call_seurat_function(
 
     tag = "seurat_analysis"
 
+    # Reload the persisted Seurat object when another agent has overwritten
+    # seurat_object.qs2 (e.g. seurat_prep_agent clustering). The guard is a
+    # no-op when the file is missing or not newer than the in-memory object.
+    wdir = await workdir(session_id)
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    qs2_file = wdir / "seurat_object.qs2"
+    setup = (
+        f"library(Seurat)\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
     try:
         result = await call_rfunction(
             rfunction=function_name,
             args=r_args,
             tag=tag,
-            setup="library(Seurat)",
-            force_setup=False,  # daemon should already be alive from load_seurat
+            setup=setup,
+            force_setup=True,  # re-runs the reload guard before every call
             session_id=session_id,
             _timeout=600,  # 10 min — most Seurat ops complete within this
         )
@@ -393,13 +454,24 @@ async def call_scplotter_function(
 
     tag = "seurat_analysis"
 
+    # Same reload guard as call_seurat_function — scplotter shares the
+    # seurat_analysis daemon and must see the latest persisted object too.
+    wdir = await workdir(session_id)
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    qs2_file = wdir / "seurat_object.qs2"
+    setup = (
+        f"library(scplotter)\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
     try:
         result = await call_rfunction(
             rfunction=function_name,
             args=r_args,
             tag=tag,
-            setup="library(scplotter)",
-            force_setup=False,  # daemon should already be alive from load_seurat
+            setup=setup,
+            force_setup=True,  # re-runs the reload guard before every call
             session_id=session_id,
             _timeout=600,  # 10 min — most plots complete within this
         )
