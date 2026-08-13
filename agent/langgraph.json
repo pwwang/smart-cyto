@@ -6,7 +6,8 @@
   "graphs": {
     "main_agent": "./main.py:graph",
     "discover_dataset_agent": "./src/subagents/discover_dataset.py:graph",
-    "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph"
+    "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph",
+    "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph"
   },
   "env": "../.env",
   "checkpointer": {
