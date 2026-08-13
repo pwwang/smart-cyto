@@ -144,6 +144,15 @@ regression-tested):
    markdown syntax, so the LLM pasted them as bare text. `main_sys.md` and the
    plot-tool docstrings now instruct embedding each `/resource/` URL as a
    markdown image (`![title](/resource/…)`); verified in a second end-to-end run.
+5. **API-created sessions invisible in the sidebar** — threads created via the
+   LangGraph SDK (e.g. API-driven e2e runs) never hit the sessions API, so the
+   auto-title middleware inserted their session row lazily with
+   `created_at == updated_at` — and the frontend hides exactly those as
+   "empty, never-used threads". All API-created runs vanished from the UI.
+   `upsert_session` now backfills `created_at` from the thread's earliest
+   checkpoint timestamp (existing rows backfilled once); verified via the
+   frontend proxy — the new thread tops the session list with the report link
+   and no inline images.
 
 **Not re-verified:** the Docker image build (static verification only — the
 previously failing import is fixed; no Docker daemon in this environment).
