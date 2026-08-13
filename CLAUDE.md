@@ -18,6 +18,9 @@ npm run install:agent   # runs `uv sync` in agent/
 # Build for production
 npm run build           # Next.js build (standalone output)
 
+# Frontend tests (vitest + React Testing Library; session & render logic)
+npm test
+
 # Docker
 docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up

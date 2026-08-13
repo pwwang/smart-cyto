@@ -141,6 +141,7 @@ what's broken, and never trust the `.md` files.
 | Check | Result |
 |-------|--------|
 | pytest suite (R session IPC, 8 tests) | ✅ 8/8 |
+| frontend test suite (`npm test`, vitest + React Testing Library) | ✅ 19/19 |
 | `npx tsc --noEmit` | ✅ clean |
 | `next build` with full type checking | ✅ green |
 | **End-to-end via API on real data** (live LLM, `workdir/prepared-data`, 12 samples / 343MB) | ✅ discover → load_seurat → run_qc_report in one conversation |
@@ -201,5 +202,3 @@ Needs a networked/CI environment.
 3. **QC report extensions** — per-group threshold overrides, doublet scores,
    and a combined multi-panel figure (single PNG instead of three) would round
    it out.
-4. **Frontend tests** — none exist yet; the session/render logic is the
-   highest-risk untested surface.
