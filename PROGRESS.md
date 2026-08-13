@@ -1,6 +1,6 @@
 # Smart-Cyto — Progress Report (Jul 15 → Aug 12, 2026)
 
-**37 commits** (+11,802 / −10,343 lines across 203 files) across three work
+**39 commits** (+15,076 / −11,091 lines across 212 files) across three work
 bursts. The project went from "agent that can discover datasets and render
 sample-table plots" to "full scRNA-seq analysis agent" — Seurat analysis +
 scplotter visualization toolsets, automated QC reporting, async subagent
@@ -36,7 +36,7 @@ and a codebase cleaned of all starter-template remnants.
 - **Session history stability** (`80a7fc6`) — reliable history loading and
   auto-title refresh
 
-### audit, fixes, cleanup, QC feature (26 commits)
+### audit, fixes, cleanup, QC feature (27 commits)
 
 A full code review pass per the standing instructions: verify the code, fix
 what's broken, and never trust the `.md` files.
@@ -126,6 +126,14 @@ what's broken, and never trust the `.md` files.
   layers before persisting, so the qs2 file — and therefore every reloaded
   object — has plain `counts/data/scale.data`. The QC violin plots render
   again on real data.
+
+#### Frontend tests
+
+- **First frontend test suite** (`npm test`; vitest + React Testing Library)
+  — 19 tests covering the two highest-risk untested surfaces: session
+  management (empty-thread filtering, create-reuse, delete/rename, error
+  handling) and render logic (subagent status labels + results popup, the
+  QC report popup). `npx tsc --noEmit` and `npm run build` stay green.
 
 #### Docs
 
