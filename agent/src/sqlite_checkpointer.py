@@ -132,6 +132,28 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _thread_created_at(conn: sqlite3.Connection, thread_id: str) -> str | None:
+    """Return the thread's real creation time (earliest checkpoint `ts`), if any.
+
+    Threads created via the LangGraph SDK (e.g. API-driven runs) never hit the
+    sessions API, so their sessions row is inserted lazily by the auto-title
+    middleware — with created_at == updated_at == now. The frontend treats
+    created_at == updated_at as "empty, never-used thread" and hides it.
+    Backfill from the earliest checkpoint instead so real threads stay visible.
+    """
+    row = conn.execute(
+        "SELECT checkpoint FROM checkpoints WHERE thread_id = ? ORDER BY rowid ASC LIMIT 1",
+        (thread_id,),
+    ).fetchone()
+    if row is None or not row[0]:
+        return None
+    try:
+        import ormsgpack
+        return str(ormsgpack.unpackb(row[0]).get("ts") or "")
+    except Exception:
+        return None
+
+
 def upsert_session(thread_id: str, name: str | None = None) -> dict:
     """Insert or update a session row. Returns the session dict."""
     now = _utcnow()
@@ -146,9 +168,10 @@ def upsert_session(thread_id: str, name: str | None = None) -> dict:
             (name, now, thread_id),
         )
     else:
+        created = _thread_created_at(conn, thread_id) or now
         conn.execute(
             "INSERT INTO sessions (thread_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (thread_id, name, now, now),
+            (thread_id, name, created, now),
         )
     conn.commit()
     return get_session(thread_id)  # type: ignore[return-value]
