@@ -78,3 +78,29 @@ session's conversation not loading after reload. Systematic investigation
 Verified in browser: session persists across reload; stale and fresh threads
 render their full history; live runs render completely; auto-title lands
 without manual refresh. Suite 27/27 green, `tsc --noEmit` clean.
+
+## UI QA pass (Aug 14, 2026, afternoon)
+
+Systematic browser QA of the whole UI after the consistency fixes
+(report: `.gstack/qa-reports/qa-report-localhost-2026-08-14.md`). Three new
+bugs found and fixed:
+
+- **ISSUE-001 (high)** — agent hallucinated absolute hosts on report links
+  (`http://localhost:8080/resource/...`) which bypassed the popup and opened a
+  dead tab. Fixed in ChatLayout (normalize any `/resource/*.html` href to the
+  frontend origin, popup always) + prompts now forbid adding host/port.
+  Commits `190f647`, `c66cbba`.
+- **ISSUE-002 (medium)** — attachments invisible: CopilotKit only renders its
+  attachment queue in the default layout; the custom ChatLayout got no
+  attachment props, so files silently attached with no queue/remove UI.
+  Disabled attachments until CopilotKit exposes the queue to custom layouts.
+  Commit `1986cae`.
+- **ISSUE-003 (medium)** — the fixed w-96 sidebar (384px) squeezed the chat to
+  zero width on mobile viewports. Sidebar hidden below `lg` breakpoint
+  (proper drawer deferred). Commit `cedaaf6`.
+- **Deferred (low):** no user-facing theme toggle (`toggleTheme` is agent-only).
+
+Verified working across the board: session CRUD + empty reuse + popup
+(search/select/Escape), suggestions, streaming, tool cards, report popup,
+SubAgentMonitor scroll-to-chat, mobile chat usable, zero console errors.
+Suite 29/29 green, `tsc --noEmit` clean.
