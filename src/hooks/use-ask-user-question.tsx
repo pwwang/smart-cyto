@@ -106,7 +106,22 @@ export function useAskUserQuestion() {
         .max(4)
         .describe("2-4 short, distinct options for the user to choose from"),
     }),
-    render: ({ args, respond, status }) => {
+    render: ({ args, respond, status, result }) => {
+      if (status === "complete") {
+        // Keep the question and the user's answer visible in the transcript
+        // after the run — returning null here would make both vanish.
+        return (
+          <div className="my-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm">
+            <div className="flex items-start gap-2 font-medium text-[var(--foreground)]">
+              <HelpCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{args.question}</span>
+            </div>
+            <div className="mt-1 text-[var(--muted-foreground)]">
+              Answer: {String(result)}
+            </div>
+          </div>
+        );
+      }
       if (status !== "executing" || !respond) return null;
       return (
         <AskUserQuestionCard

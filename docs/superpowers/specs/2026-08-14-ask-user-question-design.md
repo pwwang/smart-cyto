@@ -90,8 +90,12 @@ No Python code changes.
 
 ## Error handling
 
-- `respond` undefined or wrong status → render nothing (framework default:
-  tool call still visible as a normal tool card).
+- `respond` undefined or `inProgress` → render nothing (brief pre-execution
+  state).
+- `complete` → render a compact Q&A record (question + the answer string) so
+  the exchange stays visible in the transcript. Returning null here would make
+  both the question and the answer vanish, since the named HITL renderer
+  shadows the default tool card.
 - User sends a chat message while a question is pending → framework default
   behavior (message processed after the pending tool call resolves). No custom
   handling in v1.
