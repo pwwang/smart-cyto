@@ -55,6 +55,26 @@ describe("ChatLayout report popup", () => {
     expect(document.querySelector("iframe")).toBeNull();
   });
 
+  it("opens absolute resource URLs (agent-written host) in the popup, normalized", () => {
+    const href = "http://localhost:8080/resource/wdir/qc_report.html";
+    renderLayout(href);
+
+    fireEvent.click(screen.getByText(href));
+
+    const iframe = document.querySelector("iframe");
+    expect(iframe?.getAttribute("src")).toBe("/resource/wdir/qc_report.html");
+  });
+
+  it("opens same-origin absolute resource URLs in the popup too", () => {
+    const href = "http://localhost:3000/resource/wdir/qc_report.html";
+    renderLayout(href);
+
+    fireEvent.click(screen.getByText(href));
+
+    const iframe = document.querySelector("iframe");
+    expect(iframe?.getAttribute("src")).toBe("/resource/wdir/qc_report.html");
+  });
+
   it("closes the popup on Escape", () => {
     const href = "/resource/wdir/qc_report.html";
     renderLayout(href);
