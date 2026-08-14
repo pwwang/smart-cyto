@@ -173,7 +173,11 @@ export default function HomePage() {
           <CopilotChat
             key={currentSessionId}
             threadId={currentSessionId}
-            attachments={{ enabled: true }}
+            // Attachments disabled: the custom ChatLayout (children slot)
+            // receives no attachment props from CopilotChat, so attached
+            // files never appear in a queue and cannot be removed — a
+            // dead-end paperclip. Re-enable when CopilotKit exposes the
+            // attachment queue to custom layouts.
             input={{ disclaimer: () => null, className: "pb-6" }}
           >
             {(props) => <ChatLayout {...props} />}
