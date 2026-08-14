@@ -96,9 +96,10 @@ No Python code changes.
   the exchange stays visible in the transcript. Returning null here would make
   both the question and the answer vanish, since the named HITL renderer
   shadows the default tool card.
-- User sends a chat message while a question is pending → framework default
-  behavior (message processed after the pending tool call resolves). No custom
-  handling in v1.
+- User sends a chat message while a question is pending → the app's
+  `AutoStopAgentRunner` stops the in-flight run, aborting the pending question
+  (the new message starts a fresh run instead of queueing). No custom handling
+  in v1.
 - Skip always available so a question never deadlocks the run.
 
 ## Testing
