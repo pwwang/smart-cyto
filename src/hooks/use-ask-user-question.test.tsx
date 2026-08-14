@@ -2,6 +2,10 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { AskUserQuestionCard } from "./use-ask-user-question";
 
+vi.mock("@copilotkit/react-core/v2", () => ({
+  useHumanInTheLoop: () => {},
+}));
+
 afterEach(cleanup);
 
 const options = ["Seurat object", "Sample table"];

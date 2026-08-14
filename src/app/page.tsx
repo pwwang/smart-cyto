@@ -6,6 +6,7 @@ import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
+import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
@@ -13,6 +14,7 @@ import { ChatLayout } from "@/components/chat-layout";
 export default function HomePage() {
   useGenerativeUIExamples();
   useSuggestions();
+  useAskUserQuestion();
 
   const {
     currentSessionId,

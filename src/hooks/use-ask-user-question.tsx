@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import { HelpCircle } from "lucide-react";
+import { z } from "zod";
+import { useHumanInTheLoop } from "@copilotkit/react-core/v2";
 
 export interface AskUserQuestionCardProps {
   question: string;
@@ -82,4 +84,37 @@ export function AskUserQuestionCard({
       )}
     </div>
   );
+}
+
+/**
+ * Registers the `ask_user_question` frontend tool. CopilotKit forwards the
+ * tool schema to the LangGraph agent (via CopilotKitMiddleware); when the
+ * agent calls it, the call is executed in the browser: the card renders and
+ * respond() returns the user's answer to the agent as the tool result.
+ */
+export function useAskUserQuestion() {
+  useHumanInTheLoop<{ question: string; options: string[] }>({
+    name: "ask_user_question",
+    description:
+      "Ask the user a multiple-choice question when you are unsure about " +
+      "something and the user's answer determines what to do next.",
+    parameters: z.object({
+      question: z.string().describe("The question to ask the user"),
+      options: z
+        .array(z.string())
+        .min(2)
+        .max(4)
+        .describe("2-4 short, distinct options for the user to choose from"),
+    }),
+    render: ({ args, respond, status }) => {
+      if (status !== "executing" || !respond) return null;
+      return (
+        <AskUserQuestionCard
+          question={args.question}
+          options={args.options}
+          onAnswer={respond}
+        />
+      );
+    },
+  });
 }
