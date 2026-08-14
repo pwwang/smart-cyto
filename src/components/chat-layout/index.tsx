@@ -72,14 +72,23 @@ export function ChatLayout({
   });
 
   // Open `/resource/*.html` links (detailed reports) in the popup instead
-  // of navigating away from the chat.
+  // of navigating away from the chat. The agent sometimes writes absolute
+  // URLs (e.g. http://localhost:8080/resource/...) — normalize to the
+  // frontend origin and open the popup either way, otherwise an absolute
+  // URL opens a dead tab instead of the report.
   const handleClick = (e: MouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement).closest("a");
     if (!anchor) return;
     const href = anchor.getAttribute("href") ?? "";
-    if (href.startsWith("/resource/") && href.endsWith(".html")) {
+    let pathname = href;
+    try {
+      pathname = new URL(href, window.location.origin).pathname;
+    } catch {
+      // Not parseable — treat the raw href as a path
+    }
+    if (pathname.startsWith("/resource/") && pathname.endsWith(".html")) {
       e.preventDefault();
-      setReportUrl(href);
+      setReportUrl(pathname);
     }
   };
 
