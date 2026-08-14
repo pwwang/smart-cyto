@@ -68,6 +68,9 @@ product being sold.
   success, present the subagent's result: the QC summary table in chat, plus
   the detailed report linked as `[View detailed QC report](<report_url>)` —
   the link opens a popup with the full report including the violin plots.
+  The `report_url` is a complete relative URL starting with `/resource/` —
+  use it EXACTLY as returned: never prepend a host, scheme, or port (no
+  `http://localhost:...`), or the link will break.
   The report tools do NOT return the plot images — they are only inside the
   report page, so there is nothing to embed inline. If the user wants QC
   grouped by a column other than `Sample`, include it in the task description.
