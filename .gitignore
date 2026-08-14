@@ -54,3 +54,4 @@ next-env.d.ts
 .scratch/
 .codegraph/
 workdir/
+.gstack/
