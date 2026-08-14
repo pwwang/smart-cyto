@@ -10,8 +10,10 @@ interface SmartCytoLayoutProps {
 export function SmartCytoLayout({ chatContent, sidebarContent }: SmartCytoLayoutProps) {
   return (
     <div className="h-full flex flex-row">
-      {/* Left Sidebar */}
-      <aside className="w-96 h-full flex flex-col shrink-0 border-r border-[var(--border)] bg-[var(--secondary)]">
+      {/* Left Sidebar — hidden on small screens (w-96 exceeds the viewport
+          below ~800px and squeezes the chat to zero width; a proper mobile
+          drawer layout is deferred) */}
+      <aside className="w-96 h-full flex-col shrink-0 border-r border-[var(--border)] bg-[var(--secondary)] hidden lg:flex">
         {/* Logo */}
         <div className="shrink-0 pt-6 px-4 pb-4">
           <div className="flex items-center gap-2">
