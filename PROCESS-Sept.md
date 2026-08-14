@@ -27,3 +27,20 @@ unsure, it pops up options in the UI for the user to choose.
 - Task 1 done: `AskUserQuestionCard` component with 5 passing vitest tests.
 - Task 2 done: `useAskUserQuestion` hook wired into `HomePage`; type-check clean.
 - Task 3 done: main_sys.md teaches the agent when/how to use `ask_user_question`.
+- Task 4 done — **e2e verified in the browser** (fresh session, real DeepSeek LLM):
+  1. Agent called `ask_user_question` ("Which visualization would you like to
+     see?") → inline card with 3 options + Other… + Skip rendered in chat.
+  2. Clicking "Sample table bar chart" returned the choice to the agent; it
+     continued ("You chose the sample table bar chart…") and ran the workflow.
+  3. Q&A record stays in the transcript after answering (complete-state render).
+  4. Other flow: free-typed "grayscale for publication" reached the agent
+     ("The user selected grayscale for publication. I'll update the bar chart
+     task to use a grayscale palette."). Submit enabled with text, disabled
+     when empty (also unit-tested).
+  5. Skip button: covered by unit test (not e2e'd — no extra LLM round trip).
+- **E2E finding (pre-existing, unrelated to this feature):** chat rendering
+  stalls when an assistant message carries multiple parallel tool calls
+  (e.g. DeepSeek emitting `check_mcp` + `get_seurat_object_status` +
+  `get_current_time` in one message) — live stream and restore both stop after
+  the first tool result; old single-tool-call threads render fully. Root cause
+  not yet investigated; needs its own ticket.

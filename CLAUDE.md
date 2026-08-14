@@ -65,6 +65,7 @@ MCP tools and three subagents (`discover_dataset_agent`, `visualize_sampletable_
 |------|---------|
 | `check_mcp` | Checks whether the MCP server (`SC_MCP_SERVER`) is configured and alive |
 | MCP tools (via `get_mcp_tools`) | All 11 tools from the `smart-cyto-main` MCP server (see the table below) |
+| `ask_user_question` (frontend HITL tool) | Registered by `useHumanInTheLoop` in `src/hooks/use-ask-user-question.tsx` and forwarded to the agent via AG-UI. Pops up an inline question card with options (+ Other free text, Skip) in the chat; the user's choice returns as the tool result |
 
 The agent uses three middleware layers:
 
@@ -501,6 +502,12 @@ Call stack:
                └─ <CopilotChat>            // @copilotkit/react-core/v2
                     ├─ attachments enabled
                     └─ renders messages, generative UI, tool calls
+                         └─ ask_user_question calls render the inline
+                            AskUserQuestionCard (options + Other free text +
+                            Skip); after answering, a compact Q&A record stays
+                            in the transcript. Registered by useAskUserQuestion
+                            (src/hooks/use-ask-user-question.tsx), called from
+                            HomePage (page.tsx)
 ```
 
 ### State flow
