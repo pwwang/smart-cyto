@@ -18,4 +18,7 @@ unsure, it pops up options in the UI for the user to choose.
 - User chose **inline card in chat** over Claude-Code-style modal.
 - Design: `ask_user_question(question, options[2..4])` + Skip button; main agent
   only (async subagents have no UI); no multiSelect in v1.
+- Spec revision (user feedback): added an **Other** button — toggles a free-text
+  input so the user can describe an option not listed; typed text is returned
+  to the agent verbatim.
 - Design spec written and committed: `docs/superpowers/specs/2026-08-14-ask-user-question-design.md`

@@ -50,11 +50,13 @@ ask_user_question(question: string, options: string[2..4])
 - `options` limited to 2–4 (zod `.min(2).max(4)` + description guidance).
 - **Skip** button responds with `"User skipped this question."` so the run is
   never left hanging.
+- **Other** button: toggles a free-text input in the card; submitting responds
+  with the typed text verbatim, so the user can describe an option not listed.
+  Submit is disabled while the text is empty/whitespace.
 
 Deliberate cuts (v1):
 
 - No `multiSelect` — the user can type "both" as a follow-up chat message.
-- No free-text entry in the card — follow-up chat message covers it.
 - Main agent only. Async subagents (`seurat_qc_agent`, `seurat_prep_agent`)
   run in the background with no UI; a HITL call there would hang forever.
   Known limitation; revisit only if subagents ever become interactive.
@@ -67,7 +69,9 @@ Deliberate cuts (v1):
   registration plus the inline question card render:
   - `render({ args, respond, status })` → `null` unless `status === "executing"`
     and `respond` is defined (docs pattern).
-  - Card shows `args.question`, one button per `args.options`, and Skip.
+  - Card shows `args.question`, one button per `args.options`, an **Other**
+    button (toggles a text input + submit, responds with the typed text), and
+    **Skip** (responds with the skip string).
   - Styled with the app's Tailwind + theme vars (`--border`, `--secondary`…),
     matching existing components.
 - **Edit:** `src/app/page.tsx` — one line: call `useAskUserQuestion()` next to
@@ -96,8 +100,10 @@ No Python code changes.
 ## Testing
 
 - **Unit:** one new vitest test next to the existing frontend suite — renders
-  the card, asserts question + options + Skip appear, clicking an option calls
-  `respond` with that option, Skip calls `respond` with the skip string.
+  the card, asserts question + options + Other + Skip appear, clicking an
+  option calls `respond` with that option, Skip calls `respond` with the skip
+  string, and Other reveals a text input whose submit calls `respond` with the
+  typed text.
 - **Manual e2e:** dev servers up, ask something ambiguous in chat → card
   appears inline → click option → agent continues using the answer.
 
