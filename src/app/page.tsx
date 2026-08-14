@@ -66,6 +66,7 @@ export default function HomePage() {
     if (!ag) return;
 
     let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
     async function loadHistory() {
       try {
         const res = await fetch(
@@ -75,6 +76,18 @@ export default function HomePage() {
         const { messages, async_tasks } = await res.json();
         if (!cancelled && messages.length > 0) {
           ag.setMessages(messages);
+          // The CopilotKit runner replays compacted historic run events on
+          // agent connect, which can replace the client message list with a
+          // lossy version right after we set the correct one (runs recorded
+          // before the corrected final snapshot was added). Re-assert the
+          // correct list shortly after if it shrank — a longer list means a
+          // new run has legitimately added messages.
+          const reassert = setTimeout(() => {
+            if (!cancelled && (ag.messages?.length ?? 0) < messages.length) {
+              ag.setMessages(messages);
+            }
+          }, 1500);
+          timers.push(reassert);
         }
         if (!cancelled && async_tasks && Object.keys(async_tasks).length > 0) {
           ag.setState({ ...ag.state, async_tasks });
@@ -92,6 +105,7 @@ export default function HomePage() {
 
     return () => {
       cancelled = true;
+      for (const t of timers) clearTimeout(t);
     };
   }, [currentSessionId]);
 
@@ -107,37 +121,45 @@ export default function HomePage() {
   // first exchange completes without the old re-render storm).
   useEffect(() => {
     if (!currentSessionId) return;
-    // Already scheduled title-refresh timers for this session
-    if (titleTimersScheduledRef.current === currentSessionId) return;
-
     const ag = agentRef.current;
     if (!ag) return;
     const messages = ag.state?.messages;
     if (!messages || messages.length < 2) return;
 
-    // If this session already has a title, no need to refresh
+    // If this session already has a title, stop any in-flight polls and
+    // don't schedule new ones.
     const current = sessions.find((s) => s.thread_id === currentSessionId);
     if (current?.name) {
-      // Mark as done so we don't keep checking
-      titleTimersScheduledRef.current = currentSessionId;
+      if (titleTimersScheduledRef.current === currentSessionId) {
+        for (const t of titleTimerIdsRef.current) clearTimeout(t);
+        titleTimerIdsRef.current = [];
+        titleTimersScheduledRef.current = null;
+      }
       return;
     }
 
-    // Schedule delayed refreshes. Store timer IDs for cleanup on session
-    // switch (in the effect above). We intentionally do NOT return a
-    // cleanup function here — cleanups run when deps change (e.g. sessions
-    // updates from the 3s refreshSessions call), which would cancel the
-    // 6s retry before it fires. Timer cleanup only happens on session switch.
+    // Already polling for this session
+    if (titleTimersScheduledRef.current === currentSessionId) return;
+
+    // The auto-title middleware runs a background LLM call after the first
+    // exchange and can land seconds to minutes later. One-shot early
+    // timers fire before the title exists, and nothing refreshes after
+    // them — leaving the sidebar stale until a manual reload. Poll every
+    // 5s until the title appears (max 60s). Store timer IDs for cleanup
+    // on session switch (in the effect above). We intentionally do NOT
+    // return a cleanup function here — cleanups run when deps change
+    // (e.g. sessions updates from the refreshSessions call), which would
+    // cancel the poll before the title lands.
     titleTimersScheduledRef.current = currentSessionId;
 
-    const t1 = setTimeout(() => {
+    const interval = setInterval(() => {
       refreshSessions();
-    }, 3000);
-    const t2 = setTimeout(() => {
-      refreshSessions();
-    }, 6000);
+    }, 5000);
+    const stop = setTimeout(() => {
+      clearInterval(interval);
+    }, 60000);
 
-    titleTimerIdsRef.current = [t1, t2];
+    titleTimerIdsRef.current = [interval, stop];
   }, [currentSessionId, sessions, refreshSessions, agent.state?.messages?.length]);
 
   return (
