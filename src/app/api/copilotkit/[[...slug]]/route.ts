@@ -122,6 +122,40 @@ const origCopilotKitDispatchEvent: (e: { type: string }) => boolean =
     e: { type: string }
   ) => boolean;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+// Patch getStateAndMessagesSnapshots (the source of every MESSAGES_SNAPSHOT —
+// thread connect, subgraph switches, run end) to convert checkpoint messages
+// with OUR conversion instead of the adapter's. The adapter's conversion
+// (h() in @ag-ui/langgraph) includes system messages and mangles/truncates
+// multi-tool-call and subagent messages; the @ag-ui client REPLACES its
+// entire in-memory list on MESSAGES_SNAPSHOT, so one bad snapshot wipes the
+// chat — this is why restored conversations stopped rendering mid-thread.
+const origGetStateAndMessagesSnapshots = (aguiLangGraphProto as Record<string, unknown>)
+  .getStateAndMessagesSnapshots as (threadId: string) => Promise<void>;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(aguiLangGraphProto as any).getStateAndMessagesSnapshots = async function (
+  this: any,
+  threadId: string
+): Promise<void> {
+  try {
+    const state = await this.client.threads.getState(threadId);
+    const rawMessages = (state?.values?.messages ?? []) as Array<Record<string, unknown>>;
+    const messages = rawMessages
+      .filter((m) => m.type !== "system")
+      .map(langChainToAGUIMessage);
+    // Order matches the original: STATE_SNAPSHOT first, then MESSAGES_SNAPSHOT.
+    // Both flow through the (patched) dispatchEvent, so the MESSAGES_SNAPSHOT
+    // suppression during streaming still applies.
+    this.dispatchEvent({
+      type: "STATE_SNAPSHOT",
+      snapshot: this.getStateSnapshot(state),
+    });
+    this.dispatchEvent({ type: "MESSAGES_SNAPSHOT", messages });
+  } catch (err) {
+    console.warn("[SmartCyto] snapshot re-conversion failed; using adapter's:", err);
+    return origGetStateAndMessagesSnapshots.call(this, threadId);
+  }
+};
+
 (copilotKitAgentProto as any).dispatchEvent = function (
   this: any,
   e: { type: string }
