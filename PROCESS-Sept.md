@@ -26,3 +26,4 @@ unsure, it pops up options in the UI for the user to choose.
   (4 tasks: card TDD → hook wiring → prompt guidance → e2e + docs).
 - Task 1 done: `AskUserQuestionCard` component with 5 passing vitest tests.
 - Task 2 done: `useAskUserQuestion` hook wired into `HomePage`; type-check clean.
+- Task 3 done: main_sys.md teaches the agent when/how to use `ask_user_question`.
