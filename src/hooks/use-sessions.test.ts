@@ -18,6 +18,7 @@ const EMPTY = session({ thread_id: "t-empty" });
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  localStorage.clear();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -185,5 +186,40 @@ describe("useSessions", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(result.current.error).toBe("Failed to fetch sessions");
     expect(result.current.sessions).toEqual([]);
+  });
+
+  it("restores the persisted session on mount", async () => {
+    localStorage.setItem("smart-cyto:current-session", "t-old");
+    const old = session({
+      thread_id: "t-old",
+      updated_at: "2026-08-02T00:00:00Z",
+      name: "Old analysis",
+    });
+    fetchMock.mockResolvedValue(respond([NON_EMPTY, old]));
+
+    const { result } = renderHook(() => useSessions());
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.currentSessionId).toBe("t-old");
+  });
+
+  it("falls back to the most recent non-empty session when the persisted one is gone", async () => {
+    localStorage.setItem("smart-cyto:current-session", "t-gone");
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+
+    const { result } = renderHook(() => useSessions());
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.currentSessionId).toBe("t-used");
+  });
+
+  it("persists the selection when switching sessions", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    act(() => result.current.switchSession("t-other"));
+
+    expect(localStorage.getItem("smart-cyto:current-session")).toBe("t-other");
   });
 });

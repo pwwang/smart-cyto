@@ -21,6 +21,20 @@ interface UseSessionsReturn {
   refreshSessions: () => Promise<void>;
 }
 
+// Persist the selected session across page reloads. Without this, a reload
+// always jumps to the most-recently-updated session, not the one the user
+// was viewing.
+const STORAGE_KEY = "smart-cyto:current-session";
+
+function persistSessionId(threadId: string | null) {
+  try {
+    if (threadId) localStorage.setItem(STORAGE_KEY, threadId);
+    else localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // localStorage unavailable — selection just won't survive reloads
+  }
+}
+
 export function useSessions(): UseSessionsReturn {
   const [sessions, setSessions] = useState<SessionData[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -68,12 +82,32 @@ export function useSessions(): UseSessionsReturn {
       try {
         const res = await fetch("/api/sessions?limit=50");
         if (!res.ok) throw new Error("Failed to fetch sessions");
-        const rawData = await res.json();
-        const data = filterNonEmpty(rawData);
+        const rawData = (await res.json()) as SessionData[];
+        let persisted: string | null = null;
+        try {
+          persisted = localStorage.getItem(STORAGE_KEY);
+        } catch {
+          // localStorage unavailable — fall through to most-recent session
+        }
+        // Restore the last-selected session across reloads (kept even if
+        // empty, e.g. a freshly created one). Falls back to the most recent
+        // non-empty session when the persisted one no longer exists.
+        const data = rawData.filter(
+          (s) =>
+            s.created_at !== s.updated_at || s.thread_id === persisted
+        );
+        const selectedId =
+          persisted && rawData.some((s) => s.thread_id === persisted)
+            ? persisted
+            : (data[0]?.thread_id ?? null);
 
-        if (data.length > 0) {
+        if (selectedId) {
           setSessions(data);
-          setCurrentSessionId(data[0].thread_id);
+          setCurrentSessionId(selectedId);
+          persistSessionId(selectedId);
+        } else {
+          setSessions([]);
+          persistSessionId(null);
         }
         // No auto-create — user must click "+" to start
       } catch (err) {
@@ -113,6 +147,7 @@ export function useSessions(): UseSessionsReturn {
               ...prev.filter((s) => s.thread_id !== latest.thread_id),
             ]);
             setCurrentSessionId(reused.thread_id);
+            persistSessionId(reused.thread_id);
             return reused.thread_id;
           }
         }
@@ -130,11 +165,13 @@ export function useSessions(): UseSessionsReturn {
     const newSession = await res.json();
     setSessions((prev) => [newSession, ...prev]);
     setCurrentSessionId(newSession.thread_id);
+    persistSessionId(newSession.thread_id);
     return newSession.thread_id;
   }, []);
 
   const switchSession = useCallback((threadId: string) => {
     setCurrentSessionId(threadId);
+    persistSessionId(threadId);
   }, []);
 
   const deleteSession = useCallback(
@@ -148,9 +185,11 @@ export function useSessions(): UseSessionsReturn {
         if (threadId === currentSessionId) {
           if (next.length > 0) {
             setCurrentSessionId(next[0].thread_id);
+            persistSessionId(next[0].thread_id);
           } else {
             // No sessions left — show empty state, user clicks "+" to start
             setCurrentSessionId(null);
+            persistSessionId(null);
           }
         }
         return next;
