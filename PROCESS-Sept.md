@@ -44,3 +44,37 @@ unsure, it pops up options in the UI for the user to choose.
   `get_current_time` in one message) — live stream and restore both stop after
   the first tool result; old single-tool-call threads render fully. Root cause
   not yet investigated; needs its own ticket.
+
+## UI consistency fixes (Aug 14, 2026)
+
+User reported timing inconsistencies: title not renamed timely, selected
+session's conversation not loading after reload. Systematic investigation
+(browser repro + source tracing) found three root causes:
+
+1. **Conversation truncated after reload** — root cause chain: the CopilotKit
+   runner's `connect` replays compacted historic run events to the client
+   (`InMemoryAgentRunner.connect`), and the client replaces its whole message
+   list on `MESSAGES_SNAPSHOT`. The @ag-ui/langgraph adapter's snapshot
+   conversion (`h()`) includes system messages and mangles/truncates
+   multi-tool-call + subagent messages — so the replay clobbered the correct
+   list that `loadHistory`'s `setMessages` had just set (race). Fixed at the
+   source: route.ts patches `getStateAndMessagesSnapshots` to re-convert
+   checkpoint messages with the app's own `langChainToAGUIMessage` (system
+   messages filtered, fallback to adapter on failure) — commit `418ac08`.
+   Defense in depth: loadHistory re-asserts its correct list 1.5s later when
+   the client list shrank (covers stale pre-fix run histories in the current
+   server process) — commit `6d5b312`.
+2. **Title not renamed timely** — the auto-title middleware runs a background
+   LLM call after the first exchange (can land 30-60s+ after the run starts),
+   but the sidebar only refreshed at one-shot +3s/+6s timers, so the title
+   usually never appeared until a manual reload. Fixed: poll sessions every
+   5s until the title appears (max 60s) — verified e2e: title landed ~21s
+   after the message, no manual refresh.
+3. **Selected session lost on reload** — the selection lived only in React
+   state; a reload always jumped to the most-recently-updated session. Fixed:
+   persist the selection to localStorage (`smart-cyto:current-session`) and
+   restore it on mount (fallback to most recent when gone). 3 new hook tests.
+
+Verified in browser: session persists across reload; stale and fresh threads
+render their full history; live runs render completely; auto-title lands
+without manual refresh. Suite 27/27 green, `tsc --noEmit` clean.

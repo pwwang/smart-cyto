@@ -44,7 +44,7 @@ Two servers run concurrently:
 2. **LangGraph agent** (port 8123) — `langgraph-cli dev` serves the agent graph
 
 The CopilotKit API route (`src/app/api/copilotkit/[[...slug]]/route.ts`) creates a
-`CopilotRuntime` with a `LangGraphAgent` pointing at the agent server. It applies three
+`CopilotRuntime` with a `LangGraphAgent` pointing at the agent server. It applies four
 monkey-patches to the LangGraph agent:
 
 1. **"Message not found" recovery**: When the frontend sends only a new message without
@@ -52,6 +52,12 @@ monkey-patches to the LangGraph agent:
 2. **`dispatchEvent` suppression**: Suppresses `MESSAGES_SNAPSHOT` events while a message
    or tool call is still being streamed, preventing client-side message list corruption.
 3. **JSON parse error recovery**: Sanitizes malformed JSON in tool call arguments and retries.
+4. **`MESSAGES_SNAPSHOT` re-conversion**: Patches `getStateAndMessagesSnapshots` to
+   convert checkpoint messages with the app's own `langChainToAGUIMessage` (system
+   messages filtered) instead of the adapter's conversion, which mangled/truncated
+   multi-tool-call and subagent messages — a bad snapshot replaces the client's whole
+   message list (thread connect replays, subgraph switches, run end). Falls back to the
+   adapter's version on failure.
 
 Requests flow: **browser → /api/copilotkit → LangGraph agent → LLM**.
 
@@ -514,7 +520,10 @@ Call stack:
 
 Agent state lives in the LangGraph backend. The frontend reads via `agent.state` and
 writes via `agent.setState()`. The agent can also modify state via tools. CopilotKit
-syncs bidirectionally.
+syncs bidirectionally. The selected session id is persisted to localStorage
+(`smart-cyto:current-session`) so a page reload restores the last-viewed session
+instead of jumping to the most-recently-updated one; the sidebar polls every 5s
+(max 60s) until the auto-generated title lands.
 
 ### API routes
 
