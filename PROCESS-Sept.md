@@ -24,3 +24,4 @@ unsure, it pops up options in the UI for the user to choose.
 - Design spec written and committed: `docs/superpowers/specs/2026-08-14-ask-user-question-design.md`
 - Implementation plan written: `docs/superpowers/plans/2026-08-14-ask-user-question.md`
   (4 tasks: card TDD → hook wiring → prompt guidance → e2e + docs).
+- Task 1 done: `AskUserQuestionCard` component with 5 passing vitest tests.
