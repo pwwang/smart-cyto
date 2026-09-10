@@ -1,7 +1,8 @@
 # Smart-Cyto — Process Log (from Aug 14, 2026)
 
 Per user instruction: all progress from Aug 14, 2026 onward is recorded here
-(instead of PROGRESS.md).
+(instead of PROGRESS.md). Renamed to PROGRESS-Sept.md on 2026-09-09; the log is
+continuous (same content and history as PROCESS-Sept.md).
 
 ## AskUserQuestion feature (Aug 14, 2026)
 
