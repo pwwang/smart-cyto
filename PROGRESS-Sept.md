@@ -313,3 +313,39 @@ Live verification on a real daemon: the metadata aggregation
 (`aggregate(<col> ~ <group>, data = seurat_obj@meta.data, FUN = mean)`) returns a
 table; `system("ls")` is rejected without reaching the daemon; the suite is green
 (34 passed in 232 s) and leaves zero daemons behind.
+
+## LLM cell-type annotation as a tool ↔ agent round trip (Sep 9, 2026)
+
+Borrows LLMCelltype's approach and adapts it to this architecture, where the MCP
+tools have no LLM ability: a tool extracts the cluster markers and hands the
+agent a ready-to-answer prompt; the agent's own LLM answers it; a second tool
+writes the mapping back into the object and the existing autosave path persists
+it. Both tools live on the `seurat_prep` server, so `seurat_prep_agent` clusters
+and annotates in one background run (8 files modified + 2 new, +561/−18; suite
+**54 passed in 303 s**).
+
+- `get_cluster_markers(group_by, top_n=10, tissue, min_pct, logfc_threshold)` —
+  `FindAllMarkers(only.pos = TRUE)`, top-N per cluster ordered by `avg_log2FC`;
+  the full table goes to `{session}/cluster_markers.csv`, and the prompt is built
+  in Python with LLMCelltype's exact wording ("one row per cell type" +
+  "Reply with exactly N lines … Plain names only …"). No tissue given ⇒ a
+  placeholder, never an invention.
+- `set_cell_types(assignments)` — validates the cluster ids against the real
+  levels (errors list them), unmapped ⇒ "Unknown", writes a clean factor
+  `celltype` column, stores `{session}/cell_types.json` for audit, and returns the
+  object so the daemon's capture branch autosaves it (`object_modified` /
+  `persisted` reported).
+- The stage sidecar carries `has_celltype`/`n_celltypes`, and
+  `get_seurat_object_status` reports the annotation as an LLM-derived proposal.
+- Prompts: the prep subagent runs the round trip and reports the cluster →
+  cell-type table with the hallucination caveat; the main agent must pass the
+  tissue context in the delegation, may plot `group.by = "celltype"`, and offers
+  name revisions (re-annotation is another delegated prep task).
+
+Three real defects were caught by *running* the round trip (not by reading it):
+cluster ids leaking into the factor's levels, a length-1 list unboxing to a JSON
+string, and the write summary being unreachable through the daemon's capture
+path. Ceilings recorded in the design doc: the one-line-per-cluster contract has
+not yet been exercised by a live LLM; all R verification used toy objects; the
+sidecar assumes the `celltype` column name; clusters filtered out by
+`min.pct`/`logfc.threshold` are reported as unmapped rather than asked about.

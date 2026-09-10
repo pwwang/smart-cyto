@@ -201,7 +201,10 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
       ``load_seurat``, ``prepared`` after ``run_seurat_prep``, ``modified``
       after a modifying analysis call) together with ``has_clusters`` and
       ``reductions``; when the sidecar is missing or unreadable the stage is
-      reported as ``unknown``.
+      reported as ``unknown``. ``has_celltype`` (with ``n_celltypes``) says
+      whether the object carries an LLM-derived ``celltype`` column from the
+      ``seurat_prep_agent`` — when it does, ``group.by = "celltype"`` works in
+      ``call_scplotter_function`` and analysis can be grouped by cell type.
     - ``not_found`` — no persisted object yet; delegate loading + QC to the
       ``seurat_qc_agent`` first.
 
@@ -210,7 +213,8 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
 
     Returns:
         Dict with status and content keys. On ``found``, also ``stage``,
-        ``saved_at``, ``has_clusters`` and ``reductions``.
+        ``saved_at``, ``has_clusters``, ``reductions``, ``has_celltype`` and
+        ``n_celltypes``.
     """
     if not session_id:
         return {
@@ -236,12 +240,15 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     # is simply unknown — the found/not_found behaviour is unchanged.
     sidecar = qs2_file.with_suffix(".json")
     stage, saved_at, has_clusters, reductions = "unknown", "", None, []
+    has_celltype, n_celltypes = None, 0
     try:
         meta = json.loads(sidecar.read_text())
         stage = meta.get("stage", "unknown")
         saved_at = meta.get("saved_at", "")
         has_clusters = meta.get("has_clusters")
         reductions = meta.get("reductions", [])
+        has_celltype = meta.get("has_celltype")
+        n_celltypes = meta.get("n_celltypes", 0)
     except Exception:
         pass
 
@@ -252,19 +259,27 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         if reductions:
             stage_msg += f", reductions: {', '.join(reductions)}"
         stage_msg += ")."
+    celltype_msg = ""
+    if has_celltype:
+        celltype_msg = (
+            f" Cell types: annotated ({n_celltypes} in the `celltype` column) —"
+            " the annotation is an LLM-derived proposal, not ground truth."
+        )
 
     return {
         "status": "found",
         "content": (
             f"seurat_object.qs2 exists ({stat.st_size / 1e6:.1f} MB, updated "
             f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()})."
-            f"{stage_msg} "
+            f"{stage_msg}{celltype_msg} "
             "The Seurat object is prepared — analysis can start directly."
         ),
         "stage": stage,
         "saved_at": saved_at,
         "has_clusters": has_clusters,
         "reductions": reductions,
+        "has_celltype": has_celltype,
+        "n_celltypes": n_celltypes,
     }
 
 

@@ -678,6 +678,76 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
 
 ---
 
+## Addendum (2026-09-09) — LLM cell-type annotation
+
+> **Appended after the audit above; the audit text is unchanged.** This section describes a
+> capability that did not exist when Part 2 was written, so it is an addition to the lifecycle
+> rather than a correction to it.
+
+**What it is.** A `seurat_prep_agent` run can now label each cluster with a cell type. Annotation is
+a **stage-3-style modification** (a metadata write, like `edit_sampletable` — it changes the object,
+not just queries it) performed *inside* the prep subagent's own run, so clustering and annotation
+finish as one background task. The MCP tools have no LLM ability, so the labeling is a **tool ↔
+agent round trip**: `get_cluster_markers` returns markers plus a prompt, the subagent's own
+`create_deep_agent` model answers it, and `set_cell_types` writes the answer back. No tool calls a
+model or the network.
+
+**Where it sits in the pipeline.**
+
+| Step | Actor | Effect on the object |
+|------|-------|----------------------|
+| `get_cluster_markers` | `seurat_prep_agent` → `seurat_prep` MCP tool → `smartcyto_get_cluster_markers` | **Read-only.** Runs `FindAllMarkers`; writes `cluster_markers.csv`, touches no object state. |
+| answering the prompt | the subagent's LLM, in its own ReAct loop | none — no tool is involved |
+| `set_cell_types` | `seurat_prep_agent` → `seurat_prep` MCP tool → `smartcyto_set_cell_types` | **Modification.** Adds the `celltype` factor column and returns the object, taking the daemon's Seurat-capture branch (G1) → `smartcyto_autosave()`. |
+
+**The new canonical prepared object.** Annotation happens after clustering, so the autosave
+overwrites `seurat_object.qs2` with the *annotated* object and the sidecar's stage becomes
+`modified`. That file is now the canonical prepared object for the session: every other agent's R
+session reloads it through the existing mtime guard, and `group.by = "celltype"` works in
+`call_scplotter_function` without any further step. A re-annotation is the same round trip again —
+the mapping is rewritten in place, no re-clustering.
+
+**The sidecar records it.** `smartcyto_write_stage_sidecar` gained `has_celltype` (whether a
+`celltype` column exists) and `n_celltypes` (its distinct value count). `get_seurat_object_status`
+reports both in its `content` and its returned dict, so the main agent can tell an annotated object
+from a merely clustered one before it plots by cell type. Both default to `false`/`0` — an older
+sidecar, or one written before annotation, is unchanged in meaning.
+
+**Two calls, one write.** The daemon's capture branch *replaces* a Seurat return value with its own
+status dict, so the fields `set_cell_types` wants to report could not ride back on the object (an
+attribute set in R is discarded with the object). The summary is therefore stashed in `.GlobalEnv`
+and read back by `smartcyto_celltype_result` in a second, cheap call — the same follow-up pattern
+already used for `smartcyto_missing_features` (G11's neighbour). A failure in that read-back is
+recorded as `summary_error` and never turns a successful write into an error.
+
+**Prompt convention.** Borrowed from LLMCelltype (`R/llmcelltype.R`): positive markers only
+(`avg_log2FC > 0`), ordered by cluster then descending `avg_log2FC`, top N (default 10) per cluster,
+one `"<cluster>:<gene1,gene2,...>"` row per cluster. The prompt string is built in Python
+(`build_celltype_prompt()`), not in R, so it is deterministic and unit-testable. Its hallucination
+caveat is carried verbatim into the tool docs, the returned `instructions`, and the subagent prompt:
+*"It is always recommended to check the results returned by the model in case of AI hallucination,
+before going to downstream analysis."*
+
+**Known ceilings.**
+
+- **Clusters without markers get no prompt row.** A cluster whose markers are all filtered out by
+  `min.pct`/`logfc.threshold` is absent from the prompt entirely (R skips it rather than emitting an
+  empty row). Its cells become `"Unknown"` when the mapping is applied, and the tool reports the
+  cluster in `unmapped` — but the agent is never asked about it. Lower the thresholds to include it.
+  A single-cluster object has no positive markers at all: the tool then returns an empty prompt and
+  an explicit "do not call `set_cell_types`" instruction.
+- **The names are a proposal, not an annotation.** They come from a language model reading marker
+  genes, with no reference dataset behind them. Both prompts require the main agent to present them
+  as such and to offer revision.
+- **`celltype` is the column the rest of the system keys on.** `set_cell_types` accepts a `column`
+  argument, but the sidecar's `has_celltype`/`n_celltypes` and the prompts all assume `celltype`;
+  writing to another column leaves the sidecar describing the default one.
+- **The guards are best-effort, as everywhere else here.** The R helper validates cluster ids
+  against the object's real levels and rejects empty names; nothing stops a syntactically valid but
+  biologically wrong name.
+
+---
+
 ## Could not verify
 
 - **Runtime behaviour.** No server was started, no R session was executed, and no agent run was

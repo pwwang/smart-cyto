@@ -19,6 +19,9 @@ smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
     cluster_cols <- grep(
       "^(seurat_clusters|RNA_snn_res)", colnames(meta), value = TRUE
     )
+    # The annotated column is written by smartcyto_set_cell_types (celltype.R);
+    # its presence is what tells the agent an object has LLM-derived cell types.
+    has_celltype <- "celltype" %in% colnames(meta)
     jsonlite::write_json(
       list(
         stage = stage,
@@ -27,6 +30,12 @@ smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
         n_features = nrow(seurat_obj),
         reductions = as.list(names(seurat_obj@reductions)),
         has_clusters = length(cluster_cols) > 0L,
+        has_celltype = has_celltype,
+        n_celltypes = if (has_celltype) {
+          length(unique(as.character(meta[["celltype"]])))
+        } else {
+          0L
+        },
         size_bytes = unname(file.info(qs2_file)$size)
       ),
       sub("\\.qs2$", ".json", qs2_file),

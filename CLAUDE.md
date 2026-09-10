@@ -28,10 +28,12 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (34 pytest tests across five
-files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code` guards and
-missing-feature warnings; run with `SC_TESTING=true` from `agent/`; skipped when
-`Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing). No linting is configured.
+Agent tests live in `agent/src/mcp_server/tests/` (54 pytest tests across six
+files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code` guards,
+missing-feature warnings, and cell-type annotation (prompt builder, assignment
+validation, markers → cell types round trip); run with `SC_TESTING=true` from
+`agent/`; skipped when `Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
+No linting is configured.
 
 ## Architecture
 
@@ -168,7 +170,7 @@ The agent uses five **FastMCP** servers, each with its own `mount_path`, that ca
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 | `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc_report` |
-| `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep` |
+| `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep`, `get_cluster_markers`, `set_cell_types` |
 
 The Seurat loading / QC / report tools live **only** on the `seurat_qc` server —
 the main agent physically cannot call them and must delegate the whole
@@ -176,6 +178,8 @@ load/QC/report flow to the `seurat_qc_agent` async subagent (see below), which
 keeps the chat responsive while the heavy R work runs in the background. The
 clustering tools live **only** on the `seurat_prep` server, and the main agent
 delegates clustering to the `seurat_prep_agent` async subagent the same way.
+The cell-type annotation tools live there too (see
+[LLM cell-type annotation](#llm-cell-type-annotation)).
 
 ### Dual transport architecture (`agent/src/mcp_server/__init__.py`)
 
@@ -545,6 +549,48 @@ This pattern is specifically designed for **long-running tasks**:
   "Seurat object persistence (qs2)")
 - The main agent returns control immediately after launching and presents the
   cluster summary when the user asks (via `check_async_task`)
+
+### LLM cell-type annotation
+
+The MCP tools have **no LLM ability** — they are deterministic tool servers,
+and no tool here calls a model or the network. Annotation is therefore a
+**tool ↔ agent round trip** *inside* the `seurat_prep_agent` run, so clustering
+and annotation happen in one background task:
+
+1. **`get_cluster_markers`** runs `Seurat::FindAllMarkers` on the session's
+   object (via `celltype.R`'s `smartcyto_get_cluster_markers`) and returns each
+   cluster's top-N positive markers, the full marker table written to
+   `{session}/cluster_markers.csv`, and a **ready-to-answer prompt** built in
+   Python by `build_celltype_prompt()`.
+2. **The agent answers that prompt with its own knowledge.** The subagent's
+   `create_deep_agent` graph has the session's model — that LLM call happens in
+   the agent's own ReAct loop, never in a tool. The prompt states the output
+   contract (exactly N lines, one per cluster, same order, plain names,
+   mixtures allowed) because without it models add preambles or wrap lines.
+3. **`set_cell_types`** takes the agent's `{"<cluster>": "<cell type>"}` JSON,
+   validates it in Python and again in R against the object's real cluster
+   levels, and writes a `celltype` factor column via
+   `smartcyto_set_cell_types`. That function **returns the object**, so the
+   daemon's Seurat-capture branch fires and autosaves it to
+   `seurat_object.qs2` (stage `modified`) — the annotated object becomes the
+   new canonical prepared object. The tool reports `object_modified` /
+   `persisted` / `note` exactly like `call_seurat_function`. The full mapping
+   (tissue, per-cluster names, timestamp) is also written to
+   `{session}/cell_types.json` for auditability.
+
+The prompt convention is borrowed from LLMCelltype (`R/llmcelltype.R`): keep
+**positive** markers only (`avg_log2FC > 0`), order by cluster then descending
+`avg_log2FC`, keep the top N (default 10) per cluster, and build one
+`"<cluster>:<gene1,gene2,...>"` row per cluster. Its hallucination caveat is
+carried verbatim into the tool docs, the returned instructions and the subagent
+prompt: *"It is always recommended to check the results returned by the model
+in case of AI hallucination, before going to downstream analysis."* The names
+are an LLM-derived proposal, so the main agent presents them as one and offers
+to revise — re-annotation is just another delegated prep task.
+
+The stage sidecar gains `has_celltype` (+ `n_celltypes`) on every save, and
+`get_seurat_object_status` reports both, so the main agent can tell whether an
+object is annotated before it plots `group.by = "celltype"`.
 
 ### Async task lifecycle
 

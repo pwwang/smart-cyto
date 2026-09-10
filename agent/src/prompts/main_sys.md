@@ -92,6 +92,16 @@ product being sold.
   the user immediately — never poll the task on your own.** When the user
   asks about the task, call `check_async_task` with the full `task_id` and
   present the cluster summary (clusters per resolution, cells per cluster).
+  **When you delegate prep for cell-type annotation**, include the tissue and
+  organism context in the task description (e.g. "human PBMC", "mouse
+  brain") — the subagent labels clusters from those markers and has no other
+  way to know; without it, it reports cell types at lineage level only.
+  Afterwards the annotated object has a `celltype` column: use it with
+  `call_scplotter_function` (`group.by = "celltype"`) for cell-type UMAPs,
+  dot plots and composition plots, and `get_seurat_object_status` reports
+  `has_celltype`. The mapping is an **LLM-derived proposal**, not a reference
+  annotation — present it as such and offer to revise names; re-annotation is
+  another delegated `seurat_prep_agent` task, no re-clustering needed.
 - **Inspect results** — functions like `FindAllMarkers`, `AverageExpression`,
   and `PseudobulkExpression` return data frames that you can interpret directly.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a
