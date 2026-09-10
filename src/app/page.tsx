@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
@@ -11,6 +11,55 @@ import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
+
+/**
+ * CopilotKit renders an assistant message's toolbar — the copy button — *after*
+ * its tool calls, so in this tool-heavy transcript the icon lands between two
+ * rails and reads as a control on the tool block rather than on the prose it
+ * actually copies. Re-render the message's own slots with the toolbar above the
+ * tool-call view, which puts the copy button back with the text it copies.
+ *
+ * `children` is the slot's documented override (every slot is
+ * `WithSlots<S, Rest>`), so this reorders bound elements rather than hiding
+ * anything: prose keeps its copy button, and each tool row carries its own —
+ * see src/components/tool-rendering.tsx.
+ *
+ * A `children` override replaces the message's wrapper as well — CopilotKit
+ * renders that branch inside a `display: contents` div — so the wrapper is
+ * reproduced here. The message list is a flex column, and without the box the
+ * message's own elements become flex items of it, which silently re-spaces the
+ * whole transcript.
+ *
+ * Module-level so the object identity is stable across renders.
+ */
+const MESSAGE_VIEW = {
+  assistantMessage: {
+    children: ({
+      markdownRenderer,
+      toolbar,
+      toolCallsView,
+      toolbarVisible,
+      message,
+    }: {
+      markdownRenderer: ReactNode;
+      toolbar: ReactNode;
+      toolCallsView: ReactNode;
+      /** The slot's own gate: false for a message with no text (or a running one). */
+      toolbarVisible?: boolean;
+      message: { id: string };
+    }) => (
+      <div
+        className="copilotKitMessage copilotKitAssistantMessage"
+        data-testid="copilot-assistant-message"
+        data-message-id={message.id}
+      >
+        {markdownRenderer}
+        {toolbarVisible && toolbar}
+        {toolCallsView}
+      </div>
+    ),
+  },
+};
 
 export default function HomePage() {
   useGenerativeUIExamples();
@@ -174,6 +223,7 @@ export default function HomePage() {
           <CopilotChat
             key={currentSessionId}
             threadId={currentSessionId}
+            messageView={MESSAGE_VIEW}
             // Attachments disabled: the custom ChatLayout (children slot)
             // receives no attachment props from CopilotChat, so attached
             // files never appear in a queue and cannot be removed — a

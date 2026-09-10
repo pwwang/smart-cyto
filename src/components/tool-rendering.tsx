@@ -1,8 +1,11 @@
 "use client";
 
-import { useState } from "react";
-import { ChevronDown } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, Copy } from "lucide-react";
 import { Streamdown } from "streamdown";
+
+/** How long the copy button wears its "Copied" tick. */
+const COPIED_MS = 1500;
 
 interface ToolReasoningProps {
   name: string;
@@ -43,11 +46,17 @@ function isErrorResult(result?: string): boolean {
   }
 }
 
+/**
+ * The arguments worth showing or copying. `session_id` is injected per call by
+ * the framework and says nothing about the call.
+ */
+function callArguments(entries: [string, unknown][]): [string, unknown][] {
+  return entries.filter(([key, value]) => key !== "session_id" && value != null);
+}
+
 /** A dim single line of the arguments — "npcs 30 · 3 resolutions". */
 function summarizeArgs(entries: [string, unknown][]): string {
   return entries
-    // Injected per call by the framework; it says nothing about the call.
-    .filter(([key, value]) => key !== "session_id" && value != null)
     .map(([key, value]) => {
       if (Array.isArray(value)) return `${value.length} ${key}`;
       // `value != null` is filtered above, but TypeScript can't carry that
@@ -83,6 +92,43 @@ function summarizeResult(result?: string): string {
   return text.split("\n").find((line) => line.trim() !== "") ?? "";
 }
 
+/**
+ * The result as plain text. It is JSON far more often than not — that is what
+ * the MCP tools return — and it arrives as a single escaped line, so indenting
+ * it is what makes a paste readable. Anything that is not JSON is passed
+ * through as it came.
+ */
+function printableResult(result?: string): string {
+  const text = result?.trim();
+  if (!text) return "";
+  if (text.startsWith("{")) {
+    try {
+      return JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      // Not JSON — fall through to the raw text.
+    }
+  }
+  return text;
+}
+
+/**
+ * What the row's copy button writes: the call, its arguments, its result — the
+ * three things a reader pastes into an issue. JSON arguments are inlined
+ * rather than escaped, so `[0.4,0.5,0.8]` reads as one.
+ */
+function buildCopyText(
+  label: string,
+  entries: [string, unknown][],
+  result?: string
+): string {
+  const lines = [label];
+  for (const [key, value] of entries) {
+    lines.push(`${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
+  }
+  const body = printableResult(result);
+  return body ? `${lines.join("\n")}\n\n${body}` : lines.join("\n");
+}
+
 export function ToolReasoning({ name, args, status, result, anchorId }: ToolReasoningProps) {
   const entries = args ? Object.entries(args) : [];
   const running = RUNNING_STATUSES.has(status);
@@ -99,8 +145,38 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
     name === "task" || name === "start_async_task" || subagentType !== undefined;
   const label = subagentType === undefined ? name : `${name} (${subagentType})`;
 
+  const callArgs = callArguments(entries);
   const resultLine = summarizeResult(result);
-  const summary = !running && resultLine ? resultLine : summarizeArgs(entries);
+  const summary = !running && resultLine ? resultLine : summarizeArgs(callArgs);
+
+  // The row's own copy control. CopilotKit's per-message one is rendered above
+  // the tool rows by the assistant-message slot (see src/app/page.tsx) — its
+  // position here would otherwise sit between two rails and read as a control
+  // on the tool block rather than on the prose it copies.
+  const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+    },
+    []
+  );
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(buildCopyText(label, callArgs, result));
+    } catch {
+      // Clipboard refused (insecure context, denied permission): leave the row
+      // showing the copy icon rather than a tick that copied nothing.
+      return;
+    }
+    setCopied(true);
+    if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => {
+      copiedTimer.current = null;
+      setCopied(false);
+    }, COPIED_MS);
+  };
 
   const dot = failed
     ? "bg-rose-600 dark:bg-rose-400"
@@ -112,17 +188,19 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
 
   return (
     <div
-      className="relative pl-[18px]"
+      // `my-0.5` keeps two consecutive rows from touching — the rails of a run
+      // of calls otherwise join into one unbroken line.
+      className="relative my-0.5 pl-[18px]"
       id={anchorId}
       data-state={failed ? "failed" : running ? "running" : "done"}
     >
       {/* The rail this row hangs off — one hairline per call, so a run of calls
-          reads as a single line down the transcript. */}
+          reads as a line down the transcript. */}
       <span
         aria-hidden
         className="absolute top-0 bottom-0 left-[5px] w-px bg-[var(--border)]"
       />
-      <div className="relative flex min-w-0 items-center gap-2 py-[3px] text-xs">
+      <div className="group/tool-row relative flex min-w-0 items-center gap-2.5 py-[5px] text-xs">
         <span
           aria-hidden
           className={`absolute top-1/2 -left-[17px] size-[7px] -translate-y-1/2 rounded-full ring-[1.5px] ring-[var(--background)] ${dot}`}
@@ -130,10 +208,11 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
         />
         <button
           type="button"
+          data-testid="tool-row-toggle"
           onClick={() => setOpened(!expanded)}
           disabled={failed || !hasDetail}
           aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-default"
         >
           <span
             className="shrink-0 font-semibold text-[var(--foreground)]"
@@ -148,7 +227,7 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
           )}
           {summary && (
             <span
-              className={`truncate text-[11px] whitespace-nowrap ${
+              className={`truncate text-[11.5px] whitespace-nowrap ${
                 failed
                   ? "text-rose-600 dark:text-rose-400"
                   : "text-[var(--muted-foreground)]"
@@ -159,6 +238,21 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
             </span>
           )}
         </button>
+        {hasDetail && (
+          <button
+            type="button"
+            data-testid="tool-copy-button"
+            aria-label={copied ? "Copied" : "Copy tool call"}
+            onClick={handleCopy}
+            className="shrink-0 cursor-pointer rounded-[var(--radius-block)] p-0.5 text-[var(--muted-foreground)] opacity-0 transition-opacity group-hover/tool-row:opacity-100 group-focus-within/tool-row:opacity-100 focus-visible:opacity-100 hover:text-[var(--foreground)]"
+          >
+            {copied ? (
+              <Check aria-hidden className="h-3 w-3" />
+            ) : (
+              <Copy aria-hidden className="h-3 w-3" />
+            )}
+          </button>
+        )}
         {!failed && hasDetail && (
           <ChevronDown
             aria-hidden
@@ -170,7 +264,7 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
       </div>
 
       {expanded && hasDetail && (
-        <div className="mt-1 mb-1.5 space-y-1 rounded-[var(--radius-block)] bg-[var(--secondary)] px-2.5 py-2">
+        <div className="mt-1.5 mb-2 space-y-1 rounded-[var(--radius-block)] bg-[var(--secondary)] px-3 py-2.5">
           {entries.map(([key, value]) => (
             <div
               key={key}
@@ -196,7 +290,7 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
       )}
 
       {isSubagent && expanded && result && (
-        <div className="mb-1.5 ml-[3px] border-l border-dashed border-[var(--border)] pl-[14px]">
+        <div className="mb-2 ml-[3px] border-l border-dashed border-[var(--border)] pl-[14px]">
           <ToolResult result={result} markdown />
         </div>
       )}

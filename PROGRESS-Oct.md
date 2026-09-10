@@ -66,3 +66,29 @@ squarer corners**.
   the transcript renders as compact rows with colored dots, `subagent` chips on both subagent calls, and chevrons.
 
 Known: the dense row truncates long summaries aggressively; density is one value to tune if it reads too tight.
+
+## Tool-block rail: more air, and the copy control inside the row
+
+Follow-up on owner feedback after actually using the rail: the rows were "a little tight", and the "copy" icons
+"appeared in between (right on) the rails (should they be inside the blocks?)".
+
+- **Density.** `py-[3px]` → `py-[5px]`, name/summary gap `2` → `2.5`, summary `11` → `11.5px`, detail box
+  `px-2.5 py-2` → `px-3 py-2.5` with `mt-1.5 mb-2`, plus `my-0.5` on each row (`CopilotChatToolCallsView` renders a
+  fragment, so there is no group element to hang `space-y` on). Measured in the live page: rows 22 → 26px, row gap
+  0 → 2px, whole transcript 5813 → 5887px.
+- **Those icons were CopilotKit's**, not the rail's: one `CopyButton` per assistant message, rendered *after* the
+  tool calls, so it landed between two rails while copying the prose above it. Its `copyButton` slot receives only
+  `{ onClick }` — it cannot be scoped to tool parts — so the supported `messageView` children override is used
+  instead, placing the toolbar above the tool-call view. That branch renders inside a `display: contents` wrapper,
+  so the override reproduces the message wrapper itself (without it the transcript silently re-spaces: 13 message
+  wrappers collapsed to 0 mid-pass).
+- **Every tool row now carries its own copy control** — revealed on hover and `focus-within`, with a 1.5s "Copied"
+  tick — writing the tool name, one `key: value` line per argument (`session_id` dropped, it is injected per call)
+  and the pretty-printed result. A failed row keeps its control even though its toggle is disabled; a row with no
+  arguments and no result gets none.
+- **Live DOM counts** (session `01a08b7b-…`): 9 tool rows → 9 in-row copy controls; the 11 CopilotKit copies remain,
+  all on prose, **0 inside a tool row** — nothing doubled up, nothing removed, so copying a text answer still works.
+- Tests **68 passed** across 8 files (+7), `npm run build` clean, verified live.
+
+Trade-off recorded in the design doc: the hidden button keeps its width reserved (revealing via `display` would
+reflow the row under the cursor), so summaries ellipsise about two characters earlier.
