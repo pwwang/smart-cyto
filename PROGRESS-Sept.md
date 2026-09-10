@@ -1,10 +1,10 @@
-# Smart-Cyto — Process Log (from Aug 14, 2026)
+# Smart-Cyto — Process Log (since Aug 14, 2026)
 
 Per user instruction: all progress from Aug 14, 2026 onward is recorded here
 (instead of PROGRESS.md). Renamed to PROGRESS-Sept.md on 2026-09-09; the log is
 continuous (same content and history as PROCESS-Sept.md).
 
-## AskUserQuestion feature (Aug 14, 2026)
+## AskUserQuestion feature
 
 **Request:** Add a tool like Claude Code's AskUserQuestion — when the agent is
 unsure, it pops up options in the UI for the user to choose.
@@ -46,7 +46,7 @@ unsure, it pops up options in the UI for the user to choose.
   the first tool result; old single-tool-call threads render fully. Root cause
   not yet investigated; needs its own ticket.
 
-## UI consistency fixes (Aug 14, 2026)
+## UI consistency fixes
 
 User reported timing inconsistencies: title not renamed timely, selected
 session's conversation not loading after reload. Systematic investigation
@@ -81,7 +81,7 @@ render their full history; live runs render completely; auto-title lands
 without manual refresh. Suite 27/27 green (4 files: chat-layout, subagent
 monitor, use-sessions, ask-user-question), `tsc --noEmit` clean.
 
-## UI QA pass (Aug 14, 2026, afternoon)
+## UI QA pass
 
 Systematic browser QA of the whole UI after the consistency fixes
 (report: `.gstack/qa-reports/qa-report-localhost-2026-08-14.md`). Three new
@@ -108,7 +108,7 @@ SubAgentMonitor scroll-to-chat, mobile chat usable, zero console errors.
 Suite 29/29 green (after the two ISSUE-001 regression tests in
 chat-layout/index.test.tsx), `tsc --noEmit` clean.
 
-## Documentation sync vs code (Sep 9, 2026)
+## Documentation sync vs code
 
 Documentation audit of `CLAUDE.md`, `README.md`, the AskUserQuestion plan/spec,
 and this log against the code at `b6c1acd`. Every claim below was checked by
@@ -241,7 +241,7 @@ each modifying call (cost unmeasured on large datasets), and samples a re-scan
 no longer finds are retained in the table while being reported as
 `dropped_samples`.
 
-## End-to-end run + G9 (Sep 9, 2026)
+## End-to-end run + G9
 
 Drove the real agent through a full session on the real dataset
 (`workdir/prepared-data`, 12 CellRanger samples) via the LangGraph API — 8 user
@@ -278,7 +278,7 @@ What the run proved and exposed:
   the dataset — the score is 3-gene, not 5); the tool result should report the
   requested features that were not found.
 
-## Gap fixes: guarded R fallback, `r:` docs, gene warnings, memory hygiene (Sep 9, 2026)
+## Gap fixes: guarded R fallback, `r:` docs, gene warnings, memory hygiene
 
 The G10/G11 items from the e2e run, the G9b refinement, and the R-daemon memory
 hygiene landed together (10 files modified, 4 new; suite **34 passed**):
@@ -314,7 +314,7 @@ Live verification on a real daemon: the metadata aggregation
 table; `system("ls")` is rejected without reaching the daemon; the suite is green
 (34 passed in 232 s) and leaves zero daemons behind.
 
-## LLM cell-type annotation as a tool ↔ agent round trip (Sep 9, 2026)
+## LLM cell-type annotation as a tool ↔ agent round trip
 
 Borrows LLMCelltype's approach and adapts it to this architecture, where the MCP
 tools have no LLM ability: a tool extracts the cluster markers and hands the
@@ -350,7 +350,7 @@ not yet been exercised by a live LLM; all R verification used toy objects; the
 sidecar assumes the `celltype` column name; clusters filtered out by
 `min.pct`/`logfc.threshold` are reported as unmapped rather than asked about.
 
-## Real end-to-end annotation run (12 samples, 43,194 cells) — verified (Sep 9, 2026)
+## Real end-to-end annotation run (12 samples, 43,194 cells)
 
 A fresh thread ran the whole flow against the real dataset in `./workdir/prepared-data`
 (12 CellRanger samples, Groups Control/CT/NC) with the live model: discovery → load+QC →
@@ -376,7 +376,7 @@ produces no UMAP — the main agent had to run `RunUMAP` afterwards. The design 
 should make the object ready for exploration (e.g. dimension reduction), so `run_seurat_prep`
 should end with `RunUMAP` (or the prep toolset should expose it).
 
-## Prep now produces the UMAP embedding (Sep 9, 2026)
+## Prep now produces the UMAP embedding
 
 Fixes the gap the 12-sample run exposed: `run_seurat_prep` stopped at `FindClusters`,
 so the object carried no embedding and the main agent had to run `RunUMAP` itself
@@ -401,7 +401,7 @@ before it could plot.
 Known semantics: `run_umap = FALSE` skips *computing* an embedding — it does not remove
 one the object already carries (the daemon reloads the persisted object).
 
-## E2E run 2 (post-UMAP-fix) + a new silent-parameter finding (Sep 9, 2026)
+## E2E run 2 (post-UMAP-fix) + a new silent-parameter finding
 
 Re-ran the same five-message flow on a fresh thread (`01a08b7b-ffd1-7ed3-b3e1-14702d4d9726`,
 ~9 min, all messages `success`) to verify the prep/UMAP fix. Both expected changes showed up:
@@ -426,7 +426,7 @@ error. Proposed guard — validate `params` keys against the catalog's documente
 list for `call_seurat_function` / `call_scplotter_function`, and fail with the documented
 list (plus the closest match) instead of forwarding unknown keys to R.
 
-## Documented-argument guard for the R-forwarding tools (Sep 9, 2026)
+## Documented-argument guard for the R-forwarding tools
 
 E2E run 2 exposed the class: `scplotter::CellDimPlot(group.by = "celltype")` — R's `...`
 swallows the unknown key, so the plot silently grouped by cluster identity while the tool
