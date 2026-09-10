@@ -32,6 +32,9 @@
   --chart-axis: #57575b;
 
   --radius: 0.75rem;
+  /* Deliberately much squarer than --radius: chips and detail surfaces in the
+     transcript's tool blocks (see docs/design/message-blocks.md). */
+  --radius-block: 0.125rem;
 
   /* Override CopilotKit font */
   --cpk-default-font-family: var(--font-body);
@@ -79,6 +82,8 @@
   --chart-tooltip-bg: #191a1e;
   --chart-tooltip-border: #303136;
   --chart-axis: #adadb2;
+
+  --radius-block: 0.125rem;
 }
 
 body {
