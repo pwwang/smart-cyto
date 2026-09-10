@@ -235,7 +235,11 @@ via a pluggable registry:
 | Hive | `hive.py` |
 | Seurat | `seurat.py` — detects `.RDS`, `.qs`, `.qs2` files |
 
-Each detector provides `can_handle(path)` and `extract_sample_name(path)`. Found
+Each detector provides `can_handle(path)` and `extract_sample_name(path)`.
+`discover_dataset` resolves the path it is given: `~` is expanded and a
+**relative** path resolves against `SC_MCP_WORKING_DIRECTORY` (the data
+directory) — not against the MCP subprocess's CWD; absolute paths are used
+as-is. The response's `workdir` and message name the resolved path. Found
 datasets are written to a per-session `samples.tsv` file for downstream tools.
 When that file already exists, the scan is **merged onto it by `Sample`**
 instead of overwriting it: the scan's own columns (`RNAData`, `Format`) come

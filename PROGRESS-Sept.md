@@ -240,3 +240,40 @@ Caveats to watch: autosave serializes the whole object synchronously inside
 each modifying call (cost unmeasured on large datasets), and samples a re-scan
 no longer finds are retained in the table while being reported as
 `dropped_samples`.
+
+## End-to-end run + G9 (Sep 9, 2026)
+
+Drove the real agent through a full session on the real dataset
+(`workdir/prepared-data`, 12 CellRanger samples) via the LangGraph API — 8 user
+messages, all runs succeeded (~10.5 min wall clock; 43,194 cells × 18,931
+features): discover + `Group` (Control/CT/NC) → `load_seurat` + `run_qc_report`
+(`seurat_qc_agent`) → `run_seurat_prep` clustering (`seurat_prep_agent`) →
+`RunUMAP` + `AddModuleScore` (modifications) → per-cluster summary → R daemon
+killed mid-session → the same query again.
+
+What the run proved and exposed:
+
+- **G1 verified on real data.** Both modifying calls returned
+  `object_modified: true` with `"…; saved to …/seurat_object.qs2"`; the sidecar
+  ended at `stage: "modified"` (reductions pca+umap, has_clusters true,
+  401 MB qs2). After the daemon was killed, the next daemon (pid 528520) logged
+  `[persist] reloading seurat_obj from …/seurat_object.qs2 (mtime 21:12:45)` and
+  answered the post-modification query — the modification survived. Read-only
+  calls correctly reported `object_modified: false` (16 of 18).
+- **G9 (new, fixed).** `discover_dataset` did not resolve relative paths: the
+  e2e's first scan (`./workdir/prepared-data`) found nothing while the absolute
+  path found all 12 samples. Relative paths now resolve against
+  `SC_MCP_WORKING_DIRECTORY` (`~` expanded), the response names the path
+  actually scanned, and 3 new tests cover it (16 tests green in 118.9 s).
+- **G10 (new, open).** Metadata columns (module scores, QC metrics) cannot be
+  aggregated through the catalog — `AverageExpression`, `PseudobulkExpression`
+  and `FoldChange` only see assay features, so the agent refused to hand over
+  numbers and returned a bar chart instead. Decision: add a general, guarded
+  R-code execution tool as the fallback for "no catalog function fits".
+- **G11 (new, open).** R-only argument forms need the `r:` prefix
+  (`dims = "r:1:30"`): plain `"1:30"` and JSON lists fail with confusing Seurat
+  errors (the agent needed four attempts). Fix: document the `r:` form in the
+  tool-argument footnotes.
+- **Gene drop.** `AddModuleScore` silently ignored `CD79B`/`CD37` (absent from
+  the dataset — the score is 3-gene, not 5); the tool result should report the
+  requested features that were not found.

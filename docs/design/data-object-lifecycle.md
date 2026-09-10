@@ -1,7 +1,7 @@
 # Session data-object lifecycle
 
 Status: design description + conformance audit against HEAD `d340dfe` (branch `copilotkit`),
-2026-09-09. **Updated 2026-09-09**: fixes were applied for G1, G3–G8 (G2 messaging only); each
+2026-09-09. **Updated 2026-09-09**: fixes were applied for G1, G3–G9 (G2 messaging only); each
 affected gap carries its own dated `Fixes applied` block below, and this document's original
 audit text is preserved verbatim. G2's tag architecture remains an owner decision.
 
@@ -540,6 +540,38 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
 > `reductions`; with no readable sidecar it returns `stage: "unknown"` and keeps today's
 > found/not_found behaviour and message verbatim. Verified across all three stages with a real
 > `smartcyto_seurat_prep` run (see `Fixes log`, 2026-09-09).
+
+### G9 — `discover_dataset` does not resolve relative paths
+
+- **Mechanism.** `discover_dataset` passes the caller's `path` straight to `_discover_in_dir`,
+  which does `Path(path)` — resolving a relative path against the MCP server subprocess's CWD
+  (`agent/` under STDIO transport), not against `SC_MCP_WORKING_DIRECTORY`
+  (`discover_dataset.py:90`, `:50`, `:91`). Only the no-argument case used `MCP_WORKDIR`.
+- **User-visible symptom.** An e2e driver asked the agent to scan `./workdir/prepared-data`; the
+  tool answered *"No supported scRNA-seq data found in ./workdir/prepared-data"*, while the same
+  scan with the absolute path `/home/pwwang/github/smart-cyto/workdir/prepared-data` found all 12
+  CellRanger samples. Relative paths silently scan the wrong directory, and the message echoes
+  the caller's own string back, so neither the LLM nor the user gets a hint that the path was
+  never resolved.
+- **Remedy options (not implemented).**
+  1. In `discover_dataset`, `expanduser()` the path and resolve a relative one against
+     `MCP_WORKDIR`; leave absolute paths alone. Response's `workdir` and the "no data found"
+     message then name the path actually scanned.
+  2. Do the same inside `_discover_in_dir`, so every caller (including future ones) gets the
+     resolution — but `_discover_in_dir` has no access to the caller's intent and is also used
+     with names already produced by a scan.
+  3. Reject relative paths outright with an error naming the data directory. Honest, but forces
+     the LLM to construct absolute paths it has no reliable way to know.
+
+> **Fixes applied (2026-09-09).** Option 1. `discover_dataset` now runs
+> `path = Path(path).expanduser()` and, when the result is not absolute, joins it onto
+> `MCP_WORKDIR` before scanning (`discover_dataset.py:90-98`). Absolute paths are untouched, and
+> the no-argument default (`path or MCP_WORKDIR`) is unchanged. Because the resolved string is
+> what feeds `_discover_in_dir` and both response branches, `workdir` and the
+> `No supported scRNA-seq data found in …` / `Found N dataset(s) in …` messages now name the path
+> actually scanned. Three tests added to `tests/test_discover_dataset.py` (relative path against
+> a patched `MCP_WORKDIR` with a synthetic 10X sample; absolute path untouched; missing relative
+> path echoes the resolved path); no other tool's behaviour changed.
 
 ---
 
