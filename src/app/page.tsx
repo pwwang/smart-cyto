@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
+import { ArtifactPanel } from "@/components/artifact-panel";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
@@ -198,6 +199,7 @@ export default function HomePage() {
           <SubAgentMonitor threadId={currentSessionId} />
         </>
       }
+      artifactContent={<ArtifactPanel sessionId={currentSessionId} />}
     />
   );
 }
