@@ -18,8 +18,9 @@ npm run install:agent   # runs `uv sync` in agent/
 # Build for production
 npm run build           # Next.js build (standalone output)
 
-# Frontend tests (vitest + React Testing Library; 4 files / 29 tests —
-# session state, subagent monitor, chat layout, AskUserQuestion card)
+# Frontend tests (vitest + React Testing Library; 7 files / 47 tests —
+# session state, subagent monitor, chat layout, AskUserQuestion card,
+# artifact panel + its hook, artifact proxy route)
 npm test
 npm run test:watch      # vitest in watch mode
 
@@ -28,12 +29,13 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (72 pytest tests across
-eight files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
+Agent tests live in `agent/src/mcp_server/tests/` (82 pytest tests across
+nine files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
 guards, missing-feature warnings, undocumented-argument guards on the
 R-forwarding tools, cell-type annotation (prompt builder,
-assignment validation, markers → cell types round trip), and the prep
-pipeline's UMAP step; run with `SC_TESTING=true` from `agent/`; skipped when
+assignment validation, markers → cell types round trip), the prep
+pipeline's UMAP step, and the session artifact listing; run with
+`SC_TESTING=true` from `agent/`; skipped when
 `Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
 No linting is configured.
 
@@ -674,7 +676,8 @@ The same SQLite database has a `sessions` table (`thread_id`, `name`, `created_a
 `updated_at`). The `session_server.py` FastAPI app provides REST endpoints
 (`GET/POST/PATCH/DELETE /sessions`) that the Next.js frontend proxies — replacing
 the LangGraph Platform's unreliable in-memory `/threads` endpoints. It also serves
-plot PNGs via `GET /resource/{path}` for visualization results.
+plot PNGs via `GET /resource/{path}` for visualization results, and lists a
+session's generated files via `GET /artifacts/{session_id}` for the artifact panel.
 
 ---
 
@@ -682,7 +685,9 @@ plot PNGs via `GET /resource/{path}` for visualization results.
 
 - `layout.tsx`: Wraps the app in `CopilotKit` provider (`runtimeUrl="/api/copilotkit"`) and `ThemeProvider`
 - `page.tsx`: Renders `SmartCytoLayout` (chat + sidebar) with `CopilotChat`
-- `SmartCytoLayout`: Left sidebar with session management + main chat area
+- `SmartCytoLayout`: Three columns — sessions/subagents on the left, the chat in
+  the middle, session artifacts on the right (collapsible, hidden below `lg`,
+  state persisted in `localStorage`)
 
 Call stack:
 
@@ -717,6 +722,14 @@ Call stack:
                             in the transcript. Registered by useAskUserQuestion
                             (src/hooks/use-ask-user-question.tsx), called from
                             HomePage (page.tsx)
+
+               ┌── RIGHT SIDEBAR (artifacts for the current session)
+               └─ <ArtifactPanel sessionId={currentSessionId} />
+                    ├─ useArtifacts (src/hooks/use-artifacts.ts) polls
+                    │  /api/artifacts/<session_id> every 5s while open
+                    ├─ groups: Plots (thumbnails, click to enlarge) / Tables /
+                    │  Objects / Reports & data / Session files (collapsed)
+                    └─ every row links to /resource/<path> for download
 ```
 
 ### State flow
@@ -737,6 +750,7 @@ instead of jumping to the most-recently-updated one; the sidebar polls every 5s
 | `/api/sessions/{id}/state` | GET | Returns thread messages (converted to AG-UI format) and `async_tasks` |
 | `/api/subagent-status` | POST | Polls LangGraph run status for active async subagent tasks |
 | `/api/subagent-result` | GET, POST | Fetches a completed async subagent run's result |
+| `/api/artifacts/[[...slug]]` | GET | Proxies the current session's artifact listing from the agent server (see below) |
 | `/resource/[[...path]]` | GET | Proxies plot PNGs to the agent server at request time (see below) |
 
 ### Resource proxy
@@ -746,6 +760,19 @@ instead of jumping to the most-recently-updated one; the sidebar polls every 5s
 `SC_AGENT_URL || AGENT_URL || LANGGRAPH_DEPLOYMENT_URL || http://localhost:8123`),
 so plot PNGs served by `session_server.py` are accessible at the same path on the
 Next.js origin — no build-time rewrites.
+
+### Artifact proxy
+
+`src/app/api/artifacts/[[...slug]]/route.ts` proxies `/api/artifacts/<session_id>` to
+`${getAgentUrl()}/artifacts/<session_id>` with the same request-time pattern and status
+passthrough. The agent's `session_server.py` walks
+`{SC_MCP_WORKING_DIRECTORY}/.smart-cyto/<session_id>/` (≤ 3 levels, symlinks escaping the
+session dropped), classifies each file (`plot`/`table`/`object`/`report`/`data`/`log`/
+`internal`) and returns `{name, rel_path, url, kind, ext, size, mtime}` — `url` is the
+existing `/resource/<abs path>` form, so no new URL scheme. A missing session directory
+returns `[]`; a session id that is not a single path segment (`..`, `a/b`) returns 404.
+Filenames are discovered by the walk, never a hardcoded list: the plot directory is named
+after the daemon tag and new tools add new files.
 
 ---
 

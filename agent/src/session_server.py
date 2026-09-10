@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -138,6 +140,113 @@ async def handle_get_resource(path: str):
         file_path,
         media_type=media_type or "application/octet-stream",
     )
+
+
+# ---------------------------------------------------------------------------
+# GET /artifacts/{session_id} — list the files a session has generated
+# ---------------------------------------------------------------------------
+
+# How far below the session root the walk goes. Artifacts sit at the root
+# (samples.tsv, seurat_object.qs2) or one directory down (the daemon's
+# `{tag}-output/` plot directories); three leaves room for a nested run
+# without letting the walk wander.
+MAX_ARTIFACT_DEPTH = 3
+
+# Extension → kind. Anything unlisted is `internal` (the SQLite job queue and
+# its journals, qdrant stores, stray files) — what the UI tucks away.
+_ARTIFACT_KINDS = {
+    ".png": "plot",
+    ".svg": "plot",
+    ".jpg": "plot",
+    ".jpeg": "plot",
+    ".pdf": "plot",
+    ".csv": "table",
+    ".tsv": "table",
+    ".xlsx": "table",
+    ".qs2": "object",
+    ".rds": "object",
+    ".h5ad": "object",
+    ".html": "report",
+    ".json": "data",
+    ".log": "log",
+    ".txt": "log",
+}
+
+
+def classify_artifact(name: str) -> str:
+    """Map a filename to its artifact kind (see `_ARTIFACT_KINDS`)."""
+    return _ARTIFACT_KINDS.get(Path(name).suffix.lower(), "internal")
+
+
+def session_directory(session_id: str) -> Path:
+    """The per-session directory the MCP tools write into.
+
+    Mirrors ``mcp_server.utils.workdir`` — same root, same layout, no second
+    naming scheme. The id arrives as a path segment, so anything that could
+    climb out of ``.smart-cyto`` is refused before it is joined on.
+    """
+    parts = Path(session_id).parts
+    if len(parts) != 1 or parts[0] in (".", ".."):
+        raise HTTPException(404, "Session not found")
+    return Path(MCP_WORKDIR) / ".smart-cyto" / session_id
+
+
+def collect_artifacts(session_dir: Path) -> list[dict]:
+    """Walk a session directory and describe every file it holds.
+
+    Filenames are not fixed beyond `seurat_object.qs2`/`.json`: the plot
+    directory is named after the daemon tag, the QC report is written beside
+    the plots, and new tools add new files. So the listing is the walk plus a
+    classification, never a hardcoded file list.
+    """
+    root = Path(session_dir)
+    if not root.is_dir():
+        return []
+    root = root.resolve()
+    artifacts: list[dict] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if len(current.relative_to(root).parts) >= MAX_ARTIFACT_DEPTH:
+            dirnames[:] = []  # depth cap — do not descend further
+        for filename in filenames:
+            try:
+                path = (current / filename).resolve()
+                # Same containment rule /resource/ serves under, tightened to
+                # the session root — which is also what drops a symlink
+                # pointing outside the session.
+                if not path.is_file() or not _is_allowed_resource(path):
+                    continue
+                if not path.is_relative_to(root):
+                    continue
+                rel = path.relative_to(root)
+                if len(rel.parts) > MAX_ARTIFACT_DEPTH:
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue  # raced a write or a delete — skip, never fail the listing
+            artifacts.append(
+                {
+                    "name": path.name,
+                    "rel_path": str(rel),
+                    "url": "/resource/" + str(path).lstrip("/"),
+                    "kind": classify_artifact(path.name),
+                    "ext": path.suffix.lower(),
+                    "size": stat.st_size,
+                    "mtime": datetime.fromtimestamp(
+                        stat.st_mtime, timezone.utc
+                    ).isoformat(),
+                }
+            )
+    # Newest first — the artifact just written is the interesting one. ISO-8601
+    # UTC sorts lexicographically, so the mtime string orders correctly.
+    artifacts.sort(key=lambda a: (a["mtime"], a["rel_path"]), reverse=True)
+    return artifacts
+
+
+@app.get("/artifacts/{session_id}")
+async def handle_list_artifacts(session_id: str):
+    session_dir = session_directory(session_id)
+    return JSONResponse(await asyncio.to_thread(collect_artifacts, session_dir))
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,12 @@ Key components:
   30–60s reloads on every call.
 - **Sessions** — SQLite-backed checkpoints and session metadata; conversation
   state survives server restarts.
+- **Artifact panel** — a right-hand sidebar listing every file the session has
+  produced (sample table, Seurat object, plots, QC report, logs), built by
+  walking the session's working directory on the agent server
+  (`/artifacts/{session_id}`). Plot thumbnails enlarge on click, every row
+  downloads, and the list refreshes while the agent works. See
+  [docs/design/artifact-panel.md](docs/design/artifact-panel.md).
 
 See [CLAUDE.md](CLAUDE.md) for the full architecture: the R daemon protocol,
 MCP transport modes, subagent design, state persistence, and API routes.
@@ -109,18 +115,18 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 72 pytest tests across eight files (R-daemon IPC, the discovery
+The agent has 82 pytest tests across nine files (R-daemon IPC, the discovery
 merge, autosave/stage, the `run_r_code` guards, the missing-feature warnings,
-cell-type annotation, the prep pipeline's UMAP step and the
-documented-argument guard). From `agent/`:
+cell-type annotation, the prep pipeline's UMAP step, the documented-argument
+guard, and the artifact listing). From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
 ```
 
-The frontend has a vitest suite (4 files, 29 tests) covering session state,
-the subagent monitor, the chat layout (report popup), and the AskUserQuestion
-card:
+The frontend has a vitest suite (7 files, 47 tests) covering session state,
+the subagent monitor, the chat layout (report popup), the AskUserQuestion
+card, the artifact panel and its hook, and the artifact proxy route:
 
 ```bash
 npm test
