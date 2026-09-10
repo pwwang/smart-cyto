@@ -1,5 +1,5 @@
 /* CopilotKit brand fonts */
-@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300..800&family=Spline+Sans+Mono:wght@400;500;600&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300..800&family=JetBrains+Mono:wght@400;500;600&display=swap");
 
 @import "tailwindcss";
 
@@ -38,11 +38,28 @@
 
   /* Override CopilotKit font */
   --cpk-default-font-family: var(--font-body);
+  /* …and its monospace counterpart. CopilotKit routes every `code`/`kbd`/
+     `samp`/`pre` inside [data-copilotkit] through this token, and its own
+     default is the system ui-monospace stack — which is how the transcript's
+     inline code ended up in a face the app never chose. */
+  --cpk-default-mono-font-family: var(--font-code);
 
   /* Fonts */
   --font-body: "Plus Jakarta Sans", "DM Sans", "Segoe UI", sans-serif;
   --font-code:
-    "Spline Sans Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Tailwind's own mono token, behind its `font-mono` utility — which is what
+     streamdown's inline-code class list asks for. Route it through the app
+     face as well, so the two mono tokens cannot drift apart. */
+  --font-mono: var(--font-code);
+
+  /* Transcript type scale — see docs/design/typography.md. */
+  --text-body: 15px;
+  /* Unitless on purpose: inline code inherits this *number* and re-resolves it
+     against its own smaller size, which is what keeps its inline box inside
+     the paragraph's strut. */
+  --leading-body: 1.65;
+  --text-code-block: 12.5px;
 
   /* Brand accent colors */
   --cpk-mint-400: #85ecce;
@@ -112,4 +129,104 @@ html {
 [data-copilotkit] button[data-slot="suggestion-pill"].opengenui-highlight {
   border-color: var(--cpk-mint-400);
   background: color-mix(in srgb, var(--cpk-mint-400) 15%, var(--background));
+}
+
+/*
+ * Transcript typography.
+ *
+ * All of the below is unlayered, so it beats CopilotKit's layered typography
+ * rules and Tailwind's utilities on specificity alone — no !important. Every
+ * selector hangs off a hook the libraries own: [data-copilotkit] for the chat,
+ * streamdown's data-streamdown attributes for the markdown it renders.
+ */
+
+/*
+ * The one place the transcript body size is set. It was previously set
+ * nowhere: the prose inherited the 16px browser default straight through
+ * <body>, and CopilotKit's `[data-copilotkit] { line-height: 1.5 }` supplied
+ * the leading. Both numbers live here now.
+ *
+ * Three selectors, one rule, and each earns its place: CopilotKit nests a
+ * second [data-copilotkit] element inside the scroller and re-declares
+ * line-height 1.5 on it, so the scale has to be re-stated below that — the
+ * per-message selector is the one that actually lands.
+ *
+ * The user bubble is included because it is the same transcript: it carries
+ * CopilotKit's own `cpk:prose` typography, which sets 16px/1.75 directly on
+ * the bubble and therefore beats anything inherited from the message around
+ * it — without this selector a user turn renders a size larger than the
+ * assistant turn it answers.
+ */
+[data-copilotkit] .copilotKitMessages,
+[data-copilotkit] .copilotKitMessage,
+[data-copilotkit] .copilotKitUserMessage {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+}
+
+/*
+ * No ligatures in code. JetBrains Mono ships many (=> != --> ...) and a
+ * ligature replaces two glyphs with one differently-shaped one, i.e. it
+ * changes an advance — the same class of shift this whole scale is fixing.
+ */
+[data-copilotkit] code,
+[data-copilotkit] kbd,
+[data-copilotkit] samp,
+[data-copilotkit] pre {
+  font-variant-ligatures: none;
+}
+
+/*
+ * Inline code, measured against the paragraph it sits in rather than against
+ * the root: the mono's x-height is smaller than the body face's, so an
+ * absolute size (streamdown ships `text-sm`, i.e. 0.875rem) never lands with
+ * the prose around it. `line-height: inherit` is the other half of the fix —
+ * the inherited unitless 1.65 re-resolves to this element's own size, so its
+ * inline box sits inside the paragraph's strut and a line carrying code ends
+ * up exactly as tall as one that does not.
+ *
+ * Wrap: `anywhere` rather than `break-word` because it also shrinks the
+ * element's min-content width, which is what keeps a long path from blowing
+ * out a table cell or a flex child — both of which occur in this transcript.
+ * It still only breaks a token that cannot fit on a line of its own.
+ */
+[data-copilotkit] code[data-streamdown="inline-code"] {
+  font-size: 0.9em;
+  line-height: inherit;
+  vertical-align: baseline;
+  letter-spacing: 0;
+  /* Net side space is padding + margin: 0.3em - 0.15em = 0.15em, so the chip
+     hugs its token without detaching a following comma or bracket — at the full
+     0.35em the transcript read as "… ( C1-C4 , CT1-CT4 )", the punctuation
+     floating in the chip's side padding. */
+  padding: 0.12em 0.3em;
+  margin-inline: -0.15em;
+  border-radius: var(--radius-block);
+  background: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/*
+ * Code blocks: one size, the same radius and padding as the rail's chips.
+ * The wrapper streamdown draws around them keeps `rounded-xl`; it is retuned
+ * here so a block is square like the rest of the transcript's surfaces.
+ */
+[data-copilotkit] [data-streamdown="code-block"] {
+  border-radius: var(--radius-block);
+}
+
+[data-copilotkit] [data-streamdown="code-block-body"] {
+  font-size: var(--text-code-block);
+  line-height: 1.6;
+  padding: 0.75rem 0.875rem;
+  border-radius: var(--radius-block);
+}
+
+/*
+ * Digits that get read down a column — the sample table above all — line up.
+ * streamdown puts this attribute on the <table> itself (`table-wrapper`, not
+ * `table`); the header and body cells inherit from it.
+ */
+[data-copilotkit] [data-streamdown="table-wrapper"] {
+  font-variant-numeric: tabular-nums;
 }

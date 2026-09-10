@@ -51,7 +51,7 @@ function SessionItem({
       <span className="truncate flex-1 text-left">
         {session.name || "New Session"}
       </span>
-      <span className="text-[10px] text-stone-400 dark:text-stone-500 shrink-0">
+      <span className="text-[10px] text-stone-400 dark:text-stone-500 shrink-0 tabular-nums">
         {relativeTime(session.updated_at)}
       </span>
       {hovered && (

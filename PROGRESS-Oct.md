@@ -92,3 +92,40 @@ Follow-up on owner feedback after actually using the rail: the rows were "a litt
 
 Trade-off recorded in the design doc: the hidden button keeps its width reserved (revealing via `display` would
 reflow the row under the cursor), so summaries ellipsise about two characters earlier.
+
+## Transcript typography: JetBrains Mono, 15px, and inline code that lines up
+
+Owner: "adjust the fonts (family and/or size) … especially when codes embedded between plain text; fonts look
+unaligned". Chosen from a type specimen: **JetBrains Mono** for code, **15px** for the transcript body.
+
+**Root causes, measured on the live transcript over CDP rather than assumed:**
+
+- **The prose's inline code was in a font the app never chose.** It computed to the system
+  `ui-monospace, …, Menlo, …, monospace` stack. The app's mono was loaded and in use — but only by the tool rows,
+  where `--font-code` is applied as an inline style; it never reached prose, because CopilotKit routes every
+  `code`/`kbd`/`samp`/`pre` inside `[data-copilotkit]` through `--cpk-default-mono-font-family`, and only the
+  *proportional* counterpart had been overridden.
+- **Inline code was sized in absolute units with its own leading** (streamdown's `text-sm`, i.e. 0.875rem with a
+  1.25rem line-height) against a 16px/24px paragraph, so its inline box never sat inside the paragraph's strut.
+  Line-box pitch measured 24px for a plain line against **25.5px** for a line carrying code — every code-bearing line
+  pushed the paragraph down 1.5px. That is what "unaligned" actually was.
+- **The chip background streamdown ships never compiles**: its `bg-muted` class is not in our built CSS, so inline
+  code had `rgba(0, 0, 0, 0)` and ran into the prose with no chip at all.
+
+**Changed.** `globals.css`: the Google Fonts import now loads JetBrains Mono; `--font-code` leads with it; `--font-mono`
+aliases it so Tailwind's token and streamdown's `font-mono` cannot drift from it; `--cpk-default-mono-font-family`
+points at it; `--text-body: 15px`, `--leading-body: 1.65` (unitless on purpose, so it re-resolves at inline code's own
+size), `--text-code-block: 12.5px`. A new **unlayered** typography block keyed on `[data-copilotkit]` and streamdown's
+`data-streamdown` hooks beats the libraries' layers and Tailwind's utilities without a single `!important`. Inline code
+is `0.9em`, `line-height: inherit`, baseline-aligned, `overflow-wrap: anywhere`, ligatures off, `--radius-block`
+corners, `background: var(--muted)`. Its side padding is offset by a negative inline margin so a following comma stays
+attached — at the full 0.35em the transcript read "… ( C1-C4 , CT1-CT4 )". `tabular-nums` for the sidebar's numbers;
+the table rule was retargeted after the first attempt matched nothing (streamdown renders `table-wrapper`, not `table`).
+
+**Measured before → after:** prose 16px/24px → **15px/24.75px**; user bubble 16/24 → 15/24.75; inline code 14px
+(0.875 of its parent) → **13.5px (0.9em)**; face `ui-monospace` → **JetBrains Mono**; inline-code line-height 20px →
+22.275px; background transparent → `var(--muted)`; padding/radius 6px/4px → 4.7px/2px; line pitch 24/24/**25.5/25.5**
+→ **24.75 ×4**. The before column was captured by restoring `HEAD`'s CSS for one measurement run and hashing the file
+back afterwards; the numbers reproduced across two runs.
+
+Tests **68 passed** (8 files), `npm run build` clean, and the result checked by eye in the live app.

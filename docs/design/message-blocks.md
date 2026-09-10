@@ -106,6 +106,12 @@ Two things the Hermes blocks show are **not available here**, and both were left
 
 If CopilotKit later exposes a real failure status or timing, both belong here rather than in a heuristic.
 
+## Type
+
+The faces, sizes and metric rules these blocks sit in — body 15px, JetBrains Mono throughout, and
+why inline code is sized relative to its paragraph — are in
+[typography.md](typography.md).
+
 ## Deliberately left alone
 
 Message bubbles, the artifact panel, the report modal and the session list keep their existing radii and styling —

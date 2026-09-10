@@ -88,7 +88,7 @@ function DownloadLink({ artifact }: { artifact: Artifact }) {
 function ArtifactRow({ artifact }: { artifact: Artifact }) {
   const Icon = KIND_ICONS[artifact.kind];
   return (
-    <div className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-stone-100 dark:hover:bg-stone-800">
+    <div className="flex items-center gap-2 rounded-md px-2 py-1.5 tabular-nums hover:bg-stone-100 dark:hover:bg-stone-800">
       <Icon className="w-3.5 h-3.5 shrink-0 text-stone-400 dark:text-stone-500" />
       <span
         className="min-w-0 flex-1 truncate text-xs text-stone-600 dark:text-stone-400"
@@ -135,7 +135,7 @@ function PlotTile({
         >
           {artifact.name}
         </p>
-        <div className="flex items-center justify-between text-[10px] text-stone-400 dark:text-stone-500">
+        <div className="flex items-center justify-between text-[10px] tabular-nums text-stone-400 dark:text-stone-500">
           <span>{formatSize(artifact.size)}</span>
           <span className="flex items-center gap-1">
             {relativeTime(artifact.mtime)}
@@ -205,7 +205,7 @@ export function ArtifactPanel({ sessionId }: { sessionId: string | null }) {
       {/* Header — the panel title lives in the layout's right sidebar. */}
       <div className="flex shrink-0 items-center justify-end gap-1.5 px-3 py-2">
         <span
-          className="text-[10px] text-stone-400 dark:text-stone-500"
+          className="text-[10px] tabular-nums text-stone-400 dark:text-stone-500"
           title="Artifacts"
         >
           {artifacts.length}
@@ -250,7 +250,7 @@ export function ArtifactPanel({ sessionId }: { sessionId: string | null }) {
                         className={`w-3 h-3 transition-transform ${collapsed ? "" : "rotate-90"}`}
                       />
                       {group.label}
-                      <span className="ml-auto text-[10px] font-normal text-stone-400 dark:text-stone-500">
+                      <span className="ml-auto text-[10px] font-normal tabular-nums text-stone-400 dark:text-stone-500">
                         {group.items.length}
                       </span>
                     </button>
