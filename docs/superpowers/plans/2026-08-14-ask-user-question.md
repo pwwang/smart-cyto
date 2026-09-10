@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-08-14-ask-user-question-design.md`
 
+**Status:** implemented + e2e verified (commits `822e62c`, `553af9f`, `9dc20c4`, `15ec17d`, docs `562a8c5`); docs synced 2026-09-09. One deviation from Task 2's snippet: the shipped `render` keeps a compact Q&A record in the `complete` state (`9dc20c4`) — returning `null` made the answered question vanish from the transcript.
+
 ---
 
 ## File map
@@ -30,7 +32,7 @@
 - Create: `src/hooks/use-ask-user-question.test.tsx`
 - Create: `src/hooks/use-ask-user-question.tsx`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `src/hooks/use-ask-user-question.test.tsx`:
 
@@ -101,12 +103,12 @@ describe("AskUserQuestionCard", () => {
 });
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run src/hooks/use-ask-user-question.test.tsx`
 Expected: FAIL — `Cannot find module './use-ask-user-question'`
 
-- [ ] **Step 3: Implement the card component**
+- [x] **Step 3: Implement the card component**
 
 Create `src/hooks/use-ask-user-question.tsx` with just the card for now (the hook is added in Task 2):
 
@@ -198,12 +200,12 @@ export function AskUserQuestionCard({
 }
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run src/hooks/use-ask-user-question.test.tsx`
 Expected: 5 tests PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/hooks/use-ask-user-question.tsx src/hooks/use-ask-user-question.test.tsx
@@ -223,7 +225,7 @@ EOF
 - Modify: `src/hooks/use-ask-user-question.tsx` (append hook below the card)
 - Modify: `src/app/page.tsx` (import + one call)
 
-- [ ] **Step 1: Add the hook to `src/hooks/use-ask-user-question.tsx`**
+- [x] **Step 1: Add the hook to `src/hooks/use-ask-user-question.tsx`**
 
 Append below the `AskUserQuestionCard` (and add the imports to the top of the file):
 
@@ -265,7 +267,7 @@ export function useAskUserQuestion() {
 }
 ```
 
-- [ ] **Step 2: Call the hook in `src/app/page.tsx`**
+- [x] **Step 2: Call the hook in `src/app/page.tsx`**
 
 In [page.tsx](src/app/page.tsx), next to the other hook calls in `HomePage`:
 
@@ -279,17 +281,17 @@ and inside `HomePage`, right after `useSuggestions();` (line 15):
   useAskUserQuestion();
 ```
 
-- [ ] **Step 3: Type-check the build**
+- [x] **Step 3: Type-check the build**
 
 Run: `npx tsc --noEmit`
 Expected: no errors
 
-- [ ] **Step 4: Run the full frontend test suite**
+- [x] **Step 4: Run the full frontend test suite**
 
 Run: `npm test`
 Expected: all suites PASS (existing + the 5 new tests)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/hooks/use-ask-user-question.tsx src/app/page.tsx
@@ -308,7 +310,7 @@ EOF
 **Files:**
 - Modify: `agent/src/prompts/main_sys.md`
 
-- [ ] **Step 1: Add an "Asking the user" bullet under `### General`**
+- [x] **Step 1: Add an "Asking the user" bullet under `### General`**
 
 In [main_sys.md](agent/src/prompts/main_sys.md), after the `- Check if the MCP server is configured` bullet (line 44), add:
 
@@ -321,7 +323,7 @@ In [main_sys.md](agent/src/prompts/main_sys.md), after the `- Check if the MCP s
   as the tool result, and you proceed with it.
 ```
 
-- [ ] **Step 2: Add a constraint**
+- [x] **Step 2: Add a constraint**
 
 In the `## Constraints` list (after the "Never claim a tool exists" bullet, line 146), add:
 
@@ -331,12 +333,12 @@ In the `## Constraints` list (after the "Never claim a tool exists" bullet, line
   stakes are low (mention the default you chose).
 ```
 
-- [ ] **Step 3: Sanity-check the file**
+- [x] **Step 3: Sanity-check the file**
 
 Run: `git diff agent/src/prompts/main_sys.md`
 Expected: only the two additions above
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add agent/src/prompts/main_sys.md
@@ -355,12 +357,12 @@ EOF
 **Files:**
 - Modify: `PROCESS-Sept.md`, `CLAUDE.md`
 
-- [ ] **Step 1: Restart both dev servers** (the agent reads `main_sys.md` at startup)
+- [x] **Step 1: Restart both dev servers** (the agent reads `main_sys.md` at startup)
 
 Run: `npm run dev` (in a terminal/background; kills any existing `langgraph dev` and Next.js dev on :3000/:8123 first)
 Expected: Next.js on :3000 and LangGraph agent on :8123 healthy
 
-- [ ] **Step 2: Manual chat test**
+- [x] **Step 2: Manual chat test**
 
 In the UI, create a new session and send a deliberately ambiguous request, e.g.
 "I want to visualize my data" (with a dataset already discovered). Expected:
@@ -370,11 +372,11 @@ In the UI, create a new session and send a deliberately ambiguous request, e.g.
 3. Repeat with Other → text input appears; submit → agent continues with the typed text.
 4. Repeat with Skip → agent acknowledges and proceeds without an answer.
 
-- [ ] **Step 3: Record progress in `PROCESS-Sept.md`**
+- [x] **Step 3: Record progress in `PROCESS-Sept.md`**
 
 Append under the AskUserQuestion section: implementation summary (commits, files), e2e verification results, and the skip/other behaviors observed.
 
-- [ ] **Step 4: Sync CLAUDE.md**
+- [x] **Step 4: Sync CLAUDE.md**
 
 Two short edits:
 1. In the agent tools table (`agent/main.py` section): add a row —
@@ -382,7 +384,7 @@ Two short edits:
 2. In the Frontend layout section, after the `SubAgentMonitor` bullet: add —
    `- useAskUserQuestion (src/hooks/use-ask-user-question.tsx): registers the ask_user_question HITL tool via useHumanInTheLoop; renders the inline AskUserQuestionCard`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add PROCESS-Sept.md CLAUDE.md

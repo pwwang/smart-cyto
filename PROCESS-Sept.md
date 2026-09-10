@@ -77,7 +77,8 @@ session's conversation not loading after reload. Systematic investigation
 
 Verified in browser: session persists across reload; stale and fresh threads
 render their full history; live runs render completely; auto-title lands
-without manual refresh. Suite 27/27 green, `tsc --noEmit` clean.
+without manual refresh. Suite 27/27 green (4 files: chat-layout, subagent
+monitor, use-sessions, ask-user-question), `tsc --noEmit` clean.
 
 ## UI QA pass (Aug 14, 2026, afternoon)
 
@@ -103,4 +104,68 @@ bugs found and fixed:
 Verified working across the board: session CRUD + empty reuse + popup
 (search/select/Escape), suggestions, streaming, tool cards, report popup,
 SubAgentMonitor scroll-to-chat, mobile chat usable, zero console errors.
-Suite 29/29 green, `tsc --noEmit` clean.
+Suite 29/29 green (after the two ISSUE-001 regression tests in
+chat-layout/index.test.tsx), `tsc --noEmit` clean.
+
+## Documentation sync vs code (Sep 9, 2026)
+
+Documentation audit of `CLAUDE.md`, `README.md`, the AskUserQuestion plan/spec,
+and this log against the code at `b6c1acd`. Every claim below was checked by
+reading the source (or running the command named); no doc was trusted as
+evidence. Docs were edited; no source file was touched.
+
+Findings fixed:
+
+- **README** — "13 MCP tools" → the main agent registers **11** MCP tools plus
+  `check_mcp` (`agent/main.py:26`, count of `@mcp.tool()` in
+  `agent/src/mcp_server/main.py`).
+- **README** — "two subagents / three FastMCP servers" → **four** subagents and
+  **five** MCP servers (`agent/main.py:32`, `agent/src/mcp_server/__init__.py:88`).
+- **README** — scripts table omitted `test` / `test:watch`; added
+  (`package.json:14-15`).
+- **README** — testing section claimed 7 pytest tests and no frontend suite →
+  **8** pytest tests, plus the vitest suite (4 files, 29 tests) documented.
+- **README** — project-structure tree listed only two subagents; now lists all
+  four.
+- **CLAUDE.md** — "7 pytest tests" → **8**.
+- **CLAUDE.md** — "Registers MCP tools and three subagents" → **four**
+  subagents (`agent/main.py:32`).
+- **CLAUDE.md** — frontend call stack said "attachments enabled" → **disabled**
+  in `src/app/page.tsx:181` (commit `1986cae`); the sidebar hiding below `lg`
+  (`cedaaf6`) and the ChatLayout report popup (`190f647`) are now reflected too.
+- **CLAUDE.md** — Docker section said the compose stack runs three services →
+  **four** (`aimock`, `agent`, `app`, `tests`; `docker-compose.test.yml`), and
+  the `tests` service mounts a path outside this repo.
+- **CLAUDE.md** — API-route table described the copilotkit route as only
+  patching `dispatchEvent`; it creates the `LangGraphAgent` (graphId
+  `main_agent`) with `AutoStopAgentRunner` and applies all four patches.
+
+Checked and found already correct (no edit): the four `route.ts` patches and
+their descriptions; the five-server MCP table, mount paths and tool lists
+(11 / 1 / 5 / 3 / 2 tools); the four subagent descriptions and their daemon
+tags; the env-var tables (all `SC_*`/`AGENT_URL`/`LANGGRAPH_DEPLOYMENT_URL`
+reads match `agent/src/config.py` and `src/lib/agent-url.ts`;
+`COPILOTKIT_TELEMETRY_DISABLED` and the `LANGSMITH_*` vars are consumed by
+third-party packages); the `/api/sessions/{id}/state`, `/api/subagent-status`,
+`/api/subagent-result` routes; the SQLite IPC / qs2 persistence sections.
+
+Plan file: all 19 steps ticked, status note added — implemented across
+`822e62c`, `553af9f`, `9dc20c4`, `15ec17d`, docs `562a8c5` (the shipped
+`render` keeps a Q&A record in the `complete` state, which the plan's Task 2
+snippet predates). The design spec already matched the shipped code
+(`complete`-state record documented in `9dc20c4`/`2c5e71f`), so no addendum
+was needed.
+
+Verification commands run (real results):
+
+```
+npm test                                          → 4 files, 29 tests passed
+npx tsc --noEmit                                  → exit 0, no output
+SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -q
+                                                  → 8 passed in 61.12s
+```
+
+Unresolved: `docker-compose.test.yml`'s `agent` service still passes
+`OPENAI_API_KEY`/`OPENAI_BASE_URL` while `agent/src/config.py` requires
+`SC_LLM_MODEL` — the stack is unchanged since the initial commit and was not
+exercised here, so the docs were left describing the file as-is.

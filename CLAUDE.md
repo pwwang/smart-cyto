@@ -18,16 +18,19 @@ npm run install:agent   # runs `uv sync` in agent/
 # Build for production
 npm run build           # Next.js build (standalone output)
 
-# Frontend tests (vitest + React Testing Library; session & render logic)
+# Frontend tests (vitest + React Testing Library; 4 files / 29 tests —
+# session state, subagent monitor, chat layout, AskUserQuestion card)
 npm test
+npm run test:watch      # vitest in watch mode
 
 # Docker
 docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (7 pytest tests — run with
-`SC_TESTING=true` from `agent/`). No linting is configured.
+Agent tests live in `agent/src/mcp_server/tests/` (8 pytest tests — run with
+`SC_TESTING=true` from `agent/`; skipped when `Rscript`, `RSQLite`, `DBI` or
+`jsonlite` is missing). No linting is configured.
 
 ## Architecture
 
@@ -64,14 +67,15 @@ Requests flow: **browser → /api/copilotkit → LangGraph agent → LLM**.
 ### Agent entry point (`agent/main.py`)
 
 Uses `deepagents.create_deep_agent` (not `langchain.agents.create_agent`). Registers
-MCP tools and three subagents (`discover_dataset_agent`, `visualize_sampletable_agent`,
-`seurat_qc_agent`):
+MCP tools and four subagents (`discover_dataset_agent`, `visualize_sampletable_agent`,
+`seurat_qc_agent`, `seurat_prep_agent`):
 
 | Tool | Purpose |
 |------|---------|
 | `check_mcp` | Checks whether the MCP server (`SC_MCP_SERVER`) is configured and alive |
 | MCP tools (via `get_mcp_tools`) | All 11 tools from the `smart-cyto-main` MCP server (see the table below) |
 | `ask_user_question` (frontend HITL tool) | Registered by `useHumanInTheLoop` in `src/hooks/use-ask-user-question.tsx` and forwarded to the agent via AG-UI. Pops up an inline question card with options (+ Other free text, Skip) in the chat; the user's choice returns as the tool result |
+| `start_async_task` / `check_async_task` | Built into deepagents' `AsyncSubAgentMiddleware` (added because the agent registers async subagents). `start_async_task(subagent_type=…)` launches an async subagent and returns a task id; `check_async_task(task_id=…)` returns its status/result |
 
 The agent uses three middleware layers:
 
@@ -80,6 +84,11 @@ The agent uses three middleware layers:
 | `AutoCheckAsyncTasksMiddleware` | Polls running async subagent tasks before each model call, updating `state["async_tasks"]` so the frontend always sees live status |
 | `CopilotKitMiddleware` | Bridges LangGraph state with CopilotKit's frontend agent hooks |
 | `AutoTitleMiddleware` | Auto-generates a 2-5 word thread title after the first user/assistant exchange. Runs title generation on a background thread (sync) or asyncio task (async) to avoid blocking the agent. Persists via `upsert_session()` and skips if a title already exists. |
+
+`create_deep_agent` also appends `AsyncSubAgentMiddleware` itself (deepagents
+0.5.3, `graph.py`) when async subagents are registered — that middleware is what
+contributes the `start_async_task` / `check_async_task` tools and the
+`state["async_tasks"]` state key.
 
 ### ReAct agent pattern
 
@@ -506,7 +515,12 @@ Call stack:
 
                ┌── CHAT AREA
                └─ <CopilotChat>            // @copilotkit/react-core/v2
-                    ├─ attachments enabled
+                    ├─ attachments disabled (the custom ChatLayout receives
+                    │  no attachment props, so files would attach with no
+                    │  visible queue or way to remove them — see page.tsx)
+                    ├─ children → <ChatLayout>   // src/components/chat-layout/
+                    │    ├─ suggestion pills above the input
+                    │    └─ /resource/*.html links open in a report popup iframe
                     └─ renders messages, generative UI, tool calls
                          └─ ask_user_question calls render the inline
                             AskUserQuestionCard (options + Other free text +
@@ -529,7 +543,7 @@ instead of jumping to the most-recently-updated one; the sidebar polls every 5s
 
 | Route | Method | Purpose |
 |-------|--------|---------|
-| `/api/copilotkit/[[...slug]]` | GET, POST | CopilotKit runtime; creates `LangGraphAgent`, patches `dispatchEvent` to suppress `MESSAGES_SNAPSHOT` during streaming |
+| `/api/copilotkit/[[...slug]]` | GET, POST | CopilotKit runtime; creates `LangGraphAgent` (graphId `main_agent`, with `AutoStopAgentRunner`), applies the four monkey-patches above |
 | `/api/sessions/[[...slug]]` | GET, POST, PATCH, DELETE | Session CRUD; proxies to agent's SQLite-backed `/sessions` with platform `/threads` fallback |
 | `/api/sessions/{id}/state` | GET | Returns thread messages (converted to AG-UI format) and `async_tasks` |
 | `/api/subagent-status` | POST | Polls LangGraph run status for active async subagent tasks |
@@ -553,8 +567,10 @@ In Docker, `langgraph-cli dev` is unavailable (requires Docker-in-Docker). Inste
 2. The Docker image contains only the Next.js frontend
 3. `entrypoint.sh` starts Next.js standalone on port 3000
 
-The `docker-compose.test.yml` stack runs three services: `aimock` (mock LLM),
-`agent` (LangGraph agent with Dockerfile.agent), and `app` (Next.js frontend).
+The `docker-compose.test.yml` stack defines four services: `aimock` (mock LLM),
+`agent` (LangGraph agent with Dockerfile.agent), `app` (Next.js frontend with
+Dockerfile.app), and `tests` (Playwright smoke tests, mounting
+`../../../showcase/tests` — a path outside this repo).
 
 ---
 
