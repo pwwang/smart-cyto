@@ -28,9 +28,10 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (60 pytest tests across
-seven files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
-guards, missing-feature warnings, cell-type annotation (prompt builder,
+Agent tests live in `agent/src/mcp_server/tests/` (72 pytest tests across
+eight files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
+guards, missing-feature warnings, undocumented-argument guards on the
+R-forwarding tools, cell-type annotation (prompt builder,
 assignment validation, markers → cell types round trip), and the prep
 pipeline's UMAP step; run with `SC_TESTING=true` from `agent/`; skipped when
 `Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
