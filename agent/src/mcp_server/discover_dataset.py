@@ -11,10 +11,42 @@ from src.mcp_server.utils import (
 )
 
 PREVIEW_ROWS = 10
+
+# The directory containing `workdir/` — what an LLM means when it writes a
+# path like "./workdir/prepared-data". Derived from this file's location, so
+# it never depends on the process CWD.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
 mcp = FastMCP(
     "SmartCyto Tools for the discover_dataset_agent",
     mount_path="/discover_dataset",
 )
+
+
+def _resolve_path(path: str | Path) -> tuple[str, list[str]]:
+    """Resolve a caller-supplied path to the first candidate that exists.
+
+    ``~`` is expanded and an absolute path is used as-is. A relative path is
+    tried against the data directory (``SC_MCP_WORKING_DIRECTORY``) first and
+    the repo root second, because the MCP server subprocess runs with a
+    different CWD than the caller and the LLM writes either form. Both
+    candidates come from configured/file locations, never from the CWD.
+
+    Returns ``(path_to_scan, paths_tried)`` — ``paths_tried`` is non-empty
+    only when no candidate existed, so the caller can name every path it
+    looked in instead of echoing back a path that was never resolved.
+    """
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return str(candidate), []
+
+    tried = [str(Path(MCP_WORKDIR) / candidate), str(REPO_ROOT / candidate)]
+    for p in tried:
+        if Path(p).exists():
+            return p, []
+
+    # Nothing exists: scan the first candidate (deterministic) and report both.
+    return tried[0], tried
 
 
 def _discover_in_dir(path: str) -> list[dict]:
@@ -66,9 +98,12 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     working directory. Otherwise check if path is a valid scRNA-seq dataset itself.
 
     Args:
-        path: Path to check or scan. A relative path is resolved against the
-            data directory (`SC_MCP_WORKING_DIRECTORY`); `~` is expanded.
-            If None, the data directory is scanned.
+        path: Path to check or scan. `~` is expanded and an absolute path is
+            used as-is. A relative path is resolved against the data directory
+            (`SC_MCP_WORKING_DIRECTORY`), then against the repository root (the
+            directory containing `workdir/`); the first that exists is scanned,
+            and when neither does the error names both. If None, the data
+            directory is scanned.
 
     Returns:
         Dict with the path, preview rows, full sample list, table path,
@@ -91,11 +126,10 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
 
     # The MCP server subprocess runs with a different CWD (agent/ for STDIO
     # transport), so a caller's relative path must resolve against the data
-    # directory — not against wherever the subprocess happens to live.
-    path = Path(path).expanduser()
-    if not path.is_absolute():
-        path = Path(MCP_WORKDIR) / path
-    path = str(path)
+    # directory — not against wherever the subprocess happens to live. The
+    # repo root is the second candidate: "./workdir/<sample>" is a path the
+    # LLM writes, and the repo root is what it is relative to.
+    path, tried = _resolve_path(path)
 
     try:
         found = _discover_in_dir(path)
@@ -103,6 +137,7 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
         return {"error": f"Error scanning path: {e}"}
 
     if not found:
+        where = " or ".join(tried) if tried else path
         return {
             "workdir": path,
             "preview": [],
@@ -112,7 +147,7 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
             "preserved_columns": [],
             "added_samples": [],
             "dropped_samples": [],
-            "message": f"No supported scRNA-seq data found in {path}",
+            "message": f"No supported scRNA-seq data found in {where}",
         }
 
     df = pd.DataFrame(found).drop_duplicates(subset="Sample")

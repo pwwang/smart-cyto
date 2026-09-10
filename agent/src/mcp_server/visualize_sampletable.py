@@ -136,6 +136,10 @@ def get_plot_function_args(func: str) -> str:
         )
     return (
         f"{func_file.read_text()}\nFootnotes:\n\n"
+        "     Arguments that are not plain JSON values — R ranges/expressions \n\n"
+        "     such as `1:30`, or references to in-memory objects — must be \n\n"
+        "     passed as strings with the `r:` prefix, e.g. \"dims\": \"r:1:30\". \n\n"
+        "     A bare \"1:30\" is passed verbatim as a string and fails inside R. \n\n"
         "     You can also pass an argument `devpars` to define the \n\n"
         "     device parameters for saving the plot. \n\n"
         "     It is a dict (R list) with 3 keys: res, width and \n\n"
