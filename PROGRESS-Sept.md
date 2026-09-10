@@ -110,7 +110,7 @@ chat-layout/index.test.tsx), `tsc --noEmit` clean.
 
 ## Documentation sync vs code
 
-Documentation audit of `CLAUDE.md`, `README.md`, the AskUserQuestion plan/spec,
+Documentation audit of `README.md`, the AskUserQuestion plan/spec,
 and this log against the code at `b6c1acd`. Every claim below was checked by
 reading the source (or running the command named); no doc was trusted as
 evidence. Docs were edited; no source file was touched.
@@ -128,7 +128,7 @@ Findings fixed:
   **8** pytest tests, plus the vitest suite (4 files, 29 tests) documented.
 - **README** — project-structure tree listed only two subagents; now lists all
   four.
-- **CLAUDE.md** — "7 pytest tests" → **8**.
+<!-- - **CLAUDE.md** — "7 pytest tests" → **8**.
 - **CLAUDE.md** — "Registers MCP tools and three subagents" → **four**
   subagents (`agent/main.py:32`).
 - **CLAUDE.md** — frontend call stack said "attachments enabled" → **disabled**
@@ -139,7 +139,7 @@ Findings fixed:
   the `tests` service mounts a path outside this repo.
 - **CLAUDE.md** — API-route table described the copilotkit route as only
   patching `dispatchEvent`; it creates the `LangGraphAgent` (graphId
-  `main_agent`) with `AutoStopAgentRunner` and applies all four patches.
+  `main_agent`) with `AutoStopAgentRunner` and applies all four patches. -->
 
 Checked and found already correct (no edit): the four `route.ts` patches and
 their descriptions; the five-server MCP table, mount paths and tool lists
@@ -290,7 +290,7 @@ hygiene landed together (10 files modified, 4 new; suite **34 passed**):
   side (`system(`, `shell(`, `download.file(`, `install.packages(`, `unlink(`,
   `writeLines(`, `eval(parse(`, `:::`, backticks, …), a 4 k-character cap, an
   empty check, and `SC_ALLOW_R_CODE` as a kill switch (documented in
-  `.env.example` and CLAUDE.md). A guard rejection is explicit
+  `.env.example`). A guard rejection is explicit
   (`executed: false`, `guard: <pattern>`, "this is a guard, not a sandbox") and
   never reaches the daemon; an accepted snippet that returns a `Seurat` object
   goes through the existing capture + autosave path.
@@ -306,7 +306,7 @@ hygiene landed together (10 files modified, 4 new; suite **34 passed**):
   (measured peak: 1 daemon instead of ~20 concurrent, which is what caused two
   OOM kills and one wedged WSL VM today), plus `scripts/reap-daemons.sh` for
   operators (idempotent; `--dry-run`, `--all`, `--idle-min=N`; never kills a
-  daemon with a pending/running call). Documented in CLAUDE.md and in the design
+  daemon with a pending/running call). Documented in the design
   doc's liveness section.
 
 Live verification on a real daemon: the metadata aggregation
