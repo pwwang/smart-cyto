@@ -150,32 +150,57 @@ async def load_seurat(
     # instead of re-reading the raw count matrices. The daemon already keeps
     # the object in .GlobalEnv as `seurat_obj` (Seurat-class results are
     # stored there automatically).
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    # Register the qs2 file too, so a later modifying call on this daemon
+    # autosaves to the same file (see seurat_persist.R).
+    persist_setup = (
+        f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+    )
     note = ""
-    try:
-        wdir = await workdir(session_id)
-        qs2_file = wdir / "seurat_object.qs2"
-        persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
-        await call_rfunction(
-            rfunction="smartcyto_save_seurat",
-            args={"qs2_file": str(qs2_file)},
-            tag=tag,
-            setup=f"source('{persist_r}')\n",
-            force_setup=True,
-            session_id=session_id,
-            _timeout=600,
-        )
-        if qs2_file.exists():
-            note = (
-                "The loaded Seurat object was saved to seurat_object.qs2 "
-                f"({qs2_file.stat().st_size / 1e6:.1f} MB)."
+    persisted = False
+    errors = []
+    # Two attempts: a transient failure (e.g. a momentarily busy disk) should
+    # not cost the session its canonical copy — without it the object lives
+    # in this daemon's memory only.
+    for attempt in (1, 2):
+        try:
+            await call_rfunction(
+                rfunction="smartcyto_save_seurat",
+                args={"qs2_file": str(qs2_file), "stage": "loaded"},
+                tag=tag,
+                setup=persist_setup,
+                force_setup=True,
+                session_id=session_id,
+                _timeout=600,
             )
-    except Exception as e:
-        note = f"The object stays in memory only — qs2 save failed: {e}"
+            if qs2_file.exists():
+                persisted = True
+                note = (
+                    "The loaded Seurat object was saved to seurat_object.qs2 "
+                    f"({qs2_file.stat().st_size / 1e6:.1f} MB)."
+                )
+                break
+            errors.append(f"attempt {attempt}: qs2 file missing after the save")
+        except Exception as e:
+            errors.append(f"attempt {attempt}: {e}")
+
+    if not persisted:
+        note = (
+            "WARNING: the Seurat object was NOT persisted — the qs2 save "
+            "failed (" + "; ".join(errors) + "). The object lives in the R "
+            "session's memory only: it is lost when that R session exits or "
+            "restarts, and seurat_prep_agent will fail with "
+            "'No seurat_object.qs2 found'. Re-run load_seurat to retry."
+        )
 
     return {
         "status": "success",
         "content": result,
         "note": note,
+        "persisted": persisted,
     }
 
 
@@ -262,8 +287,11 @@ async def run_qc_report(
     Args:
         session_id: Session ID provided in your task description.
         group_by: Metadata column that defines the QC groups
-            (default: None). Falls back to a single "All" group if
-            the column does not exist.
+            (default: None, falling back to ``"Sample"``). This one
+            resolved value drives the summary table, the violin plots AND
+            the HTML header, so the report is always internally consistent.
+            Falls back to a single "All" group at the R level if the column
+            does not exist.
 
     Returns:
         Dict with status and content keys.
@@ -286,6 +314,9 @@ async def run_qc_report(
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
     wdir = await workdir(session_id)
     qs2_file = wdir / "seurat_object.qs2"
+    # Resolve the grouping once and use it everywhere below — table, plots
+    # and HTML header must never disagree about how the data is grouped.
+    group = group_by or "Sample"
     # Reload the persisted object when it is newer than the in-memory one
     # (e.g. seurat_prep_agent overwrote it) — QC then reflects the latest
     # object. Also recovers when the daemon restarted and nothing is in
@@ -293,6 +324,7 @@ async def run_qc_report(
     setup = (
         f"source('{qc_report_r}')\n"
         f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 
@@ -304,7 +336,7 @@ async def run_qc_report(
     try:
         result = await call_rfunction(
             rfunction="smartcyto_qc_report",
-            args={"object": "r:seurat_obj", "group_by": "Sample"},
+            args={"object": "r:seurat_obj", "group_by": group},
             tag=tag,
             setup=setup,
             force_setup=True,
@@ -348,7 +380,7 @@ async def run_qc_report(
                     "object": "r:seurat_obj",
                     "ident": "Sample",
                     "features": [metric],
-                    "group_by": group_by,
+                    "group_by": group,
                     "plot_type": "violin",
                     "devpars": {"res": 90, "width": 12, "height": 8},
                 },
@@ -375,7 +407,7 @@ async def run_qc_report(
         report_path = wdir / "seurat_analysis-output" / "qc_report.html"
         report_path.parent.mkdir(parents=True, exist_ok=True)
         html = _render_qc_report_html(
-            result, plot_urls, group_by, note="; ".join(notes) if notes else ""
+            result, plot_urls, group, note="; ".join(notes) if notes else ""
         )
         await asyncio.to_thread(report_path.write_text, html)
         report_url = "/resource/" + str(report_path).lstrip("/")

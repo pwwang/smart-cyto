@@ -9,10 +9,38 @@
 # Source this file in the setup of any call that may need a Seurat object
 # (setup runs before every call when force_setup=TRUE).
 
+# Write the stage sidecar (seurat_object.json, next to the qs2 file) that
+# records what the persisted object contains — this is what makes a QC'd
+# object distinguishable from a clustered one (see get_seurat_object_status).
+# Best-effort: a sidecar failure must never fail the save itself.
+smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
+  tryCatch({
+    meta <- seurat_obj@meta.data
+    cluster_cols <- grep(
+      "^(seurat_clusters|RNA_snn_res)", colnames(meta), value = TRUE
+    )
+    jsonlite::write_json(
+      list(
+        stage = stage,
+        saved_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+        n_cells = ncol(seurat_obj),
+        n_features = nrow(seurat_obj),
+        reductions = as.list(names(seurat_obj@reductions)),
+        has_clusters = length(cluster_cols) > 0L,
+        size_bytes = unname(file.info(qs2_file)$size)
+      ),
+      sub("\\.qs2$", ".json", qs2_file),
+      auto_unbox = TRUE
+    )
+  }, error = function(e) NULL)
+  invisible(NULL)
+}
+
 # Save the in-memory Seurat object to the common qs2 file.
 # Updates .smartcyto_seurat_loaded_at so the reload guard sees the object
-# as current.
-smartcyto_save_seurat <- function(qs2_file) {
+# as current. `stage` labels the saved object in the sidecar: "loaded"
+# (load_seurat), "prepared" (run_seurat_prep) or "modified" (autosave).
+smartcyto_save_seurat <- function(qs2_file, stage = "modified") {
   if (!exists("seurat_obj", envir = .GlobalEnv)) {
     stop("No Seurat object in memory. Load the object first.")
   }
@@ -32,7 +60,51 @@ smartcyto_save_seurat <- function(qs2_file) {
     file.info(qs2_file)$mtime,
     envir = .GlobalEnv
   )
+  smartcyto_write_stage_sidecar(qs2_file, stage)
   invisible(TRUE)
+}
+
+# Register the session's qs2 file for autosave. Call this in the setup of
+# any call that may modify the object (see smartcyto_autosave).
+smartcyto_register_qs2 <- function(qs2_file) {
+  assign(".smartcyto_qs2_file", qs2_file, envir = .GlobalEnv)
+  invisible(qs2_file)
+}
+
+# Persist the in-memory object after a modification. Called by the daemon
+# when a call returned a Seurat object (see daemon.R). Returns an invisible
+# list(ok, message) — never raises, so a failed autosave cannot turn a
+# successful call into an error.
+smartcyto_autosave <- function() {
+  qs2_file <- get0(".smartcyto_qs2_file", envir = .GlobalEnv, ifnotfound = NULL)
+  if (!isTRUE(get0(".smartcyto_autosave_enabled", envir = .GlobalEnv,
+                   ifnotfound = TRUE))) {
+    return(invisible(list(ok = FALSE, message = "autosave is disabled")))
+  }
+  if (is.null(qs2_file) || !nzchar(qs2_file)) {
+    return(invisible(list(
+      ok = FALSE,
+      message = "no qs2 file registered for this session"
+    )))
+  }
+  if (!exists("seurat_obj", envir = .GlobalEnv)) {
+    return(invisible(list(
+      ok = FALSE,
+      message = "no Seurat object in memory"
+    )))
+  }
+  tryCatch(
+    {
+      smartcyto_save_seurat(qs2_file, stage = "modified")
+      invisible(list(ok = TRUE, message = paste0("saved to ", qs2_file)))
+    },
+    error = function(e) {
+      invisible(list(
+        ok = FALSE,
+        message = paste0("qs2 save failed: ", conditionMessage(e))
+      ))
+    }
+  )
 }
 
 # Reload the common qs2 file into .GlobalEnv, but ONLY when it is newer

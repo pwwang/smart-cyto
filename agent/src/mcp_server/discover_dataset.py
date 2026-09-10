@@ -6,7 +6,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
-from src.mcp_server.utils import write_samples_table, build_samples_table_preview
+from src.mcp_server.utils import (
+    samples_table_path, write_samples_table, build_samples_table_preview,
+)
 
 PREVIEW_ROWS = 10
 mcp = FastMCP(
@@ -69,7 +71,11 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
 
     Returns:
         Dict with the path, preview rows, full sample list, table path,
-        and format counts.
+        and format counts. When a table already exists for the session the
+        scan is merged onto it by ``Sample`` — metadata columns added since
+        the last scan are preserved, and ``preserved_columns``,
+        ``added_samples`` and ``dropped_samples`` report exactly what
+        changed.
     """
     import pandas as pd
 
@@ -93,13 +99,52 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
             "samples": [],
             "sample_table_path": None,
             "format_counts": {},
+            "preserved_columns": [],
+            "added_samples": [],
+            "dropped_samples": [],
             "message": f"No supported scRNA-seq data found in {path}",
         }
 
-    df = pd.DataFrame(found)
+    df = pd.DataFrame(found).drop_duplicates(subset="Sample")
+
+    # A re-scan must not discard metadata attached since the last one
+    # (Group, clinical columns via edit_sampletable) — merge onto the
+    # existing table by Sample: the scan's own columns (RNAData/Format)
+    # win, everything else is preserved, new samples are appended.
+    preserved_columns, added_samples, dropped_samples = [], [], []
+    table = await samples_table_path(session_id)
+    if table.exists():
+        try:
+            existing = pd.read_csv(table, sep="\t")
+            if "Sample" in existing.columns:
+                before = set(existing["Sample"].astype(str))
+                after = set(df["Sample"].astype(str))
+                # combine_first yields the union of samples, with the new
+                # scan taking precedence and existing columns preserved.
+                df = (
+                    df.set_index("Sample")
+                    .combine_first(existing.set_index("Sample"))
+                    .reset_index()
+                )
+                preserved_columns = [
+                    c for c in existing.columns if c not in ("RNAData", "Format")
+                ]
+                added_samples = sorted(after - before)
+                dropped_samples = sorted(before - after)
+        except Exception as e:
+            return {"error": f"Error reading existing sample table: {e}"}
+
     table_path = str(await write_samples_table(df, session_id))
 
     format_counts = df["Format"].value_counts().to_dict()
+
+    message = f"Found {len(found)} dataset(s) in {path}"
+    if preserved_columns:
+        message += (
+            f"; preserved columns: {', '.join(preserved_columns)}"
+            f"; added samples: {len(added_samples)}"
+            f"; dropped samples: {len(dropped_samples)}"
+        )
 
     return {
         "workdir": path,
@@ -107,7 +152,10 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
         "samples": df["Sample"].tolist(),
         "sample_table_path": table_path,
         "format_counts": format_counts,
-        "message": f"Found {len(found)} dataset(s) in {path}",
+        "preserved_columns": preserved_columns,
+        "added_samples": added_samples,
+        "dropped_samples": dropped_samples,
+        "message": message,
     }
 
 

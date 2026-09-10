@@ -97,6 +97,13 @@ product being sold.
 - **Pass the object** — the Seurat object persists across calls in the R daemon.
   Modifying functions (`NormalizeData`, `ScaleData`, `RunPCA`, etc.) update it
   in place and return a summary. You do NOT need to pass the object explicitly.
+  A modifying call (`object_modified: true`) is persisted to
+  `seurat_object.qs2` automatically, so the change survives a daemon restart.
+- **One R session** — all analysis calls share a single R session and run one
+  at a time, in the order they were issued. While a background prep or QC task
+  holds that session, your request is queued and may time out; the timeout
+  message names the call occupying the session. Report that as a busy/queued
+  session (wait or re-run afterwards), not as an analysis failure.
 - **Visualize Seurat data** using `call_scplotter_function` to create
   single-cell-specific plots (UMAP/tSNE embeddings, feature expression, violin
   plots, dot plots, heatmaps, composition plots). Use `list_scplotter_functions`
