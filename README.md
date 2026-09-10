@@ -24,11 +24,15 @@ Requests flow: **browser → `/api/copilotkit` → LangGraph agent → MCP tools
 
 Key components:
 
-- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 13 MCP tools
-  (sample table editing, Seurat function calls, scplotter visualizations,
-  automated QC reports) plus two subagents for dataset discovery and
-  sample-table plotting.
-- **MCP servers** (`agent/src/mcp_server/`) — three FastMCP servers that run
+- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 11 MCP tools
+  (sample table editing, Seurat function calls, scplotter visualizations) plus
+  four subagents: dataset discovery, sample-table plotting, Seurat loading +
+  QC, and clustering.
+- **Ask-the-user (HITL)** — an `ask_user_question` frontend tool registered by
+  `useHumanInTheLoop` (`src/hooks/use-ask-user-question.tsx`). The agent pops
+  up an inline card with 2–4 options (+ Other free text + Skip) when a choice
+  determines what it does next, and the answer returns as the tool result.
+- **MCP servers** (`agent/src/mcp_server/`) — five FastMCP servers that run
   either as local STDIO subprocesses or over streamable HTTP for cloud
   deployment.
 - **R daemon** — a long-lived R subprocess (SQLite-backed IPC) that keeps
@@ -72,6 +76,8 @@ set `SC_TESTING=true` to run with a mock LLM.
 | `build` | Next.js production build (standalone output) |
 | `start` | Run the production build |
 | `install:agent` | `uv sync` in `agent/` |
+| `test` | Frontend vitest suite (`vitest run`) |
+| `test:watch` | Frontend vitest in watch mode |
 
 ## Project structure
 
@@ -82,28 +88,39 @@ set `SC_TESTING=true` to run with a mock LLM.
 │   │   ├── api/copilotkit/ # CopilotKit runtime ↔ LangGraph bridge
 │   │   ├── api/sessions/   # Session CRUD proxy
 │   │   ├── api/subagent-*  # Async subagent status/result polling
-│   │   └── resource/       # Plot PNG proxy to the agent server
-│   ├── components/         # Chat UI, session list, subagent monitor
-│   └── hooks/              # Theme, session context, suggestions
+│   │   └── resource/       # Plot/report proxy to the agent server
+│   ├── components/         # Chat UI (chat-layout, smart-cyto-layout),
+│   │                       #   session list, subagent monitor, generative UI
+│   └── hooks/              # Session state/context, theme, suggestions, and
+│                           #   the ask_user_question HITL tool
 ├── agent/                  # Python LangGraph agent
 │   ├── main.py             # Agent entry point (create_deep_agent)
 │   ├── langgraph.json      # Graph/checkpointer/env config
 │   └── src/
 │       ├── config.py       # SC_* env-driven model configuration
 │       ├── mcp_server/     # FastMCP servers, R daemon, QC report
-│       ├── subagents/      # discover_dataset, visualize_sampletable
+│       ├── subagents/      # discover_dataset, visualize_sampletable,
+│       │                   #   seurat_qc, seurat_prep
 │       ├── patches/        # Import-time library patches
 │       └── session_server.py  # Sessions REST API + /resource/ serving
-├── scripts/                # Agent setup and run scripts
+├── scripts/                # Agent setup/run scripts + R catalog refresh
 └── docker-compose.test.yml # aimock + agent + app test stack
 ```
 
 ## Testing
 
-The agent has 7 pytest tests for the R daemon IPC layer. From `agent/`:
+The agent has 8 pytest tests for the R daemon IPC layer. From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
+```
+
+The frontend has a vitest suite (4 files, 29 tests) covering session state,
+the subagent monitor, the chat layout (report popup), and the AskUserQuestion
+card:
+
+```bash
+npm test
 ```
 
 The frontend type-checks with `npx tsc --noEmit` (enforced during `next build`).
