@@ -349,3 +349,29 @@ path. Ceilings recorded in the design doc: the one-line-per-cluster contract has
 not yet been exercised by a live LLM; all R verification used toy objects; the
 sidecar assumes the `celltype` column name; clusters filtered out by
 `min.pct`/`logfc.threshold` are reported as unmapped rather than asked about.
+
+## Real end-to-end annotation run (12 samples, 43,194 cells) — verified (Sep 9, 2026)
+
+A fresh thread ran the whole flow against the real dataset in `./workdir/prepared-data`
+(12 CellRanger samples, Groups Control/CT/NC) with the live model: discovery → load+QC →
+prepare/cluster → **annotation** → UMAP by cell type. All five driver messages returned
+`success` (~11 min):
+
+- the prep subagent ran the round trip itself: `get_cluster_markers` (26 clusters at
+  resolution 0.8; 22,766 positive markers in `cluster_markers.csv`) → answered the returned
+  prompt with its own knowledge → `set_cell_types`;
+- the answer covered **all 26 clusters — no missing, no extra** — and the labels match the
+  markers: FOXP3/IL2RA ⇒ Tregs, TRAV1-2/SLC4A10/ZBTB16/RORC ⇒ MAIT, IGHV/IGKV/JCHAIN/
+  TNFRSF17 ⇒ plasma cells, HJURP/UBE2C/CENPA ⇒ proliferating, CCR7/SELL/LEF1/TCF7 ⇒ naive T;
+- it used `Unknown (likely contamination/doublets)` for the two clusters carrying non-immune
+  markers (CEACAM6/ZG16/TFF1 — intestinal; MFAP4/DCN/LUM/COL4A1 — stromal) instead of forcing
+  a label — the honest outcome the prompt asks for;
+- the write autosaved: sidecar `{"stage": "modified", "has_celltype": true, "n_celltypes": 20,
+  "n_cells": 43194}`, and `cell_types.json` records the tissue, the mapping and the timestamp;
+- the main agent then ran `RunUMAP(dims = 1:30)` itself and plotted
+  `CellDimPlot(group_by = "celltype")`; the cluster → cell-type table is in the transcript.
+
+**Finding (new):** the prep subagent's toolset has no embedding step, so `run_seurat_prep`
+produces no UMAP — the main agent had to run `RunUMAP` afterwards. The design says preparation
+should make the object ready for exploration (e.g. dimension reduction), so `run_seurat_prep`
+should end with `RunUMAP` (or the prep toolset should expose it).
