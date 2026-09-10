@@ -66,8 +66,9 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     working directory. Otherwise check if path is a valid scRNA-seq dataset itself.
 
     Args:
-        path: Path to check or scan. If None, environment variable
-            `SC_MCP_WORKING_DIRECTORY` will be used.
+        path: Path to check or scan. A relative path is resolved against the
+            data directory (`SC_MCP_WORKING_DIRECTORY`); `~` is expanded.
+            If None, the data directory is scanned.
 
     Returns:
         Dict with the path, preview rows, full sample list, table path,
@@ -87,6 +88,15 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
         path = None
 
     path = path or MCP_WORKDIR
+
+    # The MCP server subprocess runs with a different CWD (agent/ for STDIO
+    # transport), so a caller's relative path must resolve against the data
+    # directory — not against wherever the subprocess happens to live.
+    path = Path(path).expanduser()
+    if not path.is_absolute():
+        path = Path(MCP_WORKDIR) / path
+    path = str(path)
+
     try:
         found = _discover_in_dir(path)
     except Exception as e:

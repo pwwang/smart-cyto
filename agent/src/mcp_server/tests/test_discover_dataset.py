@@ -96,3 +96,63 @@ async def test_rediscovery_refreshes_scan_columns(session_id, monkeypatch, tmp_p
     assert len(df) == 1
     assert df.iloc[0]["RNAData"] == "/new/S1"
     assert df.iloc[0]["Format"] == "loom"
+
+
+def _cellranger_sample(parent, name: str):
+    """A minimal 10X CellRanger directory that the real detector accepts."""
+    sample = parent / name
+    sample.mkdir(parents=True)
+    (sample / "matrix.mtx").write_text("%%MatrixMarket matrix coordinate integer general\n")
+    (sample / "barcodes.tsv").write_text("AAACCTGAGAAACCAT-1\n")
+    (sample / "features.tsv").write_text("ENSG00000243485\tMIR1302-2HG\tGene Expression\n")
+    return sample
+
+
+@pytest.mark.asyncio
+async def test_relative_path_resolves_against_mcp_workdir(
+    session_id, monkeypatch, tmp_path
+):
+    """G9: a relative path resolves against MCP_WORKDIR, not the subprocess CWD."""
+    data_dir = tmp_path / "data"
+    _cellranger_sample(data_dir, "S1")
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(data_dir))
+
+    # The caller passes only the sample-dir name, relative to the data dir.
+    result = await dd.discover_dataset(path="S1", session_id=session_id)
+
+    assert "error" not in result
+    assert result["samples"] == ["S1"]
+    assert result["workdir"] == str(data_dir / "S1")
+    assert result["message"] == f"Found 1 dataset(s) in {data_dir / 'S1'}"
+
+
+@pytest.mark.asyncio
+async def test_absolute_path_is_untouched(session_id, monkeypatch, tmp_path):
+    """An absolute path is scanned as given, even with a different data dir."""
+    data_dir = tmp_path / "data"
+    sample = _cellranger_sample(data_dir, "S1")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(elsewhere))
+
+    result = await dd.discover_dataset(path=str(sample), session_id=session_id)
+
+    assert result["samples"] == ["S1"]
+    assert result["workdir"] == str(sample)
+
+
+@pytest.mark.asyncio
+async def test_missing_relative_path_reports_resolved_path(
+    session_id, monkeypatch, tmp_path
+):
+    """A miss names the path actually scanned, so the caller can self-correct."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(data_dir))
+
+    result = await dd.discover_dataset(path="nope", session_id=session_id)
+
+    resolved = str(data_dir / "nope")
+    assert result["samples"] == []
+    assert result["workdir"] == resolved
+    assert result["message"] == f"No supported scRNA-seq data found in {resolved}"
