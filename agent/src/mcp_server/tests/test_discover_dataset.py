@@ -148,11 +148,64 @@ async def test_missing_relative_path_reports_resolved_path(
     """A miss names the path actually scanned, so the caller can self-correct."""
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
     monkeypatch.setattr(dd, "MCP_WORKDIR", str(data_dir))
+    monkeypatch.setattr(dd, "REPO_ROOT", repo_root)
 
     result = await dd.discover_dataset(path="nope", session_id=session_id)
 
     resolved = str(data_dir / "nope")
     assert result["samples"] == []
     assert result["workdir"] == resolved
-    assert result["message"] == f"No supported scRNA-seq data found in {resolved}"
+    # Neither candidate exists, so both are named rather than only the one
+    # we happened to scan.
+    assert result["message"] == (
+        f"No supported scRNA-seq data found in {resolved} or {repo_root / 'nope'}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_workdir_prefixed_path_falls_back_to_repo_root(
+    session_id, monkeypatch, tmp_path
+):
+    """G9b: "./workdir/<sample>" — the form the LLM writes — resolves at the root.
+
+    The data directory candidate would be `<MCP_WORKDIR>/workdir/<sample>`,
+    which does not exist; the repo root is what the caller's path is relative
+    to, so the fallback finds the sample there.
+    """
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    repo_root = tmp_path / "repo"
+    sample = _cellranger_sample(repo_root / "workdir", "prepared-data")
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(data_dir))
+    monkeypatch.setattr(dd, "REPO_ROOT", repo_root)
+
+    result = await dd.discover_dataset(
+        path="./workdir/prepared-data", session_id=session_id
+    )
+
+    assert "error" not in result
+    assert result["samples"] == ["prepared-data"]
+    assert result["workdir"] == str(sample)
+    assert result["message"] == f"Found 1 dataset(s) in {sample}"
+
+
+@pytest.mark.asyncio
+async def test_data_dir_candidate_wins_over_repo_root(
+    session_id, monkeypatch, tmp_path
+):
+    """The data directory is tried first — the fallback never shadows it."""
+    data_dir = tmp_path / "data"
+    _cellranger_sample(data_dir / "workdir", "prepared-data")
+    repo_root = tmp_path / "repo"
+    _cellranger_sample(repo_root / "workdir", "prepared-data")
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(data_dir))
+    monkeypatch.setattr(dd, "REPO_ROOT", repo_root)
+
+    result = await dd.discover_dataset(
+        path="./workdir/prepared-data", session_id=session_id
+    )
+
+    assert result["workdir"] == str(data_dir / "workdir" / "prepared-data")

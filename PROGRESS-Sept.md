@@ -277,3 +277,39 @@ What the run proved and exposed:
 - **Gene drop.** `AddModuleScore` silently ignored `CD79B`/`CD37` (absent from
   the dataset — the score is 3-gene, not 5); the tool result should report the
   requested features that were not found.
+
+## Gap fixes: guarded R fallback, `r:` docs, gene warnings, memory hygiene (Sep 9, 2026)
+
+The G10/G11 items from the e2e run, the G9b refinement, and the R-daemon memory
+hygiene landed together (10 files modified, 4 new; suite **34 passed**):
+
+- **G10 — `run_r_code`, the general fallback for "no catalog function fits".**
+  A guarded snippet evaluator on the main server (`smartcyto_run_code()` in
+  `seurat/run_code.R` evaluates in the daemon's `.GlobalEnv`, so `seurat_obj` is
+  in scope). Guards: a static denylist checked on **both** the Python and the R
+  side (`system(`, `shell(`, `download.file(`, `install.packages(`, `unlink(`,
+  `writeLines(`, `eval(parse(`, `:::`, backticks, …), a 4 k-character cap, an
+  empty check, and `SC_ALLOW_R_CODE` as a kill switch (documented in
+  `.env.example` and CLAUDE.md). A guard rejection is explicit
+  (`executed: false`, `guard: <pattern>`, "this is a guard, not a sandbox") and
+  never reaches the daemon; an accepted snippet that returns a `Seurat` object
+  goes through the existing capture + autosave path.
+- **G11 — the `r:` argument form is documented** in the tool-argument footnotes
+  (`{"dims": "r:1:30"}`); a bare `"1:30"` is passed verbatim and fails inside R.
+- **Gene-drop warning** — a successful feature-based `call_seurat_function` now
+  reports `missing_features` plus a note when requested genes are absent from
+  the object (the e2e's `AddModuleScore` had silently ignored 2 of 5 genes).
+- **G9b** — `./workdir/<sample>`-style relative paths now resolve as well: the
+  first existing of `MCP_WORKDIR/rel` and repo-root/`rel`, with every attempted
+  path named when nothing is found.
+- **Memory hygiene** — the pytest suite now reaps its R daemons **per test**
+  (measured peak: 1 daemon instead of ~20 concurrent, which is what caused two
+  OOM kills and one wedged WSL VM today), plus `scripts/reap-daemons.sh` for
+  operators (idempotent; `--dry-run`, `--all`, `--idle-min=N`; never kills a
+  daemon with a pending/running call). Documented in CLAUDE.md and in the design
+  doc's liveness section.
+
+Live verification on a real daemon: the metadata aggregation
+(`aggregate(<col> ~ <group>, data = seurat_obj@meta.data, FUN = mean)`) returns a
+table; `system("ls")` is rejected without reaching the daemon; the suite is green
+(34 passed in 232 s) and leaves zero daemons behind.

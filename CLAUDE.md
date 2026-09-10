@@ -28,9 +28,10 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (8 pytest tests — run with
-`SC_TESTING=true` from `agent/`; skipped when `Rscript`, `RSQLite`, `DBI` or
-`jsonlite` is missing). No linting is configured.
+Agent tests live in `agent/src/mcp_server/tests/` (34 pytest tests across five
+files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code` guards and
+missing-feature warnings; run with `SC_TESTING=true` from `agent/`; skipped when
+`Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing). No linting is configured.
 
 ## Architecture
 
@@ -163,7 +164,7 @@ The agent uses five **FastMCP** servers, each with its own `mount_path`, that ca
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
+| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `run_r_code`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 | `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc_report` |
@@ -312,6 +313,16 @@ without corruption. The DB has two tables:
 
 4. **Idle shutdown**: After `--stop-after` seconds (default 3600) with no pending
    calls, the daemon exits cleanly (`DELETE FROM daemon_state`, disconnect DB).
+   A daemon keeps its loaded object resident, so it holds ~1 GB for that whole
+   idle window. Nothing reaps daemons in production, so they accumulate — one
+   per session/tag that has been used and gone quiet. Run
+   `scripts/reap-daemons.sh` (idle-only by default, `--all`, `--dry-run`,
+   `--idle-min=N`) after heavy test runs or long sessions; it skips any daemon
+   with a `pending`/`running` call. And do **not** run two R-heavy jobs at once
+   (two full pytest runs, a test run beside a real analysis): the peak is what
+   OOMs the host, and on WSL an OOM kill can leave the VM wedged. The pytest
+   suite reaps its own daemons per test (`tests/conftest.py:42-60`), so a test
+   run no longer needs the reaper — but a session left behind still does.
 
 5. **Crash recovery**: If the daemon dies mid-call, Python marks the call as
    `error` with "R daemon died unexpectedly". The next `call_rfunction` invocation
@@ -410,6 +421,58 @@ unchanged).
   delegate loading (`not_found`) or start analysis directly (`found`) — and,
   on `found`, the stage recorded in the sidecar (`stage`, `saved_at`,
   `has_clusters`, `reductions`; `stage: "unknown"` without a readable sidecar).
+
+### `run_r_code` — the guarded R escape hatch
+
+The catalog tools cannot express every question (summarising a metadata
+column, a quick statistic). `run_r_code(code, session_id)` on the **main**
+server evaluates a short snippet in the session's R session, via
+`smartcyto_run_code` in `seurat/run_code.R` — sourced by the same setup
+strings that source `seurat_persist.R`, so `seurat_obj` is reachable and the
+daemon's Seurat-capture + autosave path (G1) applies unchanged to a snippet
+that returns a `Seurat` object. The result passes through the daemon
+untouched apart from the usual `plot://` → `/resource/` conversion, and
+always carries `executed`.
+
+Guards, all best-effort — this is a **guard, not a sandbox**, so
+`SC_ALLOW_R_CODE` (not the denylist) is the real control:
+
+- A static denylist checked on **both** sides: in the tool before anything is
+  enqueued, and again inside `smartcyto_run_code` via `grepl` (defense in
+  depth — a caller reaching the daemon directly is still refused). Covers
+  `system(`, `system2(`, `shell(`, `pipe(`, `download.file(`, `url(`,
+  `socketConnection(`, `install.packages(`, `dyn.load(`, `quit(`, `q(`,
+  `setwd(`, `unlink(`, `file.remove(`, `file.rename(`, `writeLines(`,
+  `write.csv(`, `write.table(`, `saveRDS(`, `Sys.setenv(`, `options(`,
+  `eval(parse(`, `parse(text =`, backticks, `:::`, `Rscript`, an absolute
+  `source(`, plus `.GlobalEnv`/`.smartcyto_`, subscript assignment
+  (`x[[1]] <- 2`) and bare path literals. A denied pattern raises with the
+  pattern name and never executes.
+- A 4000-character cap and a non-empty check.
+- `SC_ALLOW_R_CODE` — enabled by default; `false` (any case) returns a
+  `disabled` result without touching the daemon.
+- An audit line per attempt (outcome + snippet truncated to 200 chars) in
+  the daemon log (`seurat_analysis.log`, next to the tag's SQLite DB).
+
+### The `r:` argument form
+
+A string argument starting with `r:` is evaluated as R code in `.GlobalEnv`
+by the daemon (`daemon.R:223`), which is how in-memory objects and R
+expressions are passed as JSON — `{"dims": "r:1:30"}`, `{"object":
+"r:seurat_obj"}`. Any other string is passed through verbatim, so a bare
+`"1:30"` fails inside R. The footnote appended by the arg-listing tools
+(`get_seurat_function_args`, `get_scplotter_function_args`,
+`get_plot_function_args`) states this, since that is the artifact the agent
+reads when choosing argument values.
+
+A successful `call_seurat_function` whose `params` name features (a JSON
+list, or an `r:` expression with quoted names) additionally checks which of
+them are absent from the object (one extra daemon call,
+`smartcyto_missing_features`) and reports `missing_features` plus a note when
+any are — Seurat's feature-taking functions silently ignore genes that are
+not in the object. Nothing missing, no object loaded or no feature list means
+no warning, and a failure in the check never turns a successful call into an
+error.
 
 See [docs/design/data-object-lifecycle.md](docs/design/data-object-lifecycle.md)
 for the full stage-by-stage lifecycle, the daemon contract, and the conformance audit.
@@ -635,6 +698,7 @@ Dockerfile.app), and `tests` (Playwright smoke tests, mounting
 | `SC_WORKING_DIRECTORY` | Agent working directory (default: `~/.smart-cyto`) |
 | `SC_MCP_WORKING_DIRECTORY` | Data directory for MCP tools; scanned for scRNA-seq datasets (default: `./workdir`) |
 | `SC_MCP_SERVER` | External MCP server URL; when set, uses streamable HTTP instead of STDIO |
+| `SC_ALLOW_R_CODE` | Enabled by default; set to `false` to disable the `run_r_code` tool (it returns a `disabled` result without touching the daemon) |
 | `SC_AGENT_URL` | Agent server URL for both middleware and config (default: `http://localhost:8123`) |
 | `AGENT_URL` | Agent server URL for frontend API proxies (default: `http://localhost:8123`) |
 | `LANGGRAPH_DEPLOYMENT_URL` | Fallback agent URL for frontend (default: `http://localhost:8123`) |

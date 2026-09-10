@@ -137,6 +137,13 @@ overrides it (`agent/src/mcp_server/daemon.R:24`, `utils.py:146`; `_stop_after` 
 (`daemon.R:202` resets it on claim, `:351-356` starts it), so the window is 3600 s of *idle*
 time, not 3600 s after the last modification.
 
+That window is the accumulation risk: a daemon holds its resident object (~1 GB) for the full
+3600 s, and nothing in the production path reaps one, so daemons pile up across sessions and tags.
+`scripts/reap-daemons.sh` is the cleanup — it kills daemons idle longer than `--idle-min`
+(default 10 min; `--all` / `--dry-run` for the other modes) and never one whose `calls` table has a
+`pending`/`running` row. The pytest suite needs no reaper: it kills each test's daemons in a
+function-scoped autouse fixture (`agent/src/mcp_server/tests/conftest.py:42-60`).
+
 ### 1.4 Concurrency model
 
 One daemon = one single-threaded claim loop (`agent/src/mcp_server/daemon.R:182-194`,
@@ -572,6 +579,102 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
 > actually scanned. Three tests added to `tests/test_discover_dataset.py` (relative path against
 > a patched `MCP_WORKDIR` with a synthetic 10X sample; absolute path untouched; missing relative
 > path echoes the resolved path); no other tool's behaviour changed.
+>
+> **G9b (2026-09-09).** Option 1 alone did not cover the string the e2e agent actually produced.
+> The data directory is itself named `workdir` (`SC_MCP_WORKING_DIRECTORY=./workdir`), so a caller
+> writing `./workdir/prepared-data` — the natural form, since that is the path it sees on disk —
+> resolved to `<MCP_WORKDIR>/workdir/prepared-data` and failed, exactly as before. Resolution now
+> tries candidates in order and takes the first that exists: (a) `MCP_WORKDIR / rel`, then
+> (b) `REPO_ROOT / rel` (`discover_dataset.py:18`, `Path(__file__).resolve().parents[3]` — the
+> directory containing `workdir/`). Both are derived from file locations, never from the process
+> CWD, so the resolution stays deterministic. Absolute paths and `~` are unchanged; when no
+> candidate exists the failure message names **every** path tried (`… found in <a> or <b>`) instead
+> of echoing a single path that was never resolved. Two tests added
+> (`test_workdir_prefixed_path_falls_back_to_repo_root`, and
+> `test_data_dir_candidate_wins_over_repo_root`, which pins the precedence so the fallback cannot
+> shadow the data directory); the existing missing-path test now asserts both candidates are named.
+
+### G10 — No general R escape hatch
+
+- **Mechanism.** Every analysis path funnels through a fixed catalog: `call_seurat_function`
+  resolves a name against `seurat/functions.json`, `call_scplotter_function` against
+  `scplotter/functions.json` (`main.py:28`, `:35`). The R daemon is a general evaluator —
+  `.setup` calls already `eval(parse(text = code), envir = .GlobalEnv)` (`daemon.R:159`) — but no
+  tool exposes that to the agent.
+- **User-visible symptom.** In the e2e run the agent was asked for a per-group summary of a
+  metadata column. No catalog function computes it, and the fallback the agent reaches for is
+  `aggregate(<col> ~ <group>, data = seurat_obj@meta.data, FUN = mean)` — one line of R. With no
+  tool for it the agent either reports the analysis as impossible or approximates it with a plot
+  that does not answer the question.
+- **Remedy options (not implemented).**
+  1. Add a `run_r_code` tool that evaluates a snippet in the session's R session, guarded by a
+     static denylist, a length cap and an env switch, with the audit trail in the daemon log.
+  2. Add the missing summaries as catalog functions one at a time. Honest but open-ended: the set
+     of "one line of R" questions is unbounded.
+  3. Expose the daemon's `.setup` call directly as a tool. Same power with no guard, no cap and no
+     audit — strictly worse than option 1.
+
+> **Fixes applied (2026-09-09).** Option 1. `run_r_code(code, session_id)` on the **main** server
+> resolves the session like the other Seurat tools, sources `seurat/run_code.R` alongside
+> `seurat_persist.R`, registers the qs2 file and calls
+> `smartcyto_run_code` via `call_rfunction(..., tag="seurat_analysis", force_setup=True,
+> _timeout=600)` — so the snippet runs in the same R session as every other analysis call, with
+> `seurat_obj` in `.GlobalEnv` and the daemon's existing Seurat-capture + autosave path intact (a
+> snippet returning a `Seurat` object is reported as `object_modified` exactly like a modifying
+> catalog call; nothing is special-cased). Results pass through unchanged apart from the usual
+> `plot://` → `/resource/` conversion, and every result carries `executed`.
+>
+> **Guards.** (1) A static denylist checked on **both** sides — in the tool before anything is
+> enqueued, and again inside `smartcyto_run_code` via `grepl`, so a caller reaching the daemon
+> directly is still refused (`main.py:502`, `seurat/run_code.R:14`),
+> covering `system(`, `system2(`, `shell(`, `pipe(`, `download.file(`, `url(`,
+> `socketConnection(`, `install.packages(`, `dyn.load(`, `quit(`, `q(`, `setwd(`, `unlink(`,
+> `file.remove(`, `file.rename(`, `writeLines(`, `write.csv(`, `write.table(`, `saveRDS(`,
+> `Sys.setenv(`, `options(`, `eval(parse(`, `parse(text =`, backticks, `:::`, `Rscript`,
+> `source(` with an absolute path, plus three the audit added: `.GlobalEnv` and `.smartcyto_`
+> (the persistence internals are not the agent's to rewrite), assignment into subscripts
+> (`x[[1]] <- 2` — `<<-` alone did not catch it), and bare relative/absolute path literals (the
+> STDIO subprocess runs with CWD `agent/`, so a relative path in a snippet reads the wrong tree).
+> This is a **guard, not a sandbox** — `eval(parse())` in `.GlobalEnv` can reach anything the R
+> process can, which is why the switch below, not the list, is the real control. (2) A 4000-character
+> cap and a non-empty check. (3) `SC_ALLOW_R_CODE` — enabled by default; `false` (any case) makes
+> the tool return a `disabled` result without touching the daemon. (4) An audit line per attempt
+> (outcome + the snippet truncated to 200 chars) appended to `seurat_analysis.log` by the helper's
+> `audit()`. A denied pattern returns `executed: false` with the pattern name in `guard` and never
+> reaches R. Nine tests in `tests/test_run_r_code.py`: one per denied category (33 snippets) plus
+> the R-side re-check asserted to leave no side effect, the disabled switch, the cap, an accepted
+> snippet, the G10 aggregation returning a real table, and a snippet returning the object autosaving.
+> Verified live against a synthetic object (see `Fixes log`, 2026-09-09).
+
+### G11 — The `r:` argument form is undocumented where the agent looks
+
+- **Mechanism.** The daemon evaluates a string argument that starts with `r:` as R code in
+  `.GlobalEnv` (`daemon.R:214-227`) — `{"dims": "r:1:30"}` reaches `RunUMAP` as the integer vector
+  `1:30`. Every other string is passed through verbatim. The mechanism is documented in this
+  document and in `CLAUDE.md`, but not in the artifact the agent reads when choosing arguments: the
+  footnotes appended to the catalog `.md` files by `get_seurat_function_args` /
+  `get_scplotter_function_args` / `get_plot_function_args` (`main.py:163`, `:727`, and
+  `visualize_sampletable.py:122`).
+- **User-visible symptom.** A caller reading the docs sees `dims` described as a numeric vector and
+  writes `{"dims": "1:30"}`. The daemon passes the **string** `"1:30"` to `RunUMAP`, which fails
+  inside R with an unhelpful coercion error. The same trap applies to any argument that names an
+  in-memory object.
+- **Remedy options (not implemented).**
+  1. Document the `r:` prefix in the footnotes the three arg-listing tools append.
+  2. Convert `"1:30"`-shaped strings to ranges on the Python side. Convenient, but a heuristic that
+     guesses wrong on genuine string arguments (a sample named `1:30`, a `group.by` column) — it
+     changes the meaning of valid input to paper over a documentation gap.
+  3. Add an `r:` field per parameter to the catalogs. Correct long-term, but a catalog-wide change
+     for a one-line documentation gap.
+
+> **Fixes applied (2026-09-09).** Option 1 — no conversion was added, deliberately. Each of the
+> three arg-listing tools now appends one footnote line to the `.md` it returns: arguments that are
+> not plain JSON values — R ranges/expressions such as `1:30`, or references to in-memory objects —
+> must be passed as strings with the `r:` prefix, e.g. `{"dims": "r:1:30"}`; a bare `"1:30"` is
+> passed verbatim as a string and fails inside R. `get_seurat_function_args` gained a footnote block
+> (it previously returned the `.md` verbatim); the scplotter and plotthis footnotes gained the line
+> above their existing `devpars` text. No other footnote text changed. No test was added: the change
+> is a string literal in three functions, and the assertion would restate it.
 
 ---
 

@@ -94,6 +94,14 @@ product being sold.
   present the cluster summary (clusters per resolution, cells per cluster).
 - **Inspect results** — functions like `FindAllMarkers`, `AverageExpression`,
   and `PseudobulkExpression` return data frames that you can interpret directly.
+- **Fall back to `run_r_code`** when no catalog function fits — summarising a
+  metadata column, a quick statistic, a small filter (e.g.
+  `aggregate(nCount_RNA ~ Group, data = seurat_obj@meta.data, FUN = mean)`).
+  Prefer `call_seurat_function` / `call_scplotter_function` whenever a catalog
+  function does the job. The Seurat object is `seurat_obj`; return a table or
+  vector rather than printing, and keep snippets short and read-only. It is
+  guarded (no file/system access), so a denied snippet comes back unexecuted
+  with the reason.
 - **Pass the object** — the Seurat object persists across calls in the R daemon.
   Modifying functions (`NormalizeData`, `ScaleData`, `RunPCA`, etc.) update it
   in place and return a summary. You do NOT need to pass the object explicitly.

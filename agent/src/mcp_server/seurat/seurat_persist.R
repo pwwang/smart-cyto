@@ -107,6 +107,28 @@ smartcyto_autosave <- function() {
   )
 }
 
+# Report which of `requested` features are absent from the session's object.
+# Used by call_seurat_function after a successful call that named features:
+# several Seurat functions (PercentageFeatureSet, AddModuleScore) silently
+# ignore features that are not in the object, so the caller should be told.
+#
+# Returns character(0) — never an error — when the object is not loaded or
+# the vector is empty, so this can never turn a successful call into a
+# failure. The explicit as.character() matters: the daemon hands JSON arrays
+# over as lists, over which setdiff() returns NULL.
+smartcyto_missing_features <- function(requested) {
+  requested <- as.character(unlist(requested))
+  requested <- requested[!is.na(requested) & nzchar(requested)]
+  if (length(requested) == 0L ||
+      !exists("seurat_obj", envir = .GlobalEnv)) {
+    return(character(0))
+  }
+  tryCatch(
+    setdiff(requested, rownames(seurat_obj)),
+    error = function(e) character(0)
+  )
+}
+
 # Reload the common qs2 file into .GlobalEnv, but ONLY when it is newer
 # than the in-memory object (or when nothing is in memory yet). A no-op
 # when the qs2 file does not exist, so calls keep working on the in-memory

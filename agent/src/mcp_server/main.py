@@ -9,6 +9,8 @@ agent via langchain-mcp-adapters MultiServerMCPClient.
 """
 from datetime import datetime, timezone
 import json
+import os
+import re
 from pathlib import Path
 from functools import lru_cache
 
@@ -170,7 +172,15 @@ def get_seurat_function_args(func: str) -> str:
     func_file = Path(__file__).parent / "seurat" / f"{func}.md"
     if not func_file.exists():
         return f"No documentation found for '{func}'."
-    return func_file.read_text()
+    out = func_file.read_text()
+    out += (
+        "\n\nFootnotes:\n\n"
+        "     Arguments that are not plain JSON values — R ranges/expressions\n\n"
+        "     such as ``1:30``, or references to in-memory objects — must be\n\n"
+        "     passed as strings with the ``r:`` prefix, e.g. ``\"dims\": \"r:1:30\"``.\n\n"
+        "     A bare ``\"1:30\"`` is passed verbatim as a string and fails inside R.\n"
+    )
+    return out
 
 
 @mcp.tool()
@@ -320,6 +330,10 @@ async def call_seurat_function(
     # Reload the persisted Seurat object when another agent has overwritten
     # seurat_object.qs2 (e.g. seurat_prep_agent clustering). The guard is a
     # no-op when the file is missing or not newer than the in-memory object.
+    # Feature-taking functions silently ignore features absent from the
+    # object; remember what was requested so a successful call can say so.
+    requested_features = _feature_names(r_args)
+
     wdir = await workdir(session_id)
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
     qs2_file = wdir / "seurat_object.qs2"
@@ -359,12 +373,308 @@ async def call_seurat_function(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    missing = await _missing_features(requested_features, tag, setup, session_id)
+
     # A modifying function (one whose R call returned a Seurat object) is
     # autosaved to qs2 by the daemon — report that so the agent knows the
     # object is durable. Read-only results keep their original shape.
     if isinstance(result, dict) and result.get("modified"):
+        response = {
+            "status": "success",
+            "content": result,
+            "object_modified": True,
+            "persisted": bool(result.get("persisted")),
+            "note": result.get("message", ""),
+        }
+    else:
+        response = {
+            "status": "success",
+            "content": result,
+            "object_modified": False,
+        }
+
+    # The call succeeded — only add to it, never fail it (the object may not
+    # even be loaded, in which case the helper returns nothing).
+    if missing:
+        response["missing_features"] = missing
+        note = (
+            f"{function_name} ignored {len(missing)} requested feature(s) not "
+            f"present in the object: {', '.join(missing)}"
+        )
+        response["note"] = (
+            f"{response['note']}; {note}" if response.get("note") else note
+        )
+
+    return response
+
+
+# Params that name features for a Seurat function. Only these are checked —
+# a full scan of every string argument would flag things like `group.by`.
+_FEATURE_PARAM_NAMES = ("features", "genes", "gene.list", "markers", "gene.column")
+
+# A quoted R string inside an `r:` expression — "CD3D", 'CD3D' or `CD3D`.
+_QUOTED_IN_R_RE = re.compile(r"[\"']([^\"']+)[\"']|`([^`]+)`")
+
+
+def _feature_names(r_args: dict) -> list[str]:
+    """Extract requested feature names from a call's params, or [].
+
+    Handles both forms the agent writes: a JSON list
+    (``{"features": ["CD3D", "MS4A1"]}``) and an ``r:`` expression
+    (``{"features": "r:c('CD3D', 'MS4A1')"}``). Nested lists (e.g.
+    AddModuleScore's ``list(c(...))``) are flattened.
+    """
+    names: list[str] = []
+    for key in _FEATURE_PARAM_NAMES:
+        value = r_args.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str) and value.startswith("r:"):
+            matches = _QUOTED_IN_R_RE.findall(value)
+            names += [(a or b) for a, b in matches]
+        elif isinstance(value, list):
+            flat = []
+            stack = list(value)
+            while stack:
+                item = stack.pop(0)
+                if isinstance(item, list):
+                    stack = list(item) + stack
+                elif isinstance(item, str):
+                    flat.append(item)
+            names += flat
+        elif isinstance(value, str):
+            names.append(value)
+    return names
+
+
+async def _missing_features(
+    requested: list[str], tag: str, setup: str, session_id: str
+) -> list[str]:
+    """Return the requested features absent from the object ([] when unknown).
+
+    One extra daemon call, and the only check that runs after a call has
+    succeeded — so it swallows every failure and reports "nothing missing".
+    """
+    if not requested:
+        return []
+    try:
+        missing = await call_rfunction(
+            rfunction="smartcyto_missing_features",
+            args={"requested": requested},
+            tag=tag,
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=60,  # a setdiff over rownames is instant
+        )
+    except Exception:
+        return []
+    # `auto_unbox = TRUE` on the R side serializes a single missing feature as
+    # a bare string rather than a one-element array — normalize both shapes.
+    if isinstance(missing, str):
+        return [missing]
+    if not isinstance(missing, list):
+        return []
+    return [str(f) for f in missing]
+
+
+def _resource_url(result):
+    """Convert a daemon ``plot://`` path to the ``/resource/`` URL the UI serves."""
+    if isinstance(result, str) and result.startswith("plot://"):
+        return "/resource/" + result.removeprefix("plot://").lstrip("/")
+    return result
+
+
+# -- run_r_code — guarded escape hatch --------------------------------------
+
+# Maximum snippet length. The tool exists for small summaries, not for
+# pasting whole analysis pipelines.
+RUN_R_CODE_MAX_CHARS = 4000
+
+# Denied patterns, mirroring `smartcyto_run_code_denylist` in
+# seurat/run_code.R (checked here too so a denied snippet never reaches the
+# daemon; the CWD-derived entry below has no R counterpart).
+#
+# GUARD, NOT A SANDBOX: `eval(parse(text = ...))` in .GlobalEnv can reach
+# anything the R process can, so this list is best-effort — it stops
+# accidents and obvious escapes, not a determined caller. SC_ALLOW_R_CODE is
+# the real control.
+_R_CODE_DENYLIST: dict[str, str] = {
+    "system(": r"\bsystem\s*\(",
+    "system2(": r"\bsystem2\s*\(",
+    "shell(": r"\bshell\s*\(",
+    "pipe(": r"\bpipe\s*\(",
+    "download.file(": r"\bdownload\.file\s*\(",
+    "url(": r"\burl\s*\(",
+    "socketConnection(": r"\bsocketConnection\s*\(",
+    "install.packages(": r"\binstall\.packages\s*\(",
+    "dyn.load(": r"\bdyn\.load\s*\(",
+    "quit(": r"\bquit\s*\(",
+    "q(": r"\bq\s*\(",
+    "setwd(": r"\bsetwd\s*\(",
+    "unlink(": r"\bunlink\s*\(",
+    "file.remove(": r"\bfile\.remove\s*\(",
+    "file.rename(": r"\bfile\.rename\s*\(",
+    "writeLines(": r"\bwriteLines\s*\(",
+    "write.csv(": r"\bwrite\.csv\s*\(",
+    "write.table(": r"\bwrite\.table\s*\(",
+    "saveRDS(": r"\bsaveRDS\s*\(",
+    "Sys.setenv(": r"\bSys\.setenv\s*\(",
+    "options(": r"\boptions\s*\(",
+    "eval(parse(": r"\beval\s*\(\s*parse\s*\(",
+    "parse(text=": r"\bparse\s*\(\s*text\s*=",
+    "backtick": "`",
+    ":::": ":::",
+    "Rscript": r"\bRscript\b",
+    "source(abs)": r"\bsource\s*\(\s*[\"']?\s*(?:/|~|[A-Za-z]:[\\/])",
+    ".GlobalEnv": r"\.GlobalEnv",
+    ".smartcyto_": r"\.smartcyto_",
+    "file writes": r"<<-|\]\s*<-",
+    # The MCP subprocess CWD is agent/ — a bare relative path in the snippet
+    # would read/write there by accident.
+    "relative path": r"[\"']\.[/\\]",
+    "absolute path": r"[\"'](?:/|~|[A-Za-z]:[\\/])",
+}
+
+
+def _check_r_code(code: str) -> str | None:
+    """Return the name of the first denied pattern matched, or None."""
+    for name, pattern in _R_CODE_DENYLIST.items():
+        if re.search(pattern, code):
+            return name
+    return None
+
+
+def _r_code_enabled() -> bool:
+    """SC_ALLOW_R_CODE — default enabled; "false" (any case) disables."""
+    return os.environ.get("SC_ALLOW_R_CODE", "true").strip().lower() != "false"
+
+
+@mcp.tool()
+async def run_r_code(code: str = "", session_id: str = "") -> dict:
+    """Run a short, read-only R snippet against the session's Seurat object.
+
+    A **fallback** for what the catalog tools cannot express — summarising or
+    filtering a metadata column, computing a quick statistic, inspecting the
+    object. Prefer ``call_seurat_function`` / ``call_scplotter_function``
+    whenever a catalog function fits.
+
+    Args:
+        code: R code to evaluate in the session's R session. The Seurat
+            object is available as ``seurat_obj``; it is also stored under
+            that name for the rest of the session. Prefer returning a value
+            (a table, vector or scalar) — keep the snippet short and
+            read-only.
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with ``executed`` and the result. On a guard rejection,
+        ``executed`` is False, ``guard`` names the denied pattern (or the
+        length/rejection reason) and ``error`` explains it. A snippet that
+        fails in R returns an error like any other R call.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "executed": False,
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    if not _r_code_enabled():
+        return {
+            "status": "disabled",
+            "executed": False,
+            "guard": "SC_ALLOW_R_CODE",
+            "content": (
+                "run_r_code is disabled for this deployment "
+                "(SC_ALLOW_R_CODE=false). Use `list_seurat_functions` and "
+                "`call_seurat_function` instead."
+            ),
+        }
+
+    if not code.strip():
+        return {
+            "status": "error",
+            "executed": False,
+            "guard": "empty",
+            "content": "`code` must be a non-empty R snippet.",
+        }
+
+    if len(code) > RUN_R_CODE_MAX_CHARS:
+        return {
+            "status": "error",
+            "executed": False,
+            "guard": "too_long",
+            "content": (
+                f"`code` is {len(code)} characters; the limit is "
+                f"{RUN_R_CODE_MAX_CHARS}. Keep snippets short — use "
+                f"`call_seurat_function` for real analysis steps."
+            ),
+        }
+
+    denied = _check_r_code(code)
+    if denied:
+        return {
+            "status": "error",
+            "executed": False,
+            "guard": denied,
+            "content": (
+                f"run_r_code guard: the snippet uses '{denied}', which is not "
+                f"allowed and was not executed. This is a guard, not a sandbox "
+                f"— use a catalog function instead."
+            ),
+        }
+
+    # Same setup as call_seurat_function (reload guard + qs2 registration),
+    # plus the run_code helper itself.
+    wdir = await workdir(session_id)
+    seurat_dir = Path(__file__).parent / "seurat"
+    qs2_file = wdir / "seurat_object.qs2"
+    setup = (
+        f"library(Seurat)\n"
+        f"source('{seurat_dir / 'seurat_persist.R'}')\n"
+        f"source('{seurat_dir / 'run_code.R'}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_run_code",
+            args={"code": code},
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=600,
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "executed": False,
+            "content": "run_r_code timed out (10 minute limit).",
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "executed": False,
+            "content": f"R error: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "executed": False,
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    result = _resource_url(result)
+
+    # A snippet returning a Seurat object took the daemon's capture branch
+    # (autosave reports itself in `modified`).
+    if isinstance(result, dict) and result.get("modified"):
         return {
             "status": "success",
+            "executed": True,
             "content": result,
             "object_modified": True,
             "persisted": bool(result.get("persisted")),
@@ -373,6 +683,7 @@ async def call_seurat_function(
 
     return {
         "status": "success",
+        "executed": True,
         "content": result,
         "object_modified": False,
     }
@@ -428,6 +739,10 @@ def get_scplotter_function_args(func: str) -> str:
     out = func_file.read_text()
     out += (
         "\n\nFootnotes:\n\n"
+        "     Arguments that are not plain JSON values — R ranges/expressions\n\n"
+        "     such as ``1:30``, or references to in-memory objects — must be\n\n"
+        "     passed as strings with the ``r:`` prefix, e.g. ``\"dims\": \"r:1:30\"``.\n\n"
+        "     A bare ``\"1:30\"`` is passed verbatim as a string and fails inside R.\n\n"
         "     You can also pass an argument ``devpars`` to define the\n\n"
         "     device parameters for saving the plot.\n\n"
         "     It is a dict (R list) with 3 keys: res, width and\n\n"
@@ -560,7 +875,7 @@ async def call_scplotter_function(
     if isinstance(result, str) and result.startswith("plot://"):
         return {
             "status": "success",
-            "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
+            "content": _resource_url(result),
             "object_modified": False,
         }
 

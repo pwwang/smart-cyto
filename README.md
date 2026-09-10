@@ -109,7 +109,9 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 8 pytest tests for the R daemon IPC layer. From `agent/`:
+The agent has 34 pytest tests across five files (R-daemon IPC, the discovery
+merge, autosave/stage, the `run_r_code` guards and the missing-feature
+warnings). From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
