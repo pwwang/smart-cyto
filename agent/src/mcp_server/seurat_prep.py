@@ -24,6 +24,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import call_rfunction, workdir
 
 # LLMCelltype's standing caveat, carried verbatim into the tool docs and the
@@ -145,6 +146,14 @@ async def run_seurat_prep(
             "content": "`params` must be a JSON object (dictionary).",
         }
 
+    # `smartcyto_seurat_prep` takes `...`, so a misspelled argument would be
+    # accepted and ignored (a `resolution` instead of `resolutions` would
+    # silently cluster at the default). Check the keys against its doc before
+    # the injections below, which are the tool's own.
+    rejection, guard_warnings = check_or_reject("seurat", "SeuratPrep", r_args)
+    if rejection:
+        return rejection
+
     # The prep needs a persisted Seurat object to build on
     wdir = await workdir(session_id)
     qs2_file = wdir / "seurat_object.qs2"
@@ -209,10 +218,17 @@ async def run_seurat_prep(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
-    return {
+    response = {
         "status": "success",
         "content": result,
     }
+
+    # Undocumented arguments went to R as-is and may have been ignored —
+    # report which, without failing a run that did happen.
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+
+    return response
 
 
 def _annotation_setup(qs2_file: Path) -> str:

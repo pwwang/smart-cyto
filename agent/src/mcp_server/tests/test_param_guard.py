@@ -1,0 +1,262 @@
+"""Tests for the documented-argument guard.
+
+The parser half runs without R; the tool-level half seeds a toy Seurat object
+on a real daemon (like test_run_r_code) to prove a rejected call never
+reaches R and a documented one still does.
+"""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from src.mcp_server import main, seurat_prep
+from src.mcp_server.param_guard import (
+    check_params,
+    documented_args,
+    normalize,
+)
+from src.mcp_server.utils import call_rfunction, workdir
+
+PERSIST_R = Path(__file__).parent.parent / "seurat" / "seurat_persist.R"
+CATALOGS = ("seurat", "scplotter")
+
+# SeuratPrep documents exactly the four knobs of the prep pipeline — the only
+# doc with fewer than five arguments. Everything else in both catalogs has 5+.
+FEW_ARG_DOCS = {("seurat", "SeuratPrep")}
+
+# What each doc must document, spot-checked against the R signatures.
+MUST_HAVE = [
+    ("scplotter", "CellDimPlot", {"group_by", "reduction"}),
+    ("seurat", "RunUMAP", {"dims", "reduction"}),
+    ("seurat", "FindAllMarkers", {"only.pos", "min.pct", "logfc.threshold"}),
+    ("seurat", "AddModuleScore", {"features"}),
+    ("seurat", "SeuratPrep", {"npcs", "resolutions", "run_umap", "seed"}),
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def scplotter_available():
+    """Skip the tool-level tests if R, Seurat, scplotter or qs2 helpers are missing."""
+    if shutil.which("Rscript") is None:
+        pytest.skip("Rscript not found on PATH")
+    result = subprocess.run(
+        ["Rscript", "-e",
+         "library(Seurat); library(scplotter); library(biopipen.utils)"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        pytest.skip(
+            "Seurat/scplotter/biopipen.utils not installed: "
+            + result.stderr.strip()[-300:]
+        )
+
+
+@pytest.fixture
+def spy_daemon(monkeypatch):
+    """Record daemon calls and refuse them — a rejected call must stay local."""
+    calls = []
+
+    async def _fake(*args, **kwargs):
+        calls.append(kwargs.get("rfunction", args[0] if args else None))
+        raise AssertionError("the daemon must not be called")
+
+    monkeypatch.setattr(main, "call_rfunction", _fake)
+    return calls
+
+
+# -- the parser -------------------------------------------------------------
+
+
+def _catalog_functions(catalog: str) -> set[str]:
+    """Every function the catalog knows: its functions.json plus its .md docs."""
+    base = Path(__file__).parent.parent / catalog
+    with (base / "functions.json").open() as fh:
+        names = set(json.load(fh))
+    return names | {p.stem for p in base.glob("*.md")}
+
+
+def test_every_catalog_function_documents_arguments():
+    """No doc defeats the parser: each yields its argument list."""
+    thin = []
+    for catalog in CATALOGS:
+        for name in sorted(_catalog_functions(catalog)):
+            args = documented_args(catalog, name)
+            assert args, f"{catalog}/{name}: no arguments parsed"
+            minimum = 4 if (catalog, name) in FEW_ARG_DOCS else 5
+            if len(args) < minimum:
+                thin.append(f"{catalog}/{name}={len(args)}")
+    assert thin == [], f"docs the parser under-read: {thin}"
+
+
+def test_must_have_arguments_are_documented():
+    """The arguments the tools' callers rely on are in their doc's list."""
+    missing = {}
+    for catalog, name, expected in MUST_HAVE:
+        absent = expected - documented_args(catalog, name)
+        if absent:
+            missing[f"{catalog}/{name}"] = sorted(absent)
+    assert missing == {}, f"undocumented: {missing}"
+
+
+def test_passthrough_arguments_warn_rather_than_error():
+    """CellDimPlot documents its own two knobs, not plotthis' `...` extras.
+
+    `label`, `width` and `height` are documented only as prose inside the
+    `...` entry (they are forwarded to plotthis::DimPlot), so they must stay
+    callable — a warning, never an error.
+    """
+    for key in ("label", "width", "height"):
+        result = check_params("scplotter", "CellDimPlot", {key: True})
+        assert result["errors"] == [], key
+        assert len(result["warnings"]) == 1, key
+
+
+def test_unknown_function_and_missing_doc_never_raise():
+    """An unknown name returns an empty set — the guard is a hint, not a wall."""
+    assert documented_args("seurat", "NoSuchFunction") == set()
+    assert documented_args("nope", "NoSuchFunction") == set()
+    assert check_params("seurat", "NoSuchFunction", {"whatever": 1}) == {
+        "errors": [],
+        "warnings": [],
+    }
+
+
+def test_normalize_treats_separators_as_equivalent():
+    assert normalize("group.by") == normalize("group_by") == normalize("Group-By")
+
+
+# -- typo detection ---------------------------------------------------------
+
+
+def test_separator_typo_is_an_error_naming_the_documented_spelling():
+    """The observed bug: scplotter's `group_by` called as Seurat's `group.by`."""
+    result = check_params("scplotter", "CellDimPlot", {"group.by": "celltype"})
+
+    assert result["warnings"] == []
+    assert len(result["errors"]) == 1
+    assert "'group_by'" in result["errors"][0]
+    assert "run_r_code" in result["errors"][0]
+
+
+def test_near_miss_is_an_error_naming_the_documented_spelling():
+    result = check_params("seurat", "SeuratPrep", {"n_pcs": 30})
+
+    assert result["warnings"] == []
+    assert len(result["errors"]) == 1
+    assert "'npcs'" in result["errors"][0]
+
+
+def test_undocumented_argument_warns_with_the_documented_list():
+    result = check_params("scplotter", "CellDimPlot", {"legend.position": "top"})
+
+    assert result["errors"] == []
+    assert len(result["warnings"]) == 1
+    assert "forwarded to R" in result["warnings"][0]
+    assert "group_by" in result["warnings"][0]  # the list it can self-correct from
+
+
+def test_documented_arguments_pass_cleanly():
+    """`group.by` is right for Seurat and wrong for scplotter — same guard."""
+    assert check_params(
+        "seurat",
+        "FindAllMarkers",
+        {"group.by": "celltype", "only.pos": True, "min.pct": 0.25},
+    ) == {"errors": [], "warnings": []}
+
+
+# -- tool level -------------------------------------------------------------
+
+
+async def _seed_toy_object(session_id) -> Path:
+    """Put a small clustered-looking Seurat object in the session's R session."""
+    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": (
+            "counts <- matrix(1:(6 * 8), nrow = 6, ncol = 8, "
+            "dimnames = list(paste0('g', 1:6), paste0('c', 1:8)))\n"
+            "seurat_obj <- SeuratObject::CreateSeuratObject(counts)\n"
+            "seurat_obj$celltype <- rep(c('T cell', 'B cell'), each = 4)\n"
+            "emb <- cbind(UMAP_1 = rep(0, 8), UMAP_2 = rep(0, 8))\n"
+            "rownames(emb) <- colnames(seurat_obj)\n"
+            "seurat_obj[['umap']] <- SeuratObject::CreateDimReducObject(\n"
+            "    embeddings = emb, key = 'UMAP_', assay = 'RNA')\n"
+            # Persist it too, so the tools' mtime-guarded reload has the file
+            # a real session would have.
+            f"smartcyto_save_seurat('{qs2_file}', stage = 'loaded')\n"
+        )},
+        tag="seurat_analysis",
+        setup=(
+            f"library(Seurat)\n"
+            f"source('{PERSIST_R}')\n"
+            f"smartcyto_register_qs2('{qs2_file}')\n"
+        ),
+        force_setup=True,
+        session_id=session_id,
+    )
+    return qs2_file
+
+
+@pytest.mark.asyncio
+async def test_scplotter_typo_is_rejected_without_reaching_the_daemon(
+    session_id, spy_daemon
+):
+    """The observed bug, at the tool: rejected with the fix, no R involved."""
+    result = await main.call_scplotter_function(
+        function_name="CellDimPlot",
+        params=json.dumps({"group.by": "celltype"}),
+        session_id=session_id,
+    )
+
+    assert result["status"] == "error"
+    assert result["guard"] == "unknown_argument"
+    assert "group_by" in result["content"]
+    assert spy_daemon == []
+
+
+@pytest.mark.asyncio
+async def test_seurat_typo_is_rejected_without_reaching_the_daemon(
+    session_id, spy_daemon
+):
+    """A near-miss on SeuratPrep's `resolutions` is caught before R sees it."""
+    result = await seurat_prep.run_seurat_prep(
+        session_id=session_id, params=json.dumps({"resolution": 0.5})
+    )
+
+    assert result["status"] == "error"
+    assert result["guard"] == "unknown_argument"
+    assert "resolutions" in result["content"]
+    assert spy_daemon == []
+
+
+@pytest.mark.asyncio
+async def test_documented_call_runs_and_undocumented_one_only_warns(session_id):
+    """The guard must not block a real call — and must report what it can't check."""
+    qs2_file = await _seed_toy_object(session_id)
+
+    ok = await main.call_scplotter_function(
+        function_name="CellDimPlot",
+        params=json.dumps({"group_by": "celltype", "reduction": "umap"}),
+        session_id=session_id,
+    )
+    assert ok["status"] == "success", ok
+    assert str(ok["content"]).startswith("/resource/")
+    assert "warnings" not in ok
+
+    warned = await main.call_scplotter_function(
+        function_name="CellDimPlot",
+        params=json.dumps({"group_by": "celltype", "reduction": "umap",
+                           "pt_alpha": 0.5}),
+        session_id=session_id,
+    )
+    assert warned["status"] == "success", warned
+    assert len(warned["warnings"]) == 1
+    assert "pt_alpha" in warned["warnings"][0]
+
+    # The object survived both plots — nothing was modified or lost.
+    assert qs2_file.exists()
