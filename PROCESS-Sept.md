@@ -169,3 +169,35 @@ Unresolved: `docker-compose.test.yml`'s `agent` service still passes
 `OPENAI_API_KEY`/`OPENAI_BASE_URL` while `agent/src/config.py` requires
 `SC_LLM_MODEL` — the stack is unchanged since the initial commit and was not
 exercised here, so the docs were left describing the file as-is.
+
+## Design audit: session data-object lifecycle (Sep 9, 2026)
+
+The owner dictated the intended design of a session's data object: 10X matrices
+→ an inferred sample table (with user-supplied grouping) → a subagent loads +
+QCs → a preparation step → then requests are either exploration (read-only) or
+modification; one object stays resident in an R daemon so requests never reload
+raw data. This is now documented at `docs/design/data-object-lifecycle.md`
+(design statement verbatim + stages/actors/daemon contract/concurrency model),
+audited claim-by-claim against the code at `d340dfe`.
+
+Result: 9 of 16 claims aligned; 4 partial (the main agent cannot *read* the
+sample table — `read_sampletable` is on the visualize server only; prep
+produces PCA only, no UMAP/tSNE; the read-only/modification split exists only
+as prose; the sample table is resident but never "replaced"); 3 gaps (asking is
+sequential rather than concurrent with discovery; **a modification is never
+written back to `seurat_object.qs2`** — only `load_seurat` and `run_seurat_prep`
+save, and the reload guard can silently revert the object; **"explore while
+prep runs" is impossible** — one tag ⇒ one daemon ⇒ one call at a time, so a
+queued exploration call times out behind prep).
+
+The audit also found 6 further defects: a timed-out call is never cancelled and
+still executes later; re-running discovery overwrites `samples.tsv` wholesale
+and drops metadata attached by `edit_sampletable`; the QC report's summary table
+is hardcoded to group by `Sample` while its violin plots use the requested
+column; a failed qs2 persist is downgraded to a note on a "success" result; no
+read-only/mutating flag in either catalog; no stage marker on the persisted
+object. Each gap is written up with mechanism, user-visible symptom and remedy
+options in §2.3 + "Open gaps" of the design document.
+
+Owner note: the design owner continues this project with Hermes Agent from
+2026-09 onward; the gap fixes are recorded in the section that follows.

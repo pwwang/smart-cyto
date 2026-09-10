@@ -366,6 +366,9 @@ to `seurat_object.qs2` in the session's working directory
   `seurat_object.qs2` exists — the main agent calls it to decide whether to
   delegate loading (`not_found`) or start analysis directly (`found`).
 
+See [docs/design/data-object-lifecycle.md](docs/design/data-object-lifecycle.md)
+for the full stage-by-stage lifecycle, the daemon contract, and the conformance audit.
+
 ---
 
 ## Agent / subagent design
