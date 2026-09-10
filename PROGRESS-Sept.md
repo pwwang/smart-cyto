@@ -425,3 +425,34 @@ and the silent gene drop: a wrong parameter name/value yields a wrong result ins
 error. Proposed guard — validate `params` keys against the catalog's documented argument
 list for `call_seurat_function` / `call_scplotter_function`, and fail with the documented
 list (plus the closest match) instead of forwarding unknown keys to R.
+
+## Documented-argument guard for the R-forwarding tools (Sep 9, 2026)
+
+E2E run 2 exposed the class: `scplotter::CellDimPlot(group.by = "celltype")` — R's `...`
+swallows the unknown key, so the plot silently grouped by cluster identity while the tool
+returned `success`. Same shape as the G11 (`r:`) and gene-drop findings: a wrong parameter
+name yields a wrong result instead of an error.
+
+- New `agent/src/mcp_server/param_guard.py` reads each function's `.md` doc (three shapes
+  detected per doc, not assumed: R man page, markdown table, bullet list), normalizes
+  separators (`.`/`-`/`_` equivalent) and classifies every supplied key:
+  - a documented argument spelled differently — or a fuzzy near-miss (≥ 0.75) — is an
+    **error**, naming the documented spelling, the documented argument list and
+    `run_r_code` as the escape hatch for genuinely undocumented arguments;
+  - an undocumented key with no near match is a **warning** (forwarded to R as-is, may be
+    silently ignored) and the call still runs, so legitimate `...` passthroughs (plotthis'
+    `label`, `width`, …) keep working;
+  - rejections happen before R is touched and report `guard: "unknown_argument"` — the
+    shape `run_r_code` already uses.
+- Wired into `call_seurat_function`, `call_scplotter_function` and `run_seurat_prep`.
+- Coverage measured, not assumed: all 46 docs parse (seurat: 39 man-page + 1 table +
+  1 bullet; scplotter: 6 man-page + 1) — `RunUMAP` 39 args, `FindMarkers` 32,
+  `CellDimPlot` 9, `SeuratPrep` 4. No doc needed an exception beyond `SeuratPrep`, which
+  genuinely documents four knobs.
+- Tests: 12 new (coverage, must-have arguments, typo/near-miss/unknown cases, tool-level
+  rejections that assert the daemon is never called, and a live toy-object run that still
+  plots). Suite **72 passed** (60 + 12) in 348 s, 0 daemons left behind.
+
+Known ceiling: a doc's `...` extras are not enumerable, so legitimate passthrough arguments
+warn on every call (e.g. `label`, `width` on `CellDimPlot`) — noisy but honest; the
+alternative is silence.

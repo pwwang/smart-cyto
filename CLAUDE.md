@@ -459,6 +459,35 @@ Guards, all best-effort — this is a **guard, not a sandbox**, so
 - An audit line per attempt (outcome + snippet truncated to 200 chars) in
   the daemon log (`seurat_analysis.log`, next to the tag's SQLite DB).
 
+### Parameter guard (`agent/src/mcp_server/param_guard.py`)
+
+The same failure class from the other side: a wrong **argument name** is
+swallowed by R's `...` and the call returns `success` with a result that
+silently ignored it — `scplotter::CellDimPlot(group.by = "celltype")` plotted
+cluster identity under a "cell types" title, and an invalid column name there
+raised nothing. Before dispatching, `call_seurat_function` and
+`call_scplotter_function` (catalog `seurat` / `scplotter`) and
+`run_seurat_prep` (`SeuratPrep`) check the caller's keys against the
+function's own `.md` doc:
+
+- a key that normalizes (`.`/`-`/`_` are equivalent) to a documented argument
+  spelled differently — `group.by` vs `group_by` — is an **error** naming the
+  documented spelling, as is a `difflib` near-miss (cutoff 0.75, e.g.
+  `n_pcs` → `npcs`);
+- anything else undocumented is a **warning** only (it may be a legitimate
+  `...` passthrough), so the call still runs and the response carries
+  `warnings`;
+- an error is returned in the `run_r_code` rejection shape
+  (`{"status": "error", "guard": "unknown_argument", ...}`) with the sorted
+  documented list, and R is never called.
+
+Note the check is per catalog, not global: `group.by` is correct for
+`FindAllMarkers` (Seurat documents it) and wrong for `CellDimPlot`. The
+argument list is read from the doc's `Arguments` section, which comes in
+three shapes (man-page, markdown table, bullet list) — the parser detects
+which one a doc uses, and an unreadable/missing doc yields an empty set
+(the guard then stays silent rather than inventing an error).
+
 ### The `r:` argument form
 
 A string argument starting with `r:` is evaluated as R code in `.GlobalEnv`

@@ -752,6 +752,15 @@ before going to downstream analysis."*
 which makes the "PCA only" half of C10 and the main agent's manual `RunUMAP` unnecessary.
 `run_umap = false` skips it for a caller that wants to compute a non-default embedding itself.
 
+**Silent parameters, guarded (added after the above).** A wrong argument name is the same class of
+failure as the `r:` prefix (G11) and the silent gene drop: R's `...` accepts it, the call reports
+`success`, and the result quietly ignored the choice — `scplotter::CellDimPlot(group.by = ...)`
+grouped by cluster identity under a "cell types" title. `param_guard.py` now checks
+`call_seurat_function` / `call_scplotter_function` / `run_seurat_prep` params against the function's
+own `.md` argument list before dispatching: a separator-spelling mismatch (`group.by`/`group_by`) or
+a `difflib` near-miss is rejected with the documented spelling and R is never called; a name that is
+documented in neither is only warned about, since it may be a real `...` passthrough.
+
 ---
 
 ## Could not verify

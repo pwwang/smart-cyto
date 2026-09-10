@@ -109,9 +109,10 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 60 pytest tests across seven files (R-daemon IPC, the discovery
+The agent has 72 pytest tests across eight files (R-daemon IPC, the discovery
 merge, autosave/stage, the `run_r_code` guards, the missing-feature warnings,
-cell-type annotation and the prep pipeline's UMAP step). From `agent/`:
+cell-type annotation, the prep pipeline's UMAP step and the
+documented-argument guard). From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v

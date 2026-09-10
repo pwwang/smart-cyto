@@ -15,6 +15,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
     call_rfunction, workdir,
@@ -336,6 +337,14 @@ async def call_seurat_function(
             "content": "`params` must be a JSON object (dictionary).",
         }
 
+    # R's `...` swallows a misspelled argument silently (Seurat's `group.by`
+    # for scplotter's `group_by` produced a wrong plot and a `success`), so
+    # check the caller's keys against the function's documented arguments.
+    # Before the injection below: `object`/`x` are the tool's own additions.
+    rejection, guard_warnings = check_or_reject("seurat", function_name, r_args)
+    if rejection:
+        return rejection
+
     # Auto-inject the Seurat object (unless the caller explicitly passes object or x)
     if "object" not in r_args and "x" not in r_args:
         r_args["object"] = "r:seurat_obj"
@@ -407,6 +416,11 @@ async def call_seurat_function(
             "content": result,
             "object_modified": False,
         }
+
+    # Undocumented arguments went to R as-is and may have been ignored —
+    # report which, without failing a call that did run.
+    if guard_warnings:
+        response["warnings"] = guard_warnings
 
     # The call succeeded — only add to it, never fail it (the object may not
     # even be loaded, in which case the helper returns nothing).
@@ -823,6 +837,13 @@ async def call_scplotter_function(
             "content": "`params` must be a JSON object (dictionary).",
         }
 
+    # scplotter's argument names are not Seurat's (`group_by`, not
+    # `group.by`) and R's `...` swallows the difference silently — reject a
+    # name the function's doc does not document before anything is enqueued.
+    rejection, guard_warnings = check_or_reject("scplotter", function_name, r_args)
+    if rejection:
+        return rejection
+
     # Auto-inject the Seurat object (unless the caller explicitly passes object or x)
     if "object" not in r_args and "x" not in r_args:
         r_args["object"] = "r:seurat_obj"
@@ -878,27 +899,33 @@ async def call_scplotter_function(
     # A scplotter function that returned a Seurat object modified it — the
     # daemon autosaved it (see call_seurat_function).
     if isinstance(result, dict) and result.get("modified"):
-        return {
+        response = {
             "status": "success",
             "content": result,
             "object_modified": True,
             "persisted": bool(result.get("persisted")),
             "note": result.get("message", ""),
         }
-
     # Plot results come back as plot:// paths — convert to /resource/ URLs
-    if isinstance(result, str) and result.startswith("plot://"):
-        return {
+    elif isinstance(result, str) and result.startswith("plot://"):
+        response = {
             "status": "success",
             "content": _resource_url(result),
             "object_modified": False,
         }
+    else:
+        response = {
+            "status": "success",
+            "content": result,
+            "object_modified": False,
+        }
 
-    return {
-        "status": "success",
-        "content": result,
-        "object_modified": False,
-    }
+    # Undocumented arguments went to R as-is and may have been ignored —
+    # report which, without failing a call that did run.
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+
+    return response
 
 
 if __name__ == "__main__":
