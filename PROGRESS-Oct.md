@@ -40,3 +40,29 @@ route table.
 Docs: new `docs/design/artifact-panel.md`, a README feature bullet, and CLAUDE.md (test
 counts, the three-column call-stack tree, the new API route row, an artifact-proxy
 section).
+
+## Transcript tool blocks restyled as a rail
+
+**Request:** change the session-message styling, "especially the blocks (e.g. tool call, subagent spawn)", borrowing
+the Hermes desktop's look. Three stances were sketched (bare / carded / rail); the owner picked **the rail, with
+squarer corners**.
+
+- `src/components/tool-rendering.tsx` — the transcript's default tool renderer, registered via
+  `useDefaultRenderTool` in `use-generative-ui-examples.tsx` — is now a rail: one compact row per call, with a
+  hairline rail, a status dot, a monospace tool name, a dim one-line summary and a chevron.
+- States: running (amber, pulsing, auto-expanded), done (emerald, collapsed onto the result's first line), failed
+  (rose, **always expanded** — an error must not need a click).
+- Subagent spawns branch off the rail with an indented dashed group and a `subagent` chip; the `name (subagent_type)`
+  label and the `anchorId` the SubAgentMonitor scrolls to are preserved.
+- `--radius-block: 0.125rem` added to both themes and applied to every chip/detail surface in these blocks —
+  deliberately much squarer than the app's `--radius: 0.75rem`, borrowing Hermes' ~2px geometry. Retunable in one
+  place.
+- **Two things were left out rather than faked**, because CopilotKit v2's render props (verified in its typings)
+  are `{ parameters, status: "inProgress" | "executing" | "complete", result? }`: there is **no elapsed time** to
+  show (no timestamp exists), and **no failure status** (an errored call arrives as `complete`), so a failed row is
+  recognised only from the documented error payload shape every MCP tool here returns. Both are recorded in
+  `docs/design/message-blocks.md` so a later reader doesn't "fix" them into heuristics.
+- Tests: 14 new, real total **61 passed across 8 files**; `npm run build` clean; verified live in the running app —
+  the transcript renders as compact rows with colored dots, `subagent` chips on both subagent calls, and chevrons.
+
+Known: the dense row truncates long summaries aggressively; density is one value to tune if it reads too tight.
