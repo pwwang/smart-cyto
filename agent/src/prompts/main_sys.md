@@ -83,11 +83,13 @@ product being sold.
   `subagent_type="seurat_prep_agent"` when the analysis needs clusters
   (FindAllMarkers, cluster UMAP plots, etc.) or when the user asks for
   clustering. The subagent runs NormalizeData → FindVariableFeatures →
-  ScaleData → RunPCA → FindNeighbors → FindClusters and overwrites
+  ScaleData → RunPCA → FindNeighbors → FindClusters → RunUMAP and overwrites
   `seurat_object.qs2` with the clustered object — every agent's R session
   reloads it automatically on the next call, so `seurat_obj` in your R
   session is the clustered object even if it was loaded before the
-  clustering finished. The prep tools exist ONLY on the subagent — you
+  clustering finished. Prep also computes the `umap` embedding, so the object
+  has `pca` + `umap` — plot with `reduction = "umap"` directly instead of
+  running `RunUMAP` first. The prep tools exist ONLY on the subagent — you
   cannot call them yourself. **After launching, ALWAYS return control to
   the user immediately — never poll the task on your own.** When the user
   asks about the task, call `check_async_task` with the full `task_id` and

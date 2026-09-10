@@ -4,7 +4,7 @@ MCP server for the seurat_prep_agent async subagent.
 Provides four tools:
 - ``get_seurat_prep_args`` — run_seurat_prep parameter documentation
 - ``run_seurat_prep`` — unsupervised clustering (NormalizeData → … →
-  FindClusters) on the session's Seurat object
+  FindClusters → RunUMAP) on the session's Seurat object
 - ``get_cluster_markers`` — each cluster's positive markers, plus a
   ready-to-answer prompt for the calling agent's own LLM
 - ``set_cell_types`` — write the agent's cluster → cell-type mapping into the
@@ -103,9 +103,10 @@ async def run_seurat_prep(
 
     Runs the standard clustering workflow (NormalizeData →
     FindVariableFeatures → ScaleData → RunPCA → FindNeighbors →
-    FindClusters, one pass per resolution) on the session's Seurat object,
-    then overwrites ``seurat_object.qs2`` with the clustered object so every
-    agent's R session reloads it automatically.
+    FindClusters, one pass per resolution → RunUMAP) on the session's Seurat
+    object, then overwrites ``seurat_object.qs2`` with the clustered object so
+    every agent's R session reloads it automatically. The object carries the
+    ``umap`` reduction afterwards, ready for plotting.
 
     **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
     of available parameters. Requires a persisted Seurat object — delegate

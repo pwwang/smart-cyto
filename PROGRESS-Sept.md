@@ -375,3 +375,28 @@ prepare/cluster → **annotation** → UMAP by cell type. All five driver messag
 produces no UMAP — the main agent had to run `RunUMAP` afterwards. The design says preparation
 should make the object ready for exploration (e.g. dimension reduction), so `run_seurat_prep`
 should end with `RunUMAP` (or the prep toolset should expose it).
+
+## Prep now produces the UMAP embedding (Sep 9, 2026)
+
+Fixes the gap the 12-sample run exposed: `run_seurat_prep` stopped at `FindClusters`,
+so the object carried no embedding and the main agent had to run `RunUMAP` itself
+before it could plot.
+
+- `prep.R` — `RunUMAP(dims = 1:npcs)` after the clustering loop (once per prep, on the
+  final assignments), behind a new `run_umap = TRUE` argument. Seurat's defaults for
+  `n_neighbors`/`min_dist`; anything else is re-run through `call_seurat_function`. The
+  per-resolution return shape is unchanged.
+- `SeuratPrep.md` (what `get_seurat_prep_args` returns) documents the new step, the
+  `run_umap` row and the reduction in its Returns section.
+- New `test_seurat_prep.py` (6 tests): the sidecar `reductions` and the **persisted**
+  object both carry `umap` (`Embeddings` 60×2), `run_umap = false` skips it, and the
+  summary keys stay `{n_clusters, cells_per_cluster}`.
+- Prompts — prep advertises the `umap` reduction and says no separate embedding step is
+  needed; the main agent plots with `reduction = "umap"` instead of running `RunUMAP`
+  first. The module docstrings in `mcp_server/seurat_prep.py` and
+  `subagents/seurat_prep.py` no longer describe the pipeline as ending at `FindClusters`.
+- Suite **60 passed** (54 + 6) in 333 s, 0 daemons left behind; live toy-object demo:
+  `Reductions(obj)` → `['pca','umap']` with defaults, `['pca']` with `run_umap = FALSE`.
+
+Known semantics: `run_umap = FALSE` skips *computing* an embedding — it does not remove
+one the object already carries (the daemon reloads the persisted object).

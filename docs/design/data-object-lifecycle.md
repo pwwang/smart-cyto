@@ -746,6 +746,12 @@ before going to downstream analysis."*
   against the object's real levels and rejects empty names; nothing stops a syntactically valid but
   biologically wrong name.
 
+**Prep now produces the embedding (added after the above).** `smartcyto_seurat_prep` ends with
+`RunUMAP(dims = 1:npcs)` (`prep.R`), so a prepared — and therefore annotated — object carries the
+`umap` reduction alongside `pca`: plotting with `reduction = "umap"` needs no extra embedding step,
+which makes the "PCA only" half of C10 and the main agent's manual `RunUMAP` unnecessary.
+`run_umap = false` skips it for a caller that wants to compute a non-default embedding itself.
+
 ---
 
 ## Could not verify

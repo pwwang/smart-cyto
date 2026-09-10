@@ -28,11 +28,12 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (54 pytest tests across six
-files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code` guards,
-missing-feature warnings, and cell-type annotation (prompt builder, assignment
-validation, markers → cell types round trip); run with `SC_TESTING=true` from
-`agent/`; skipped when `Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
+Agent tests live in `agent/src/mcp_server/tests/` (60 pytest tests across
+seven files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
+guards, missing-feature warnings, cell-type annotation (prompt builder,
+assignment validation, markers → cell types round trip), and the prep
+pipeline's UMAP step; run with `SC_TESTING=true` from `agent/`; skipped when
+`Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
 No linting is configured.
 
 ## Architecture
@@ -539,7 +540,8 @@ This pattern is specifically designed for **long-running tasks**:
 - Runs **unsupervised clustering** on the persisted Seurat object:
   `get_seurat_prep_args` → `run_seurat_prep` (NormalizeData →
   FindVariableFeatures → ScaleData → RunPCA → FindNeighbors → FindClusters,
-  one pass per resolution)
+  one pass per resolution → RunUMAP, dims 1:npcs, skippable with
+  `run_umap = false`), so the prepared object carries `pca` + `umap`
 - Its tools live **only** on the `seurat_prep` MCP server, so the main agent
   must delegate via `start_async_task(subagent_type="seurat_prep_agent")`
 - Uses the same `seurat_analysis` R daemon as everything else; errors cleanly

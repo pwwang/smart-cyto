@@ -3,8 +3,8 @@ Async subagent for unsupervised clustering (Seurat object prep).
 
 Provides two tools:
 - ``get_seurat_prep_args`` — run_seurat_prep parameter documentation
-- ``run_seurat_prep`` — NormalizeData → … → FindClusters, then overwrite
-  the common seurat_object.qs2 with the clustered object
+- ``run_seurat_prep`` — NormalizeData → … → FindClusters → RunUMAP, then
+  overwrite the common seurat_object.qs2 with the clustered object
 """
 from __future__ import annotations
 
