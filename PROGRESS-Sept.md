@@ -400,3 +400,28 @@ before it could plot.
 
 Known semantics: `run_umap = FALSE` skips *computing* an embedding — it does not remove
 one the object already carries (the daemon reloads the persisted object).
+
+## E2E run 2 (post-UMAP-fix) + a new silent-parameter finding (Sep 9, 2026)
+
+Re-ran the same five-message flow on a fresh thread (`01a08b7b-ffd1-7ed3-b3e1-14702d4d9726`,
+~9 min, all messages `success`) to verify the prep/UMAP fix. Both expected changes showed up:
+
+- the prep subagent's own report lists the new step — `NormalizeData → FindVariableFeatures
+  → ScaleData → RunPCA → FindNeighbors(dims = 1:30) → FindClusters → RunUMAP(dims = 1:30)`,
+  `run_umap = true` — so the documented args and the pipeline agree;
+- the main agent made **zero** `RunUMAP` calls (run 1: one) and never reported that it could
+  not build a UMAP; it plotted straight from the `umap` reduction.
+
+Annotation re-verified on real data: 21 clusters (default resolution 0.5), 18,552 positive
+markers, **21/21 answered — none missing, none extra**, `celltype` read back from qs2 (20
+names), sidecar `has_celltype: true`. `reap-daemons.sh --all` freed 9.56 GB afterwards.
+
+**New finding (silent parameter acceptance).** The agent's plot call used Seurat's spelling
+`group.by`, but `scplotter::CellDimPlot`'s argument is `group_by`. R's `...` swallowed the
+unknown key, so the plot silently grouped by **cluster identity** while its title said
+"cell types" (21 legend entries = 21 clusters; run 1's call used `group_by` and showed the
+20 names). The tool returned `success` either way. Same failure class as G11 (`r:` prefix)
+and the silent gene drop: a wrong parameter name/value yields a wrong result instead of an
+error. Proposed guard — validate `params` keys against the catalog's documented argument
+list for `call_seurat_function` / `call_scplotter_function`, and fail with the documented
+list (plus the closest match) instead of forwarding unknown keys to R.
