@@ -37,7 +37,7 @@ smartcyto_seurat_prep <- function(
   # Keep the clustered object as the session's in-memory object and
   # overwrite the common qs2 file (updates .smartcyto_seurat_loaded_at).
   assign("seurat_obj", object, envir = .GlobalEnv)
-  smartcyto_save_seurat(qs2_file)
+  smartcyto_save_seurat(qs2_file, stage = "prepared")
 
   cluster_summary
 }

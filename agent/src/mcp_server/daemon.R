@@ -183,14 +183,19 @@ while (TRUE) {
             "SELECT id, function, args FROM calls WHERE status = 'pending' ORDER BY id LIMIT 1"
         )
         if (nrow(row) > 0L) {
-            call_id <- row$id[[1L]]
-            fn_name <- row[["function"]][[1L]]
-            fn_args <- row[["args"]][[1L]]
-            dbExecute(conn,
-                "UPDATE calls SET status = 'running', started_at = datetime('now') WHERE id = ?",
-                list(call_id)
+            # Status-guarded claim: a call cancelled by the Python side while
+            # it was still queued (timed out before we got to it) must NOT
+            # run. Only claim the row when this update actually flips it.
+            affected <- dbExecute(conn,
+                "UPDATE calls SET status = 'running', started_at = datetime('now') WHERE id = ? AND status = 'pending'",
+                list(row$id[[1L]])
             )
-            claimed <- TRUE
+            if (affected == 1L) {
+                call_id <- row$id[[1L]]
+                fn_name <- row[["function"]][[1L]]
+                fn_args <- row[["args"]][[1L]]
+                claimed <- TRUE
+            }
         }
         dbExecute(conn, "COMMIT")
     }, error = function(e) {
@@ -278,15 +283,32 @@ while (TRUE) {
 
                 # Seurat objects can't be serialized — store in .GlobalEnv
                 # so subsequent calls can reference it via the r: protocol,
-                # and return a JSON-serializable status instead.
+                # and return a JSON-serializable status instead. The call
+                # modified the object, so autosave it to the session's qs2
+                # file when the setup registered one (seurat_persist.R's
+                # smartcyto_register_qs2). A failed autosave never fails the
+                # call — it is reported in the result instead.
                 if (inherits(result, "Seurat")) {
                     .GlobalEnv$seurat_obj <- result
                     result <- list(
                         ok = TRUE,
                         message = paste0(fn_name, ": Seurat object updated (",
                                          ncol(result), " cells x ",
-                                         nrow(result), " features)")
+                                         nrow(result), " features)"),
+                        modified = TRUE,
+                        persisted = FALSE
                     )
+                    if (exists("smartcyto_autosave", mode = "function")) {
+                        saved <- smartcyto_autosave()
+                        if (isTRUE(saved$ok)) {
+                            result$persisted <- TRUE
+                            result$message <- paste0(
+                                result$message, "; ", saved$message
+                            )
+                        } else {
+                            result$persist_error <- saved$message
+                        }
+                    }
                 }
 
                 # Serialize to JSON.  NULL needs special handling because

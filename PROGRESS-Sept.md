@@ -202,3 +202,41 @@ options in §2.3 + "Open gaps" of the design document.
 
 Owner note: the design owner continues this project with Hermes Agent from
 2026-09 onward; the gap fixes are recorded in the section that follows.
+
+## Gap fixes from the design audit (Sep 9, 2026)
+
+All eight gaps recorded above were addressed in one pass (13 files, +571/−55,
+5 new tests; suite **13 passed in 124.6 s**, R parse checks green):
+
+- **G1 (a modification never reached disk)** — every modifying call now
+  autosaves. The daemon's Seurat-capture branch calls `smartcyto_autosave()`,
+  which saves to the session's `seurat_object.qs2` inside `tryCatch` and
+  reports `object_modified` / `persisted` (+ `persist_error`) on the tool
+  result. The capture signal doubles as the read-only/mutating classifier
+  (G7), so no catalog change was needed.
+- **G8 (no stage marker)** — each save writes a `seurat_object.json` sidecar
+  (`stage` = loaded|prepared|modified, `saved_at`, `n_cells`, `n_features`,
+  `reductions`, `has_clusters`, `size_bytes`); `get_seurat_object_status`
+  reports the stage and keeps its previous message when the sidecar is absent.
+- **G3 (timed-out calls still executed)** — a call still `pending` at its
+  deadline is marked `cancelled` and the daemon's claim is status-guarded, so
+  it never executes; a call already `running` is reported as still completing
+  in the background.
+- **G4 (re-discovery discarded metadata)** — a re-scan is merged onto the
+  existing `samples.tsv` by `Sample` (scan columns win, `Group`/clinical
+  columns preserved, new samples appended) and the response reports
+  `preserved_columns` / `added_samples` / `dropped_samples`.
+- **G5 (QC grouping mismatch)** — one resolved `group_by` now drives the
+  summary table, the violin plots and the HTML header.
+- **G6 (silent persist failure)** — the qs2 save is retried once and always
+  reports `persisted`; a failure is a `WARNING:` note the QC subagent is
+  instructed to relay, and prep's "no qs2" error names the likely cause.
+- **G2 (exploration blocked behind prep)** — messaging only: a timeout now
+  names the call holding the R session, and the prompt tells the agent that a
+  queued request is not an analysis failure. Splitting the daemon tags remains
+  an owner decision.
+
+Caveats to watch: autosave serializes the whole object synchronously inside
+each modifying call (cost unmeasured on large datasets), and samples a re-scan
+no longer finds are retained in the table while being reported as
+`dropped_samples`.

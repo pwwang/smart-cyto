@@ -112,6 +112,66 @@ async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
     return True
 
 
+async def _oldest_active_call(
+    conn: aiosqlite.Connection, exclude_id: int
+) -> tuple | None:
+    """Return (id, function, status, started_at) of the call occupying the daemon."""
+    cursor = await conn.execute(
+        "SELECT id, function, status, started_at FROM calls"
+        " WHERE status IN ('pending', 'running') AND id != ?"
+        " ORDER BY id LIMIT 1",
+        (exclude_id,),
+    )
+    return await cursor.fetchone()
+
+
+async def _timeout_message(
+    conn: aiosqlite.Connection,
+    call_id: int,
+    rfunction: str,
+    timeout: float,
+) -> str:
+    """Cancel a timed-out call if it has not started, and build the error message.
+
+    A call still ``pending`` at the deadline is flipped to ``cancelled`` so the
+    daemon (whose claim is status-guarded) never executes it. A call the daemon
+    has already claimed must be left alone — it is mid-execution and will
+    finish in the background. The message names the call still occupying the
+    R session, so a timeout spent waiting in the queue is not mistaken for a
+    failure of the analysis itself.
+    """
+    cursor = await conn.execute(
+        "UPDATE calls SET status = 'cancelled',"
+        " finished_at = datetime('now'), error = ?"
+        " WHERE id = ? AND status = 'pending'",
+        (f"Timed out after {timeout:.0f}s while still queued", call_id),
+    )
+    cancelled = cursor.rowcount == 1
+    await conn.commit()
+
+    busy = await _oldest_active_call(conn, call_id)
+    busy_msg = ""
+    if busy is not None:
+        busy_id, busy_fn, busy_status, busy_started = busy
+        since = (busy_started or "unknown").split(" ")[-1]
+        busy_msg = (
+            f" — the R session is busy with call #{busy_id}"
+            f" ({busy_fn}, {busy_status} since {since})"
+        )
+
+    if cancelled:
+        outcome = "The call was cancelled while still queued and will not run."
+    else:
+        outcome = (
+            "The call had already started, so it is still running and will"
+            " complete in the background (its result is discarded)."
+        )
+    return (
+        f"R call '{rfunction}' (id={call_id}) timed out after {timeout:.0f}s"
+        f"{busy_msg}. {outcome}"
+    )
+
+
 async def _launch_daemon(
     db_path: str,
     rscript: str = "Rscript",
@@ -171,6 +231,10 @@ async def call_rfunction(
             If the R function raises an error.
         TimeoutError
             If the call does not complete within *_timeout* seconds (default 5 min).
+            A call still ``pending`` when the deadline passes is marked
+            ``cancelled`` and will never run; a call the daemon had already
+            claimed keeps running and completes in the background. The error
+            message says which of the two applies.
     """
     wdir = await workdir(session_id)
     db_path = str(wdir / f"{tag}.db")
@@ -217,8 +281,7 @@ async def call_rfunction(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"R call '{rfunction}' (id={call_id}) timed out "
-                    f"after {_timeout:.0f}s"
+                    await _timeout_message(conn, call_id, rfunction, _timeout)
                 )
 
             cursor = await conn.execute(

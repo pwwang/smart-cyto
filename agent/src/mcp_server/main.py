@@ -177,14 +177,21 @@ def get_seurat_function_args(func: str) -> str:
 async def get_seurat_object_status(session_id: str = "") -> dict:
     """Check whether a prepared Seurat object (``seurat_object.qs2``) exists for this session.
 
-    The Seurat object produced by ``load_seurat`` (via the ``seurat_qc_agent``)
-    and overwritten by ``run_seurat_prep`` (via the ``seurat_prep_agent``) is
-    persisted to ``seurat_object.qs2`` in the session's working directory.
+    The Seurat object produced by ``load_seurat`` (via the ``seurat_qc_agent``),
+    overwritten by ``run_seurat_prep`` (via the ``seurat_prep_agent``) and
+    re-saved by every modifying call is persisted to ``seurat_object.qs2`` in
+    the session's working directory, alongside a ``seurat_object.json``
+    sidecar written at save time.
     Call this BEFORE deciding how to get the Seurat object:
 
-    - ``found`` — the object is already prepared and persisted; analysis can
-      start directly (``call_seurat_function`` / ``call_scplotter_function``
-      reload it from the file automatically). Do NOT delegate loading again.
+    - ``found`` — a persisted object exists; analysis can start directly
+      (``call_seurat_function`` / ``call_scplotter_function`` reload it from
+      the file automatically). Do NOT delegate loading again. The content
+      also carries the ``stage`` recorded at save time (``loaded`` after
+      ``load_seurat``, ``prepared`` after ``run_seurat_prep``, ``modified``
+      after a modifying analysis call) together with ``has_clusters`` and
+      ``reductions``; when the sidecar is missing or unreadable the stage is
+      reported as ``unknown``.
     - ``not_found`` — no persisted object yet; delegate loading + QC to the
       ``seurat_qc_agent`` first.
 
@@ -192,7 +199,8 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         session_id: Session ID provided in your task description.
 
     Returns:
-        Dict with status and content keys.
+        Dict with status and content keys. On ``found``, also ``stage``,
+        ``saved_at``, ``has_clusters`` and ``reductions``.
     """
     if not session_id:
         return {
@@ -212,13 +220,41 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
             ),
         }
     stat = qs2_file.stat()
+
+    # The sidecar written by smartcyto_save_seurat records what the object
+    # contains; without it (older session, or an unreadable file) the stage
+    # is simply unknown — the found/not_found behaviour is unchanged.
+    sidecar = qs2_file.with_suffix(".json")
+    stage, saved_at, has_clusters, reductions = "unknown", "", None, []
+    try:
+        meta = json.loads(sidecar.read_text())
+        stage = meta.get("stage", "unknown")
+        saved_at = meta.get("saved_at", "")
+        has_clusters = meta.get("has_clusters")
+        reductions = meta.get("reductions", [])
+    except Exception:
+        pass
+
+    # No sidecar ⇒ keep today's message exactly; the stage is simply unknown.
+    stage_msg = ""
+    if stage != "unknown":
+        stage_msg = f" Stage: {stage} (clusters: {'yes' if has_clusters else 'no'}"
+        if reductions:
+            stage_msg += f", reductions: {', '.join(reductions)}"
+        stage_msg += ")."
+
     return {
         "status": "found",
         "content": (
             f"seurat_object.qs2 exists ({stat.st_size / 1e6:.1f} MB, updated "
-            f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()}). "
+            f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()})."
+            f"{stage_msg} "
             "The Seurat object is prepared — analysis can start directly."
         ),
+        "stage": stage,
+        "saved_at": saved_at,
+        "has_clusters": has_clusters,
+        "reductions": reductions,
     }
 
 
@@ -290,6 +326,7 @@ async def call_seurat_function(
     setup = (
         f"library(Seurat)\n"
         f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 
@@ -322,9 +359,22 @@ async def call_seurat_function(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    # A modifying function (one whose R call returned a Seurat object) is
+    # autosaved to qs2 by the daemon — report that so the agent knows the
+    # object is durable. Read-only results keep their original shape.
+    if isinstance(result, dict) and result.get("modified"):
+        return {
+            "status": "success",
+            "content": result,
+            "object_modified": True,
+            "persisted": bool(result.get("persisted")),
+            "note": result.get("message", ""),
+        }
+
     return {
         "status": "success",
         "content": result,
+        "object_modified": False,
     }
 
 
@@ -462,6 +512,7 @@ async def call_scplotter_function(
     setup = (
         f"library(scplotter)\n"
         f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 
@@ -494,16 +545,29 @@ async def call_scplotter_function(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    # A scplotter function that returned a Seurat object modified it — the
+    # daemon autosaved it (see call_seurat_function).
+    if isinstance(result, dict) and result.get("modified"):
+        return {
+            "status": "success",
+            "content": result,
+            "object_modified": True,
+            "persisted": bool(result.get("persisted")),
+            "note": result.get("message", ""),
+        }
+
     # Plot results come back as plot:// paths — convert to /resource/ URLs
     if isinstance(result, str) and result.startswith("plot://"):
         return {
             "status": "success",
             "content": "/resource/" + result.removeprefix("plot://").lstrip("/"),
+            "object_modified": False,
         }
 
     return {
         "status": "success",
         "content": result,
+        "object_modified": False,
     }
 
 

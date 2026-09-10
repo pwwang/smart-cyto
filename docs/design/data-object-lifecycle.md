@@ -1,7 +1,9 @@
 # Session data-object lifecycle
 
 Status: design description + conformance audit against HEAD `d340dfe` (branch `copilotkit`),
-2026-09-09.
+2026-09-09. **Updated 2026-09-09**: fixes were applied for G1, G3–G8 (G2 messaging only); each
+affected gap carries its own dated `Fixes applied` block below, and this document's original
+audit text is preserved verbatim. G2's tag architecture remains an owner decision.
 
 Scope: this document describes the **design** of the session data object as stated by the
 project owner, then audits the code against it. It does not propose code changes; remedies
@@ -340,6 +342,21 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
      (`daemon.R:92-95`) when it was modified — bounded cost, but only covers the idle-exit
      path, not a crash, and adds a potentially slow write to shutdown.
 
+> **Fixes applied (2026-09-09).** Options 1 and 3 combined, without the extra round trip: the
+> daemon itself saves. `seurat_persist.R` gained `smartcyto_register_qs2(qs2_file)` (assigns
+> `.smartcyto_qs2_file`; autosave on) and `smartcyto_autosave()`, which saves `seurat_obj` to
+> that file inside `tryCatch` and returns an invisible `list(ok, message)` — never raising. The
+> daemon's Seurat-capture branch (`daemon.R`) calls it after assigning, and returns
+> `list(ok, message, modified = TRUE, persisted = TRUE/FALSE[, persist_error])`; non-Seurat
+> results keep their previous shape. Every `seurat_analysis` setup (both main-agent tools,
+> plus `load_seurat`, `run_qc_report`, `run_seurat_prep`) now runs
+> `smartcyto_register_qs2('<qs2_file>')`, so the file is known to whichever daemon handles the
+> call. `call_seurat_function` / `call_scplotter_function` surface this as
+> `object_modified: true` + `persisted` + `note` (read-only results get
+> `object_modified: false`), and `main_sys.md` states that modifying calls are persisted
+> automatically. This is G7's option 3 — the classification is the daemon's Seurat-capture
+> signal, so the catalogs were not touched.
+
 ### G2 — Exploration is blocked behind prep, not concurrent with it
 
 - **Mechanism.** `run_seurat_prep` (tag `seurat_analysis`, `_timeout=1800`,
@@ -360,6 +377,15 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
   3. Have the queue surface position/ETA in the tool result and let the agent tell the user the
      request is queued rather than failed.
 
+> **Fixes applied (2026-09-09) — partially addressed (messaging only); the tag architecture is
+> left to the owner.** Option 2's "busy message", not its deadline extension: on timeout,
+> `call_rfunction` now looks up the oldest `pending`/`running` call on the tag and appends it,
+> e.g. `timed out after 600s — the R session is busy with call #12 (run_seurat_prep, running
+> since 20:31:02)`. `main_sys.md` gained two lines telling the agent that analysis calls share
+> one R session and are serialized, that a request may be queued behind a background prep/QC
+> and can time out, and to report that honestly instead of as an analysis failure. Option 1
+> (splitting the tags) was explicitly **not** taken — it is an owner decision.
+
 ### G3 — Timed-out calls still execute later
 
 - **Mechanism.** On timeout, `call_rfunction` raises without updating the `calls` row
@@ -377,6 +403,18 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
      must be left alone).
   3. Accept the execute-anyway behaviour but record it, and surface a `note` in the tool result
      that the call may still complete in the background.
+
+> **Fixes applied (2026-09-09).** Option 1, plus option 3's honesty for the case it cannot
+> cover. On timeout, `call_rfunction` runs
+> `UPDATE calls SET status='cancelled', finished_at=datetime('now'), error=? WHERE id=? AND
+> status='pending'` before raising; the daemon's claim is now status-guarded
+> (`UPDATE … WHERE id=? AND status='pending'`, executing only when exactly one row changed), so
+> a cancelled row is never executed. The raised message distinguishes the two outcomes: with
+> `rowcount == 1` the call "was cancelled while still queued and will not run"; otherwise it
+> "had already started, so it is still running and will complete in the background (its result
+> is discarded)". Covered by
+> `tests/test_utils.py::test_timed_out_call_is_cancelled_and_never_executed` (deterministic —
+> a blocker call holds the daemon so the second call is still `pending` at its deadline).
 
 ### G4 — Re-discovery discards attached metadata
 
@@ -396,6 +434,15 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
   3. Keep the overwrite but copy the previous file aside and tell the agent which columns were
      dropped, so it can re-apply them.
 
+> **Fixes applied (2026-09-09).** Option 1. `discover_dataset` now reads the session's
+> `samples.tsv` when it exists and merges the scan onto it by `Sample`
+> (`df.set_index("Sample").combine_first(existing.set_index("Sample"))`): the scan's own
+> columns (`RNAData`, `Format`) come from the new scan, every other column is preserved, new
+> samples are appended, and samples present before but absent now are reported rather than
+> silently removed. The response keeps its existing keys and adds `preserved_columns`,
+> `added_samples` and `dropped_samples` (plus a summary in `message`). Covered by
+> `tests/test_discover_dataset.py` (pure pandas, no R).
+
 ### G5 — QC report grouping is inconsistent between table and plots
 
 - **Mechanism.** `run_qc_report` accepts `group_by` (`seurat_qc.py:251-254`) and passes it to
@@ -410,6 +457,12 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
      `None`), so table and plots agree.
   2. Keep `Sample` in the table and relabel the header to state the table's actual grouping.
   3. Return both groupings explicitly as separate labelled sections.
+
+> **Fixes applied (2026-09-09).** Option 1. `run_qc_report` resolves
+> `group = group_by or "Sample"` once, before any call, and passes that single value to the
+> summary call (`seurat_qc.py`'s `args={"object": …, "group_by": group}`), to every violin
+> plot and to the HTML header — table, plots and header can no longer disagree. The docstring
+> says so explicitly.
 
 ### G6 — A failed persist is only a note
 
@@ -426,6 +479,15 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
   2. Leave the status as success but add an explicit "not persisted" field the prompt tells the
      agent to relay.
   3. Retry the save once before downgrading to a note.
+
+> **Fixes applied (2026-09-09).** Options 2 and 3 together, with option 1's message. The qs2
+> save is retried once; `load_seurat` always returns `persisted: true/false`; when `false` the
+> `note` starts with `WARNING: the Seurat object was NOT persisted …` and names the
+> consequence (lost when that R session exits; `seurat_prep_agent` will fail with
+> "No seurat_object.qs2 found") plus the remedy (re-run `load_seurat`). `run_seurat_prep`'s
+> no-qs2 error now points at a failed load-time persist as the likely cause, and
+> `seurat_qc_sys.md` instructs the subagent to relay `persisted: false` as a warning rather
+> than as success.
 
 ### G7 — No read-only/mutating distinction in the catalogs
 
@@ -445,6 +507,12 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
   3. Leave the catalog alone and classify at call time from the daemon's Seurat-capture signal
      (a function that returns a `Seurat` object is, by construction, the mutating set).
 
+> **Fixes applied (2026-09-09).** Option 3, shared with [G1](#g1-a-modification-never-reaches-disk).
+> The catalogs are untouched: a function whose R call returned a `Seurat` object *is* the
+> mutating set, and the daemon's existing capture branch reports it as `modified: TRUE` — the
+> signal that drives the autosave and the `object_modified` flag on the tool result. No
+> catalog field was added, so no read-only enforcement exists beyond this classification.
+
 ### G8 — No stage marker
 
 - **Mechanism.** `get_seurat_object_status` checks only `qs2_file.exists()` and reports
@@ -460,6 +528,18 @@ Beyond the two crux claims, the audit found the following (details in Open gaps)
      status tool.
   3. Record the stage in agent state at each subagent completion and read it from
      `agent.state` instead of from disk.
+
+> **Fixes applied (2026-09-09).** Options 1 and 2 combined. `smartcyto_save_seurat(qs2_file,
+> stage = "modified")` additionally writes a sidecar `sub("\\.qs2$", ".json", qs2_file)` —
+> i.e. `seurat_object.json` — containing `stage`, `saved_at` (ISO-8601 UTC), `n_cells`,
+> `n_features`, `reductions` (names of `object@reductions`), `has_clusters` (any
+> `seurat_clusters` / `RNA_snn_res*` metadata column) and `size_bytes`. The write is wrapped in
+> `tryCatch`, so it can never fail the save. Callers pass the stage: `load_seurat` →
+> `"loaded"`, `prep.R` → `"prepared"`, autosave → `"modified"`. `get_seurat_object_status`
+> reads the sidecar and additionally returns `stage`, `saved_at`, `has_clusters` and
+> `reductions`; with no readable sidecar it returns `stage: "unknown"` and keeps today's
+> found/not_found behaviour and message verbatim. Verified across all three stages with a real
+> `smartcyto_seurat_prep` run (see `Fixes log`, 2026-09-09).
 
 ---
 

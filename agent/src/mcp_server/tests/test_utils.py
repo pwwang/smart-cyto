@@ -199,6 +199,87 @@ async def test_timeout(session_id, test_tag):
 
 
 @pytest.mark.asyncio
+async def test_timed_out_call_is_cancelled_and_never_executed(session_id, test_tag):
+    """A call that times out while still queued is cancelled, not run later.
+
+    Regression (G3): the row used to stay 'pending', so the daemon executed
+    the call minutes after Python had already reported a timeout to the LLM.
+    Deterministic — call A blocks the single-claim daemon for longer than
+    call B's timeout, so B is guaranteed to still be pending at its deadline.
+    """
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": "blocker <- function() Sys.sleep(30)\n"
+                      "record <- function() { assign('ran_at', Sys.time(), .GlobalEnv); 1 }"},
+        tag=test_tag,
+        session_id=session_id,
+        _stop_after=_DAEMON_STOP_AFTER,
+    )
+
+    async def blocker():
+        return await call_rfunction(
+            rfunction="blocker",
+            args={},
+            tag=test_tag,
+            session_id=session_id,
+            _timeout=60,
+            _stop_after=_DAEMON_STOP_AFTER,
+        )
+
+    blocker_task = asyncio.create_task(blocker())
+    # Give the daemon time to claim the blocker before queueing B behind it.
+    await asyncio.sleep(2)
+
+    with pytest.raises(TimeoutError) as excinfo:
+        await call_rfunction(
+            rfunction="record",
+            args={},
+            tag=test_tag,
+            session_id=session_id,
+            _timeout=3,
+            _stop_after=_DAEMON_STOP_AFTER,
+        )
+    msg = str(excinfo.value)
+    assert "cancelled while still queued" in msg
+    assert "will not run" in msg
+    # The timeout names the call holding the R session (G2's messaging).
+    assert "blocker" in msg and "running since" in msg
+
+    # The blocker completes; the daemon then moves on. The cancelled call
+    # must never appear in the queue as work to do.
+    await blocker_task
+    await asyncio.sleep(1)
+
+    wdir = await workdir(session_id)
+    conn = await aiosqlite.connect(str(wdir / f"{test_tag}.db"))
+    cursor = await conn.execute(
+        "SELECT status FROM calls WHERE function = 'record'"
+    )
+    statuses = [r[0] for r in await cursor.fetchall()]
+    await conn.close()
+
+    assert statuses == ["cancelled"], f"unexpected statuses: {statuses}"
+    # And it was never executed: the daemon skipped the cancelled row. A
+    # fresh call proves the daemon is still alive, so the absence of a
+    # result is a skip and not a dead daemon.
+    result = await call_rfunction(
+        rfunction="record",
+        args={},
+        tag=test_tag,
+        session_id=session_id,
+        _timeout=30,
+        _stop_after=_DAEMON_STOP_AFTER,
+    )
+    assert result == 1
+    conn = await aiosqlite.connect(str(wdir / f"{test_tag}.db"))
+    cursor = await conn.execute(
+        "SELECT status FROM calls WHERE function = 'record' ORDER BY id"
+    )
+    assert [r[0] for r in await cursor.fetchall()] == ["cancelled", "done"]
+    await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_long_call_not_mistaken_for_dead_daemon(session_id, test_tag):
     """A call longer than the heartbeat-stale window completes normally.
 

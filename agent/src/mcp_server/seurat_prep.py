@@ -103,7 +103,10 @@ async def run_seurat_prep(
             "content": (
                 f"No seurat_object.qs2 found for session '{session_id}'. "
                 "Run the seurat_qc_agent (load_seurat) first — prep builds "
-                "on the QC'd, persisted Seurat object."
+                "on the QC'd, persisted Seurat object. If load_seurat "
+                "already ran successfully, its qs2 save failed (check the "
+                "loading task's note and `persisted` field) — re-run "
+                "load_seurat to retry the save."
             ),
         }
 
@@ -120,6 +123,7 @@ async def run_seurat_prep(
     setup = (
         f"source('{prep_r}')\n"
         f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 

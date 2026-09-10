@@ -237,6 +237,12 @@ via a pluggable registry:
 
 Each detector provides `can_handle(path)` and `extract_sample_name(path)`. Found
 datasets are written to a per-session `samples.tsv` file for downstream tools.
+When that file already exists, the scan is **merged onto it by `Sample`**
+instead of overwriting it: the scan's own columns (`RNAData`, `Format`) come
+from the new scan, columns attached since the last scan (`Group`, clinical
+columns from `edit_sampletable`) are preserved, new samples are appended, and
+the response reports `preserved_columns`, `added_samples` and
+`dropped_samples`.
 
 ### Resource serving (plot PNGs)
 
@@ -280,7 +286,7 @@ The Python side and R daemon communicate through a per-tag SQLite database
 (`{tag}.db`) in WAL mode, which supports concurrent readers and a single writer
 without corruption. The DB has two tables:
 
-- **`calls`**: Job queue — `id`, `function`, `args` (JSON), `status` (pending/running/done/error), timestamps, `error`, `result`
+- **`calls`**: Job queue — `id`, `function`, `args` (JSON), `status` (pending/running/done/error/cancelled), timestamps, `error`, `result`
 - **`daemon_state`**: Key-value store for `pid` and `heartbeat` (epoch timestamp)
 
 ### Lifecycle
@@ -306,6 +312,19 @@ without corruption. The DB has two tables:
 5. **Crash recovery**: If the daemon dies mid-call, Python marks the call as
    `error` with "R daemon died unexpectedly". The next `call_rfunction` invocation
    auto-relaunches and re-runs setup.
+
+6. **Status-guarded claim**: The daemon claims a row with
+   `UPDATE … SET status='running' WHERE id=? AND status='pending'` and executes it
+   only when the update affected exactly one row.
+
+7. **Cancelled-call semantics**: When a call hits its Python-side deadline,
+   `call_rfunction` flips the row to `cancelled` *only if it is still `pending`*
+   — the daemon (per #6) then never executes it. The raised message says which
+   case applies: cancelled while queued (will not run), or already `running`
+   (still completes in the background, result discarded). When another call holds
+   the session, the message names it — e.g. `timed out after 600s — the R session
+   is busy with call #12 (run_seurat_prep, running since 20:31:02)` — so a timeout
+   spent queueing behind prep/QC is not reported as an analysis failure.
 
 ### `r:` prefix protocol
 
@@ -351,9 +370,29 @@ to `seurat_object.qs2` in the session's working directory
 `samples.tsv` (see [seurat_persist.R](agent/src/mcp_server/seurat/seurat_persist.R)):
 
 - **`load_seurat`** saves the QC'd object to `seurat_object.qs2` right after
-  loading (Call 2 on the same daemon: `smartcyto_save_seurat`).
+  loading (Call 2 on the same daemon: `smartcyto_save_seurat`). The save is
+  retried once; `persisted: true/false` is always returned and a failure is
+  reported as a `WARNING:` note (the object would otherwise be lost when that
+  R session exits).
 - **`run_seurat_prep`** overwrites `seurat_object.qs2` with the clustered
   object when clustering finishes.
+- **Autosave on modification** — a `call_seurat_function` /
+  `call_scplotter_function` whose R function returns a `Seurat` object is a
+  modification; the daemon's Seurat-capture branch then calls
+  `smartcyto_autosave()`, which saves it to the same qs2 file inside
+  `tryCatch`. The tool result carries `object_modified: true` plus `persisted`
+  and a `note`; ordinary (read-only) results carry `object_modified: false`.
+  Every `seurat_analysis` setup runs `smartcyto_register_qs2('<qs2_file>')`
+  to arm this (`.smartcyto_autosave_enabled` defaults to TRUE). A failed
+  autosave never fails the call — it is reported as `persist_error`.
+
+Each save also writes a **stage sidecar** `seurat_object.json` beside the qs2
+file (best-effort, in `tryCatch`) with `stage`, `saved_at` (ISO-8601 UTC),
+`n_cells`, `n_features`, `reductions`, `has_clusters` and `size_bytes`. Callers
+pass the stage: `load_seurat` → `"loaded"`, `prep.R` → `"prepared"`, autosave →
+`"modified"`. `get_seurat_object_status` reads it to report the stage
+(`"unknown"` when the sidecar is missing or unreadable — found/not_found is
+unchanged).
 - **`smartcyto_reload_seurat(qs2_file)`** — mtime-guarded reload: reloads
   `seurat_obj` from the qs2 file into `.GlobalEnv` **only when** the file is
   newer than the in-memory object (or when nothing is in memory yet). A no-op
@@ -364,7 +403,9 @@ to `seurat_object.qs2` in the session's working directory
   `run_seurat_prep`), which run with `force_setup=True`.
 - **`get_seurat_object_status`** (main server) reports whether
   `seurat_object.qs2` exists — the main agent calls it to decide whether to
-  delegate loading (`not_found`) or start analysis directly (`found`).
+  delegate loading (`not_found`) or start analysis directly (`found`) — and,
+  on `found`, the stage recorded in the sidecar (`stage`, `saved_at`,
+  `has_clusters`, `reductions`; `stage: "unknown"` without a readable sidecar).
 
 See [docs/design/data-object-lifecycle.md](docs/design/data-object-lifecycle.md)
 for the full stage-by-stage lifecycle, the daemon contract, and the conformance audit.
