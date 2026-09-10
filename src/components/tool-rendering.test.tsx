@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { ToolReasoning } from "./tool-rendering";
 
@@ -11,10 +11,23 @@ vi.mock("streamdown", () => ({
   ),
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 function dot() {
   return screen.getByTestId("tool-status-dot");
+}
+
+/** jsdom ships no clipboard; the component writes through navigator.clipboard. */
+function stubClipboard() {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
+  return writeText;
 }
 
 describe("ToolReasoning rail", () => {
@@ -82,7 +95,7 @@ describe("ToolReasoning rail", () => {
 
     // The row carries the condensed line; the full session id is only in the
     // expanded argument list, which is a sibling of the row.
-    const row = screen.getByRole("button").textContent ?? "";
+    const row = screen.getByTestId("tool-row-toggle").textContent ?? "";
     expect(row).toContain("npcs 30 · 3 resolutions");
     expect(row).not.toContain("01a08b7b");
   });
@@ -148,10 +161,10 @@ describe("ToolReasoning rail", () => {
 
     expect(screen.queryByText("path:")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(screen.getByTestId("tool-row-toggle"));
     expect(screen.getByText("path:")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(screen.getByTestId("tool-row-toggle"));
     expect(screen.queryByText("path:")).toBeNull();
   });
 });
@@ -194,7 +207,7 @@ describe("ToolReasoning subagent branch", () => {
     );
 
     // A finished call stays collapsed until asked, subagent or not.
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(screen.getByTestId("tool-row-toggle"));
     const streamdown = screen.getByTestId("streamdown");
     expect(streamdown.textContent).toContain("## Found 12 samples");
     // The branch is the dashed-rail group, not the filled argument surface.
@@ -208,6 +221,140 @@ describe("ToolReasoning subagent branch", () => {
 
     expect(screen.queryByText("subagent")).toBeNull();
     expect(screen.queryByTestId("streamdown")).toBeNull();
+  });
+});
+
+describe("ToolReasoning copy button", () => {
+  it("offers exactly one copy control on the row", () => {
+    render(
+      <ToolReasoning
+        name="run_seurat_prep"
+        status="complete"
+        args={{ npcs: 30 }}
+        result="clustered"
+      />
+    );
+
+    expect(screen.getAllByTestId("tool-copy-button")).toHaveLength(1);
+    // It is the row's own control, not the message toolbar's: CopilotKit's
+    // per-message copy button is rendered by the chat, not by this component.
+    expect(screen.getByTestId("tool-copy-button").closest("[data-state]")).toBe(
+      screen.getByTestId("tool-status-dot").closest("[data-state]")
+    );
+  });
+
+  it("copies the call, its arguments and their values as readable text", () => {
+    const writeText = stubClipboard();
+    // Hoisted rather than inlined as `result={'{…}'}`: esbuild's TSX parser
+    // rejects that brace-heavy literal when a bracketed expression follows it.
+    const result = '{"status":"success","content":"12 samples"}';
+    render(
+      <ToolReasoning
+        name="run_seurat_prep"
+        status="complete"
+        args={{
+          session_id: "01a08b7b-ffd1-7ed3-b3e1-14702d4d9726",
+          npcs: 30,
+          resolutions: [0.4, 0.5, 0.8],
+        }}
+        result={result}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("tool-copy-button"));
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0][0]).toBe(
+      [
+        "run_seurat_prep",
+        "npcs: 30",
+        "resolutions: [0.4,0.5,0.8]",
+        "",
+        "{",
+        '  "status": "success",',
+        '  "content": "12 samples"',
+        "}",
+      ].join("\n")
+    );
+  });
+
+  it("copies a non-JSON result verbatim, and nothing but the name when there are no arguments", () => {
+    const writeText = stubClipboard();
+    render(
+      <ToolReasoning
+        name="check_mcp"
+        status="complete"
+        result={"local MCP server\nusing stdio transport"}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("tool-copy-button"));
+
+    expect(writeText.mock.calls[0][0]).toBe(
+      "check_mcp\n\nlocal MCP server\nusing stdio transport"
+    );
+  });
+
+  it("ticks for a moment, then goes back to the copy icon", async () => {
+    vi.useFakeTimers();
+    stubClipboard();
+    render(
+      <ToolReasoning name="discover_dataset" status="complete" args={{ path: "./data" }} />
+    );
+
+    fireEvent.click(screen.getByTestId("tool-copy-button"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("Copied")).toBeTruthy();
+
+    act(() => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(screen.getByLabelText("Copy tool call")).toBeTruthy();
+  });
+
+  it("stays on the copy icon when the clipboard refuses", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <ToolReasoning name="discover_dataset" status="complete" args={{ path: "./data" }} />
+    );
+
+    fireEvent.click(screen.getByTestId("tool-copy-button"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Copy tool call")).toBeTruthy();
+  });
+
+  it("has nothing to copy on a row with no detail", () => {
+    render(<ToolReasoning name="discover_dataset" status="inProgress" args={{}} />);
+
+    expect(screen.queryByTestId("tool-copy-button")).toBeNull();
+  });
+
+  it("keeps the copy control on a failed row, whose row button is inert", () => {
+    stubClipboard();
+    render(
+      <ToolReasoning
+        name="run_r_code"
+        status="complete"
+        args={{ code: "system('ls')" }}
+        result={'{"status": "error", "content": "denied"}'}
+      />
+    );
+
+    // The row toggle is disabled for errors; the copy control must not be, or
+    // the error could not be pasted anywhere.
+    expect((screen.getByTestId("tool-row-toggle") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("tool-copy-button") as HTMLButtonElement).disabled).toBe(false);
   });
 });
 
