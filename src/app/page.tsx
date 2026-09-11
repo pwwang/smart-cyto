@@ -8,6 +8,7 @@ import { ArtifactPanel } from "@/components/artifact-panel";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
+import { useAgentMode } from "@/hooks/use-agent-mode";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
@@ -117,6 +118,8 @@ export default function HomePage() {
   const { agent } = useAgent({
     updates: [UseAgentUpdate.OnStateChanged],
   });
+
+  const { mode, setMode } = useAgentMode(agent);
 
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
@@ -265,7 +268,7 @@ export default function HomePage() {
             // attachment queue to custom layouts.
             input={{ disclaimer: () => null, className: "pb-6" }}
           >
-            {(props) => <ChatLayout {...props} />}
+            {(props) => <ChatLayout {...props} mode={mode} onModeChange={setMode} />}
           </CopilotChat>
         ) : !isLoading && !currentSessionId ? (
           <div className="flex items-center justify-center h-full text-stone-400 text-sm">
