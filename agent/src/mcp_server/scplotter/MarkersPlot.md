@@ -4,13 +4,16 @@ Description:
 
      Visualize differential expression (DE) results — typically the
      output of ‘Seurat::FindMarkers()’ or ‘Seurat::FindAllMarkers()’ —
-     across a variety of plot types. ‘MarkersPlot()’ bridges the gap
-     between DE testing and visualization by providing a unified
-     interface for both *summary-level DE visualizations* (volcano,
-     jitter, heatmap, and dot plots of fold changes and significance)
-     and *expression-level visualizations* (violin, box, bar, ridge,
-     heatmap, and dot plots of actual expression values from a Seurat
-     object).
+     across a variety of plot types. You can also compose the DE
+     results from other tools into a data frame with the required
+     columns and use this function to visualize them.
+
+     ‘MarkersPlot()’ bridges the gap between DE testing and
+     visualization by providing a unified interface for both
+     *summary-level DE visualizations* (volcano, jitter, heatmap, and
+     dot plots of fold changes and significance) and *expression-level
+     visualizations* (violin, box, bar, ridge, heatmap, and dot plots
+     of actual expression values from a Seurat object).
 
      The function handles two broad categories of plots:
 
@@ -31,7 +34,7 @@ Description:
               than expression magnitude.
 
             • ‘"jitter"’ / ‘"jitter_log2fc"’ — Jitter plot of log2 fold
-              changes across groups (defined by ‘subset_by’). Dot size
+              changes across groups (defined by ‘each’). Dot size
               encodes -log_{10}(p). Reveals distribution of effect
               sizes per cluster or condition.
 
@@ -80,16 +83,19 @@ Usage:
        plot_type = c("volcano", "volcano_log2fc", "volcano_pct", "jitter", "jitter_log2fc",
          "jitter_pct", "heatmap_log2fc", "heatmap_pct", "dot_log2fc", "dot_pct", "heatmap",
          "violin", "box", "bar", "ridge", "dot"),
-       subset_by = NULL,
-       subset_as_facet = FALSE,
-       comparison_by = NULL,
+       group_by = NULL,
+       each = NULL,
+       facet_each = FALSE,
        p_adjust = TRUE,
        cutoff = NULL,
        show_labels = FALSE,
        sig_mark = "*",
-       order_by = NULL,
+       order_by = "desc(abs(avg_log2FC))",
        select = ifelse(plot_type %in% c("volcano", "volcano_log2fc", "volcano_pct",
-         "jitter", "jitter_log2fc", "jitter_pct"), 5, 10),
+         "jitter", "jitter_log2fc", "jitter_pct"), 5, ifelse(plot_type %in% c("heatmap",
+         "violin", "box", "bar", "ridge", "dot") && !is.null(each) && !grepl("^\\s*:",
+         each), 5, 10)),
+       flatten_markers = FALSE,
        ...
      )
      
@@ -114,32 +120,47 @@ plot_type: The type of plot to generate. One of ‘"volcano"’,
           ‘"violin"’, ‘"box"’, ‘"bar"’, ‘"ridge"’, or ‘"dot"’. See
           Description for details on each type.
 
-subset_by: A column name in ‘markers’ indicating the grouping from
-          which each marker was identified (e.g., the ‘cluster’ column
-          from ‘FindAllMarkers()’). Supports the
-          ‘"marker_column:metadata_column"’ syntax for linking to
-          Seurat object metadata (see *Metadata column mapping*
-          section). For jitter and DE heatmap/dot plot types,
-          ‘subset_by’ is required and defines the x-axis or column
-          groups. For expression plot types, ‘subset_by’ controls
-          faceting or splitting. Default: ‘NULL’.
+group_by: Used only for expression-based plot types (ignored for DE
+          summary plot types). A column in the Seurat object's metadata
+          to group cells by, e.g., a condition column — useful when the
+          DEs were calculated between conditions (such as cell cycle
+          phases) and you want to compare the expression of the markers
+          across those conditions. A single value is passed directly to
+          ‘FeatureStatPlot’: for ‘heatmap’ and ‘dot’ plots it is
+          applied as the column annotation (‘ident’), and it only takes
+          effect when ‘each’ includes a metadata column mapping; for
+          ‘violin’, ‘box’, ‘bar’, and ‘ridge’ plots it is passed as
+          ‘group_by’. The ‘"marker_column:metadata_column"’ syntax (see
+          *Metadata column mapping*) restricts the object to only the
+          cells involved in the comparisons: for example, if a
+          ‘comparison’ column in the markers data frame holds
+          ‘"G1:G2M"’, passing ‘group_by = "comparison:Phase"’ keeps
+          only G1 and G2M cells in the plot, with the ‘Phase’ column
+          re-factored to these two levels in the order they first
+          appear in the ‘comparison’ column. Without the restriction,
+          e.g., ‘group_by = "Phase"’, all phase cells (G1, G2M, and S)
+          are included in the plot. Default: ‘NULL’.
 
-subset_as_facet: Logical. If ‘TRUE’, facet the plot by ‘subset_by’
-          groups instead of splitting into separate plots. Most useful
-          for expression plot types. For volcano plots, controls
-          whether faceting or split_by dispatch is used. Default:
-          ‘FALSE’.
+    each: A column name in ‘markers’ indicating the grouping from which
+          each marker was identified (e.g., the ‘cluster’ column from
+          ‘FindAllMarkers()’). Required for jitter and DE heatmap/dot
+          plot types, where it defines the x-axis or column groups. For
+          volcano plot types, it splits the plot by group (or facets
+          it, with ‘facet_each = TRUE’). For expression plot types,
+          ‘each’ is used to select the markers within each group; a
+          plain column name does not split the plot — use the
+          ‘"marker_column:metadata_column"’ syntax (see *Metadata
+          column mapping*) to also split the plot by the mapped
+          metadata column. Alternatively, pass ‘":metadata_column"’
+          with an empty marker part to split the expression plot by the
+          metadata column directly, without selecting markers per group
+          (markers are selected overall) and without merging metadata.
+          Default: ‘NULL’.
 
-comparison_by: A column name in ‘markers’ indicating the comparison
-          (e.g., ‘"g1:g2"’ for a pairwise comparison, or a single group
-          name for one-vs-rest). Required for expression-based plot
-          types (‘"heatmap"’, ‘"violin"’, ‘"box"’, ‘"bar"’, ‘"ridge"’,
-          ‘"dot"’). Supports the ‘"marker_column:metadata_column"’
-          syntax (see *Metadata column mapping* section). If the
-          comparison values contain a colon (e.g., ‘"G2M:G1"’), the two
-          groups on either side of the colon are used to subset the
-          object. If only a single group is present, a one-vs-other
-          comparison is assumed. Default: ‘NULL’.
+facet_each: Logical. Only for volcano plot types: if ‘TRUE’, facet the
+          volcano plot by the ‘each’ groups instead of splitting it
+          into separate subplots. Ignored for other plot types.
+          Default: ‘FALSE’.
 
 p_adjust: Logical. If ‘TRUE’ (default), use adjusted p-value
           (‘p_val_adj’ column) for significance calculations and y-axis
@@ -148,9 +169,12 @@ p_adjust: Logical. If ‘TRUE’ (default), use adjusted p-value
 
   cutoff: Numeric. The p-value (or adjusted p-value, depending on
           ‘p_adjust’) threshold for labeling significance. For volcano
-          plots, sets ‘y_cutoff’. For heatmap-based DE plots
+          plots, sets ‘y_cutoff’. For DE heatmap plots
           (‘heatmap_log2fc’, ‘heatmap_pct’), controls which cells
-          receive significance marks. Default: ‘NULL’ (no cutoff;
+          receive significance marks. For expression plot types with a
+          numeric ‘select’, only markers with a p-value below ‘cutoff’
+          are eligible for selection. Ignored by DE dot plots
+          (‘dot_log2fc’, ‘dot_pct’). Default: ‘NULL’ (no cutoff;
           defaults to ‘0.05’ for volcano plots).
 
 show_labels: Logical. For ‘heatmap_log2fc’ and ‘heatmap_pct’ plot types
@@ -167,26 +191,42 @@ sig_mark: Character. The symbol or compound mark used to annotate
           because both use the label layer — use a compound mark
           instead. Default: ‘"*"’.
 
-order_by: A string expression to order markers by (evaluated with
-          ‘dplyr::arrange()’). Can reference columns in ‘markers’ as
-          well as columns from the object metadata (when ‘object’ is
-          provided and ‘subset_by’ enables merging). Only the first
-          value of merged metadata columns is used. Example:
-          ‘"desc(avg_log2FC)"’. The ordering affects which markers are
-          selected when ‘select’ is numeric. Default: ‘NULL’.
+order_by: A string of one or more comma-separated expressions used to
+          order the markers (evaluated with ‘dplyr::arrange()’). Can
+          reference columns in ‘markers’ as well as metadata columns
+          merged in via a colon-form ‘each’ (see *Metadata column
+          mapping*). Only the first value of each merged metadata
+          column is kept. Example: ‘"desc(avg_log2FC)"’ or
+          ‘"desc(avg_log2FC), desc(pct.1)"’. The ordering determines
+          which markers are selected when ‘select’ is numeric. For
+          jitter plots, it is also passed to ‘plotthis::JitterPlot()’.
+          Default: ‘"desc(abs(avg_log2FC))"’.
 
-  select: How to select markers for labeling or display. See *Marker
+  select: How to select markers for display or labeling. See *Marker
           selection and filtering* section for full details.
 
-            • Numeric: Top N markers per ‘subset_by’ group (default:
-              ‘5’ for volcano/jitter types, ‘10’ for others).
+            • Numeric: Top N markers per ‘each’ group, or overall when
+              ‘each’ is ‘NULL’ (default: ‘5’ for volcano/jitter types
+              and for expression plot types when ‘each’ selects markers
+              per group, ‘10’ otherwise).
 
-            • Character expression: Filter condition for
+            • Single expression: Filter condition for
               ‘dplyr::filter()’.
 
-            • Character vector: Multiple filter expressions; those
-              containing the ‘subset_by’ column name filter the overall
-              data, others filter within remaining data.
+            • Character vector of multiple expressions (DE heatmap/dot
+              plot types only): expressions mentioning the ‘each’
+              column name filter the overall data, others filter within
+              the remaining data.
+
+flatten_markers: Logical. Only for the expression ‘heatmap’ and ‘dot’
+          plot types. When ‘each’ is used to select markers per group,
+          the markers are by default provided to ‘FeatureStatPlot’ as a
+          named list (one entry per group), which splits the feature
+          rows of the plot by group. With ‘flatten_markers = TRUE’, the
+          selected markers are collapsed into a single vector so the
+          plot shows one unsplit block of features — useful e.g. to
+          mimic ‘Seurat::DoHeatmap()’ on globally selected markers.
+          Default: ‘FALSE’.
 
      ...: Additional arguments passed to the underlying plotting
           function, depending on ‘plot_type’:
@@ -208,7 +248,10 @@ order_by: A string expression to order markers by (evaluated with
 
           For ‘heatmap’, ‘violin’, ‘box’, ‘bar’, ‘ridge’, ‘dot’ Passed
               to ‘FeatureStatPlot’. Common arguments: ‘name’,
-              ‘palette’, ‘ncol’, ‘nrow’, ‘stack’, ‘columns_split_by’.
+              ‘palette’, ‘ncol’, ‘nrow’, ‘stack’, ‘layer’, ‘cell_type’.
+              Note that ‘group_by’, ‘ident’, and ‘columns_split_by’ are
+              set by ‘MarkersPlot()’ from the ‘group_by’ and ‘each’
+              arguments.
 
 Value:
 
@@ -222,53 +265,74 @@ Value:
 
 Metadata column mapping:
 
-     Both ‘subset_by’ and ‘comparison_by’ support a special
-     ‘"marker_column:metadata_column"’ syntax for linking columns in
-     the markers data frame to columns in the Seurat object's metadata.
+     Both ‘each’ and ‘group_by’ accept a
+     ‘"marker_column:metadata_column"’ syntax that links a column in
+     the markers data frame to a column in the Seurat object's
+     metadata.
 
-        • The part before the colon refers to a column in ‘markers’.
+        • The part before the colon must be a column in ‘markers’
+          (e.g., ‘cluster’) or be empty; the part after the colon must
+          be a column in ‘object@meta.data’ (e.g., ‘seurat_clusters’).
 
-        • The part after the colon refers to a column in
-          ‘object@meta.data’.
+        • This syntax requires ‘object’ to be provided; otherwise an
+          error is raised.
 
-        • If only one name is provided (no colon), it is used for both
-          the markers column and the metadata column (if a matching
-          metadata column exists).
+        • When the marker part is non-empty, every value in the marker
+          column must exist in the metadata column, otherwise an error
+          is raised.
 
-        • Example: ‘subset_by = "cluster:RNA_snn_res.0.8"’ maps the
-          ‘cluster’ column in the DE results to the ‘RNA_snn_res.0.8’
-          column in the Seurat metadata.
+        • For ‘each’ with a non-empty marker part, the metadata is
+          merged into the markers data frame (keeping the first row of
+          each metadata group for non-key columns), so metadata columns
+          become available for arguments like ‘order_by’. On name
+          conflicts, the merged columns get a ‘.meta’ suffix. With an
+          empty marker part (‘":metadata_column"’), no merging or
+          per-group selection happens; the metadata column is used only
+          to split/annotate the expression plot (‘columns_split_by’ for
+          heatmap/dot, ‘ident’ for violin/box/bar).
 
-     When the markers data frame and object metadata are merged via
-     ‘subset_by’, only the first value of each non-key column within
-     each group is retained — this is by design to avoid duplication.
+        • For ‘group_by’, the object is subset to the cells whose
+          metadata values occur in the marker column, and the metadata
+          column is re-factored with those values in the order they
+          first appear in the marker column. Values separated by a
+          colon (e.g., ‘"G1:G2M"’) are split into individual groups.
 
 Marker selection and filtering:
 
-     The ‘select’ argument supports three modes:
+     How ‘select’ picks the markers depends on the plot type and the
+     value provided:
 
         • *Numeric* — Select the top ‘N’ markers (ordered by
-          ‘order_by’) within each group defined by ‘subset_by’. For
-          volcano and jitter plots, all markers are plotted but only
-          the top ‘N’ per group are labeled. For other plot types, only
-          the selected markers are shown.
+          ‘order_by’) within each group defined by ‘each’, or overall
+          when ‘each’ is ‘NULL’. Jitter plots label the top ‘N’ markers
+          per group (a numeric ‘select’ is required). Volcano plots
+          ignore ‘select’ — labeling is controlled via ‘...’ (e.g.,
+          ‘nlabel’). For expression plot types, a numeric ‘select’ only
+          keeps markers with a p-value below ‘cutoff’ (when set) before
+          the top-N selection.
 
         • *Single expression* — A filter expression string evaluated by
           ‘dplyr::filter()’. For example, ‘"p_val_adj < 0.05 &
           avg_log2FC > 1"’. All markers matching the condition are
           retained across all groups.
 
-        • *Multiple expressions* (character vector) — Each element is
-          evaluated independently. Expressions that mention the
-          ‘subset_by’ column filter the overall data (removing groups);
-          other expressions filter within the remaining data. For
-          example, ‘select = c("cluster %in% c('0', '1')", "p_val_adj <
-          0.05")’ first restricts to clusters 0 and 1, then keeps only
-          significant markers. A numeric string like ‘"5"’ among the
-          expressions is treated as a top-N selection.
+        • *Multiple expressions* (character vector) — Only for DE
+          heatmap/dot plot types (‘"heatmap_log2fc"’, ‘"heatmap_pct"’,
+          ‘"dot_log2fc"’, ‘"dot_pct"’). Each element is evaluated
+          independently: expressions that mention the ‘each’ column
+          filter the overall data (removing groups); other expressions
+          filter within the remaining data. For example, ‘select =
+          c("cluster %in% c('0', '1')", "p_val_adj < 0.05")’ first
+          restricts to clusters 0 and 1, then keeps only significant
+          markers. A numeric string like ‘"5"’ among the expressions is
+          treated as a top-N selection.
 
-     Default ‘select’: ‘5’ for volcano and jitter plot types, ‘10’ for
-     all other plot types.
+     Default ‘select’: ‘5’ for volcano and jitter plot types, and for
+     expression plot types when ‘each’ is provided to select markers
+     per group (a plain marker column or a non-empty
+     ‘"marker_column:metadata_column"’); ‘10’ otherwise (DE heatmap/dot
+     types and expression plots without per-group selection, e.g.,
+     ‘each = NULL’ or ‘":metadata_column"’).
 
 Significance marking in heatmaps:
 
@@ -293,34 +357,50 @@ Significance marking in heatmaps:
 
 Note:
 
-        • ‘subset_by’ is required for jitter plots (‘"jitter"’,
+        • ‘plot_type’ determines which underlying plotting function is
+          called and also what to be plotted. ‘volcano’,
+          ‘volcano_log2fc’, ‘volcano_pct’ ‘jitter’, ‘jitter_log2fc’,
+          ‘jitter_pct’, ‘heatmap_log2fc’, ‘heatmap_pct’, ‘dot_log2fc’,
+          and ‘dot_pct’ are DE summary plots that visualize the DE
+          statistics themselves, while ‘heatmap’, ‘violin’, ‘box’,
+          ‘bar’, ‘ridge’, and ‘dot’ are expression-based plots that
+          visualize the actual expression values of the selected marker
+          genes in the context of the original Seurat object.
+
+        • ‘each’ is required for jitter plots (‘"jitter"’,
           ‘"jitter_log2fc"’, ‘"jitter_pct"’) and DE heatmap/dot plots
           (‘"heatmap_log2fc"’, ‘"heatmap_pct"’, ‘"dot_log2fc"’,
-          ‘"dot_pct"’). Without it, there is no grouping axis.
+          ‘"dot_pct"’). Its role depends on the plot type:
 
-        • ‘comparison_by’ is required for expression-based plot types
-          (‘"heatmap"’, ‘"violin"’, ‘"box"’, ‘"bar"’, ‘"ridge"’,
-          ‘"dot"’) — it tells the function which comparison groups to
-          extract from the object.
+            • Volcano plot types: the plot is split by the ‘each’
+              groups (faceted when ‘facet_each = TRUE’).
 
-        • When ‘object’ is provided and ‘subset_by’ maps to a metadata
-          column, the markers data frame is left-joined with the object
-          metadata. Only the first row per group is kept for non-key
-          columns, which is sufficient for most annotation purposes but
-          can cause issues if per-cell metadata is needed.
+            • Jitter plot types: the x-axis grouping.
 
-        • For expression-based heatmap and dot plots, when
-          ‘subset_by_2’ is available (i.e., the metadata column is
-          mapped), genes are automatically grouped by ‘subset_by’ via
-          ‘columns_split_by’, and ‘group_by’ is set to ‘NULL’.
+            • DE heatmap/dot plot types: the columns of the heatmap/dot
+              plot.
+
+            • Expression plot types: used to select the markers within
+              each group; it does not split or facet the plot. Pass
+              ‘"marker_column:metadata_column"’ (e.g.,
+              ‘"cluster:seurat_clusters"’) to also split the plot by
+              the mapped metadata column (via ‘columns_split_by’ for
+              heatmap/dot, or ‘ident’ for violin/box/bar), or
+              ‘":metadata_column"’ (e.g., ‘":seurat_clusters"’) to
+              split the plot by the metadata column without per-group
+              marker selection.
+
+        • When ‘each’ uses the ‘"marker_column:metadata_column"’ form
+          with a non-empty marker column, the markers data frame is
+          left-joined with the object metadata. Only the first row per
+          group is kept for non-key columns, which is sufficient for
+          most annotation purposes but can cause issues if per-cell
+          metadata is needed. The ‘":metadata_column"’ form (empty
+          marker part) skips the join entirely.
 
         • The function calculates -log_{10}(p) (or -log_{10}(p_{adj}))
           internally and stores it in a temporary ‘neg_log10_p’ column.
           This column is available for use in ‘order_by’.
-
-        • When the comparison involves only a single group
-          (one-vs-rest), cells not in the comparison group are labeled
-          ‘"Other"’ in the object metadata.
 
 See Also:
 
@@ -337,57 +417,61 @@ Examples:
      
      MarkersPlot(markers)
      MarkersPlot(markers, x_cutoff = 2)
-     MarkersPlot(allmarkers,
-         subset_by = "cluster", ncol = 2, subset_as_facet = TRUE)
+     MarkersPlot(allmarkers, each = "cluster", ncol = 2, facet_each = TRUE)
      MarkersPlot(markers, plot_type = "volcano_pct", flip_negative = TRUE)
      
-     MarkersPlot(allmarkers, plot_type = "jitter", subset_by = "cluster")
-     MarkersPlot(allmarkers, plot_type = "jitter_pct",
-         subset_by = "cluster", add_hline = 0, shape = 16)
+     MarkersPlot(allmarkers, plot_type = "jitter", each = "cluster")
+     MarkersPlot(allmarkers, plot_type = "jitter_pct", order_by = "desc(abs(pct.1 - pct.2))",
+         each = "cluster", add_hline = 0, shape = 16)
      
-     MarkersPlot(allmarkers, plot_type = "heatmap_log2fc", subset_by = "cluster")
-     MarkersPlot(allmarkers, plot_type = "heatmap_log2fc", subset_by = "cluster",
-         label = scales::label_number(accuracy = 0.01),
+     MarkersPlot(allmarkers, plot_type = "heatmap_log2fc", each = "cluster",
+         order_by = "desc(avg_log2FC)", select = 3)
+     MarkersPlot(allmarkers, plot_type = "heatmap_log2fc", each = "cluster",
+         label = scales::label_number(accuracy = 0.01), select = 3,
          cutoff = 0.05, show_labels = TRUE, sig_mark = '{}')
-     MarkersPlot(allmarkers, plot_type = "heatmap_pct", subset_by = "cluster",
-         cutoff = 0.05)
+     MarkersPlot(allmarkers, plot_type = "heatmap_pct", each = "cluster",
+         cutoff = 0.05, select = 3)
      
-     MarkersPlot(allmarkers, plot_type = "dot_log2fc", subset_by = "cluster",
-         add_reticle = TRUE)
+     MarkersPlot(allmarkers, plot_type = "dot_log2fc", each = "cluster",
+         add_reticle = TRUE, select = 3)
      
+     topmarkers <- allmarkers[order(allmarkers$avg_log2FC, decreasing = TRUE), ]
+     # Mimic Seurat's DoHeatmap()
+     MarkersPlot(topmarkers[1:20, ], object = pancreas_sub, plot_type = "heatmap",
+        layer = "data", cell_type = "bars", flatten_markers = TRUE, cluster_rows = FALSE,
+        show_column_names = "inplace", each = "cluster:seurat_clusters")
+     
+     # Select top 3 markers per cluster
      MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "heatmap",
-        columns_split_by = "CellType",
-        comparison_by = "cluster:seurat_clusters")
-     
-     # Suppose we did a DE between g1 and g2 in each cluster
-     allmarkers$comparison <- "g1:g2"
+        order_by = "desc(avg_log2FC)", select = 3,
+        layer = "data", cell_type = "bars",
+        show_column_names = "inplace", each = "cluster:seurat_clusters")
+     # Suppose we did a DE between G2M and G1 phases in each cluster and
+     # stored the results in a new column "comparison"
+     allmarkers$comparison <- "G1:G2M"
      MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "heatmap",
-        comparison_by = "Phase", subset_by = "cluster:seurat_clusters")
-     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "dot",
-        comparison_by = "Phase", subset_by = "cluster:seurat_clusters")
+        group_by = "comparison:Phase", each = "cluster:seurat_clusters",
+        order_by = "desc(avg_log2FC)", select = 3, layer = "data")
      
-     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "violin", select = 3,
-        comparison_by = "Phase", subset_by = "cluster:seurat_clusters")
+     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "dot", select = 2,
+        flatten_markers = TRUE, order_by = "desc(avg_log2FC)",
+        group_by = "Phase", each = "cluster:seurat_clusters", layer = "data")
+     
+     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "violin", select = 2,
+        position_dodge_preserve = "single", add_bg = TRUE, add_box = TRUE,
+        group_by = "comparison:Phase", each = "cluster:seurat_clusters", layer = "data")
      
      # select markers with a custom condition, e.g.,
      # significant markers in cluster 0, 1, and 2 with pct.2 - pct.1 > 0.6
      # Note that other clusters are still included in the plot
-     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "violin", subset_by = "cluster",
-        select = c('cluster %in% c("1", "2", "0") & pct.2 - pct.1 > 0.6'),
-        comparison_by = "cluster:seurat_clusters",
-        cutoff = 0.05)
-     
-     # To exclude other clusters, you can separate the filtering conditions into
-     # multiple expressions
-     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "violin", subset_by = "cluster",
-        select = c('cluster %in% c("1", "2", "0")', 'pct.2 - pct.1 > 0.6'),
-        comparison_by = "cluster:seurat_clusters",
-        cutoff = 0.05)
+     MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "violin",
+       select = c('cluster %in% c("1", "2", "0") & pct.2 - pct.1 > 0.6'),
+       each = "cluster:seurat_clusters", cutoff = 0.05, layer = "data")
      
      MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "box", select = 3,
-        comparison_by = "Phase", subset_by = "cluster:seurat_clusters")
+       group_by = "Phase", each = "cluster:seurat_clusters", layer = "data")
      
      MarkersPlot(allmarkers, object = pancreas_sub, plot_type = "ridge", select = 2,
-        comparison_by = "Phase", subset_by = "cluster:seurat_clusters",
-        ncol = 2)
+        group_by = "Phase", each = "cluster:seurat_clusters", layer = "data",
+        ncol = 4)
      
