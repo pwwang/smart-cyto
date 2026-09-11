@@ -111,6 +111,6 @@ describe("ChatLayout report popup", () => {
         onModeChange={() => {}}
       />,
     );
-    expect(screen.getByRole("combobox", { name: /agent mode/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Agent mode: Agent" })).toBeTruthy();
   });
 });
