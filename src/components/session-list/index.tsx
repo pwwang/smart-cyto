@@ -52,7 +52,10 @@ function SessionItem({
         {session.name || "New Session"}
       </span>
       <span className="text-[10px] text-stone-400 dark:text-stone-500 shrink-0 tabular-nums">
-        {relativeTime(session.updated_at)}
+        {/* No thread left to load a transcript from — only its artifacts. */}
+        {session.thread_exists === false
+          ? "artifacts only"
+          : relativeTime(session.updated_at)}
       </span>
       {hovered && (
         <span
