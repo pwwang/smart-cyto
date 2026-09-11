@@ -4,7 +4,7 @@ import { z } from "zod";
 import { useHumanInTheLoop } from "@copilotkit/react-core/v2";
 import { ListChecks } from "lucide-react";
 import { PlanCard } from "@/components/plan-card";
-import { normalizePlan } from "@/lib/plan";
+import { decisionFrom, normalizePlan } from "@/lib/plan";
 
 /** The args the agent must send. Kept tight: the card cannot render a vague plan. */
 export const proposePlanParameters = z.object({
@@ -34,19 +34,24 @@ export function useProposePlan() {
     render: ({ args, respond, status, result }) => {
       const plan = normalizePlan(args);
       if (status === "complete") {
-        // Keep the plan and the decision visible after the run.
+        // Show what the user agreed to: the *returned* plan, and the decision in words.
+        const decided = decisionFrom(result);
+        const shown = decided.plan.steps.length > 0 ? decided.plan : plan;
         return (
           <div className="my-2 rounded-[var(--radius-block)] border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm">
             <div className="flex items-start gap-2 font-medium text-[var(--foreground)]">
               <ListChecks className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{plan.goal}</span>
+              <span>{shown.goal}</span>
             </div>
             <ol className="mt-1 list-decimal pl-5 text-xs text-[var(--muted-foreground)]">
-              {plan.steps.map((s, i) => (
+              {shown.steps.map((s, i) => (
                 <li key={i}>{s.title}</li>
               ))}
             </ol>
-            <p className="mt-1 text-xs text-[var(--muted-foreground)]">Decision: {String(result)}</p>
+            <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+              {decided.status === "cancelled" ? "Cancelled" : "Approved"}
+              {decided.notes ? ` — “${decided.notes}”` : ""}
+            </p>
           </div>
         );
       }

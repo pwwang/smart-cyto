@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_PLAN_STEPS, normalizePlan, planResult } from "./plan";
+import { MAX_PLAN_STEPS, decisionFrom, normalizePlan, planResult } from "./plan";
 
 const draft = {
   goal: "Annotate the 12-sample PBMC dataset",
@@ -53,5 +53,27 @@ describe("planResult", () => {
     const payload = JSON.parse(planResult("cancelled", normalizePlan(draft), "do it as one step"));
     expect(payload.status).toBe("cancelled");
     expect(payload.notes).toBe("do it as one step");
+  });
+});
+
+describe("decisionFrom", () => {
+  it("reads the returned plan, not the draft the model wrote", () => {
+    const edited = planResult("approved", { goal: "g", steps: [{ title: "as approved", detail: "" }], assumptions: [], openQuestions: [] }, "go");
+    const d = decisionFrom(edited);
+    expect(d.status).toBe("approved");
+    expect(d.plan.steps.map((s) => s.title)).toEqual(["as approved"]);
+    expect(d.notes).toBe("go");
+  });
+
+  it("carries a cancellation", () => {
+    const d = decisionFrom(planResult("cancelled", { goal: "g", steps: [], assumptions: [], openQuestions: [] }));
+    expect(d.status).toBe("cancelled");
+    expect(d.plan.steps).toEqual([]);
+  });
+
+  it("survives a result that is not ours", () => {
+    const d = decisionFrom("not json at all");
+    expect(d.status).toBe("unknown");
+    expect(d.notes).toBe("not json at all");
   });
 });
