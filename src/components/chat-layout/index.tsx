@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
+import { StickyRequests } from "@/components/sticky-requests";
 
 interface ChatLayoutProps {
   messageView: ReactElement;
@@ -102,6 +103,11 @@ export function ChatLayout({
         <div className="max-w-3xl mx-auto pb-2">{messageView}</div>
         <div ref={messagesEndRef} />
       </div>
+
+      {/* Requests scrolled out of view, pinned over the top of that scroller.
+          Its pinning resets with the session because CopilotChat — this whole
+          subtree — is keyed on the session id in src/app/page.tsx. */}
+      <StickyRequests scrollRef={scrollContainerRef} />
 
       {/* Suggestions — close above the input, always visible */}
       <div className="shrink-0 max-w-3xl mx-auto">{suggestionView}</div>
