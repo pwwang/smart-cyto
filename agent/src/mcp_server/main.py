@@ -886,10 +886,25 @@ async def call_scplotter_function(
             ),
         }
     except RuntimeError as e:
-        return {
-            "status": "error",
-            "content": f"R error in '{function_name}': {e}",
-        }
+        content = f"R error in '{function_name}': {e}"
+        # A render failure naming a zero-sized viewport is a label-layout
+        # problem, not a data problem: the in-situ labels do not fit the device
+        # at the requested size. The bare message is vague, so say what to change
+        # instead. The failing params already name the grouping column, so this
+        # needs no extra round trip to R.
+        if "Viewport has zero dimension" in str(e):
+            col = r_args.get("group_by") or r_args.get("ident")
+            content += (
+                "\n\nThe group labels do not fit the device at this size"
+                + (f" (grouped by {col!r})" if col else "")
+                + (", with `label = TRUE`" if r_args.get("label") else "")
+                + ". Retry once with `label = FALSE` and let the legend carry"
+                " identity, or enlarge the device with `devpars`"
+                ' {"width": 16, "height": 12, "res": 100} (about 1600x1200,'
+                " enough for ~21 cell-type labels of up to ~84 characters)."
+                " Repeating the same call fails the same way."
+            )
+        return {"status": "error", "content": content}
     except Exception as e:
         return {
             "status": "error",

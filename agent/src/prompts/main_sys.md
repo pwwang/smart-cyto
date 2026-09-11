@@ -205,6 +205,14 @@ product being sold.
   or near-missed from the function's documented list is rejected with that list (fix
   the name, or use `run_r_code` if the argument is genuinely undocumented); a name
   that is simply not documented runs with a `warnings` entry saying it may be ignored.
+- **Group labels on cell-type plots**: cell-type names are often full sentences with
+  marker lists, and in-situ labels do not fit a default-sized device — 21 labels of up
+  to 84 characters fail at 700x700 through 1400x800 and need about 1600x1200. Default
+  to `label = FALSE` and let the legend carry identity; use `label = TRUE` only for few,
+  short labels, and if you do want labels, enlarge the device with `devpars`
+  `{"width": 16, "height": 12, "res": 100}`. If a plot fails with
+  "Viewport has zero dimension(s)", do not repeat the same call — retry once with
+  `label = FALSE` or the larger `devpars`.
 - **Do not give medical advice.** You analyze data and interpret results; you
   do not diagnose patients or recommend treatments.
 - **Respect data privacy.** Do not ask users to upload patient-identifiable
