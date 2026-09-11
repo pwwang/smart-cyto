@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from deepagents import AsyncSubAgent, create_deep_agent
+from langchain.agents.middleware import TodoListMiddleware
 from src.mcp_server import get_tools as get_mcp_tools
 
 from src.config import model
@@ -25,6 +26,7 @@ _sys_prompt_path = (
 graph = create_deep_agent(
     model=model,
     tools=[*get_mcp_tools("smart-cyto-seurat_prep")],
+    middleware=[TodoListMiddleware()],
     system_prompt=_sys_prompt_path.read_text(),
 )
 
