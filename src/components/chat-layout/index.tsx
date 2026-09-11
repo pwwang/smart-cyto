@@ -120,11 +120,15 @@ export function ChatLayout({
       {/* Suggestions — close above the input, always visible */}
       <div className="shrink-0 max-w-3xl mx-auto">{suggestionView}</div>
 
-      {/* Input — pinned to bottom, with the mode selector to its right */}
+      {/* Input — pinned to bottom. The mode selector is the marker class's
+          absolutely positioned child so it can sit *inside* the composer card
+          (CopilotKit's element) — see `.composer-with-mode` in globals.css. */}
       <div className="shrink-0">
-        <div className="mx-auto flex w-full max-w-3xl items-end gap-2">
-          <div className="min-w-0 flex-1">{input}</div>
-          <ModeSelector mode={mode} onChange={onModeChange} />
+        <div className="mx-auto w-full max-w-3xl">
+          <div className="composer-with-mode relative">
+            {input}
+            <ModeSelector mode={mode} onChange={onModeChange} />
+          </div>
         </div>
       </div>
 

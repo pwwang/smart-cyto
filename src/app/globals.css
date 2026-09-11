@@ -238,6 +238,62 @@ html {
 [data-copilotkit] [data-testid="copilot-chat-input"] > div {
   padding-block: calc(var(--cpk-spacing) * 1);
 }
+
+/*
+ * The agent-mode control (src/components/mode-selector) sits *inside* the
+ * composer card, flush left of the send button, sharing an edge with it — but
+ * the card is CopilotKit's element, so these rules reach into it from the
+ * marker class chat-layout puts on the wrapper around the chat input:
+ *
+ *   .composer-with-mode > [data-copilotkit]     the input wrapper
+ *     > div                                     (max-w-3xl, px-4)
+ *       > [data-testid="copilot-chat-input"]    the card
+ *         > div                                 its grid
+ *           > :last-child                       the actions cell
+ *             > div > button                    the send button
+ *
+ * CopilotKit's own utilities live in a @layer, so these unlayered ones win on
+ * order, not specificity. The structure is CopilotKit's, not ours: if a bump
+ * rearranges it these rules go quiet rather than break — the control keeps
+ * working, it just stops sharing the send button's edge. Re-measure then.
+ */
+.composer-with-mode [data-testid="copilot-chat-input"] > div > :last-child {
+  /* Reserves one button's width in the actions cell; the auto-sized last grid
+     column takes it from the textarea's column, and the mode button sits in the
+     reserved strip. Padding on the left, not the right: the cell's content box
+     is flush with the column's *right* edge, so padding-right would shift the
+     send button (and with it the whole pair) 36px left and leave the strip
+     empty on its right, while the mode button landed over the textarea. */
+  padding-left: 36px;
+}
+
+.composer-with-mode [data-testid="copilot-chat-input"] > div > :last-child button {
+  /* Square on the left, where the mode button abuts; the send button's own
+     18px radius stays on the right. */
+  border-radius: 0 18px 18px 0;
+}
+
+.composer-with-mode [data-testid="copilot-chat-input"] > div > :last-child button:disabled:hover {
+  /* With an empty composer both halves show the same fill, so they hover alike
+     (the mode button's own hover is on its class in mode-selector). An enabled
+     send button is CopilotKit's black "ready" state and keeps its own hover. */
+  background-color: rgba(0, 0, 0, 0.13);
+}
+
+.composer-with-mode .agent-mode-control {
+  /* Flush against the send button's left edge, from the wrapper's right edge:
+     16px (CopilotKit insets the card by px-4) + 12px (card padding) + 36px
+     (send button) + 10px (the margin of the wrapper CopilotKit puts it in).
+     The wrapper is the card's height, so 50% centres the 36px button on it.
+     The z-index beats the input wrapper's own `z-20`, which would otherwise
+     paint the white card over the button — and its list, which opens upward
+     over the transcript. */
+  position: absolute;
+  right: 74px;
+  top: 50%;
+  z-index: 30;
+  transform: translateY(-50%);
+}
 [data-copilotkit] [data-testid="copilot-user-message"] > div {
   border-radius: calc(var(--radius) * 0.5);
   font-size: unset;
