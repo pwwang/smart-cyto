@@ -1,5 +1,5 @@
-import { renderHook, act } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, renderHook, act } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MODE_STORAGE_KEY, useAgentMode } from "./use-agent-mode";
 
 function fakeAgent(state: Record<string, unknown> = {}) {
@@ -9,6 +9,9 @@ function fakeAgent(state: Record<string, unknown> = {}) {
 
 describe("useAgentMode", () => {
   beforeEach(() => localStorage.clear());
+  // No auto-cleanup in this repo (no vitest globals/setup file), so unmount
+  // explicitly rather than leaving a hook mounted for the next case.
+  afterEach(cleanup);
 
   it("defaults to Agent and writes it to the agent", () => {
     const { agent, setState } = fakeAgent({ async_tasks: [] });
