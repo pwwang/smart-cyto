@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Streamdown } from "streamdown";
 import {
   Boxes,
   ChevronRight,
   Database,
   Download,
+  EyeOff,
   FileJson,
   FileText,
   Image as ImageIcon,
@@ -14,10 +16,15 @@ import {
   Table,
 } from "lucide-react";
 import {
+  PREVIEWABLE_KINDS,
   useArtifacts,
   type Artifact,
   type ArtifactKind,
 } from "@/hooks/use-artifacts";
+import {
+  useArtifactPreview,
+  type ArtifactPreview,
+} from "@/hooks/use-artifact-preview";
 import { Spinner } from "@/components/ui/spinner";
 
 const KIND_ICONS: Record<ArtifactKind, typeof ImageIcon> = {
@@ -25,6 +32,7 @@ const KIND_ICONS: Record<ArtifactKind, typeof ImageIcon> = {
   table: Table,
   object: Boxes,
   report: FileText,
+  markdown: FileText,
   data: FileJson,
   log: ScrollText,
   internal: Database,
@@ -39,7 +47,11 @@ const GROUPS: Array<{
   { key: "plots", label: "Plots", kinds: ["plot"] },
   { key: "tables", label: "Tables", kinds: ["table"] },
   { key: "objects", label: "Objects", kinds: ["object"] },
-  { key: "reports", label: "Reports & data", kinds: ["report", "data"] },
+  {
+    key: "reports",
+    label: "Reports & data",
+    kinds: ["report", "markdown", "data"],
+  },
   {
     key: "files",
     label: "Session files",
@@ -47,6 +59,11 @@ const GROUPS: Array<{
     collapsed: true,
   },
 ];
+
+/** Plots render from their URL; everything else opens the text overlay. */
+function isPreviewable(artifact: Artifact): boolean {
+  return artifact.kind === "plot" || PREVIEWABLE_KINDS.has(artifact.kind);
+}
 
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -85,17 +102,41 @@ function DownloadLink({ artifact }: { artifact: Artifact }) {
   );
 }
 
-function ArtifactRow({ artifact }: { artifact: Artifact }) {
+function ArtifactRow({
+  artifact,
+  onOpen,
+}: {
+  artifact: Artifact;
+  onOpen: (() => void) | null;
+}) {
   const Icon = KIND_ICONS[artifact.kind];
   return (
     <div className="flex items-center gap-2 rounded-md px-2 py-1.5 tabular-nums hover:bg-stone-100 dark:hover:bg-stone-800">
       <Icon className="w-3.5 h-3.5 shrink-0 text-stone-400 dark:text-stone-500" />
-      <span
-        className="min-w-0 flex-1 truncate text-xs text-stone-600 dark:text-stone-400"
-        title={artifact.rel_path}
-      >
-        {artifact.name}
-      </span>
+      {onOpen ? (
+        <button
+          onClick={onOpen}
+          title={`Preview ${artifact.name}`}
+          className="min-w-0 flex-1 truncate text-left text-xs text-stone-600 hover:text-stone-900 hover:underline dark:text-stone-400 dark:hover:text-stone-100"
+        >
+          {artifact.name}
+        </button>
+      ) : (
+        // Not a dead click target: the row stays inert and *says* why, rather
+        // than looking clickable and silently doing nothing.
+        <span
+          className="min-w-0 flex-1 truncate text-xs text-stone-400 dark:text-stone-500"
+          title={`${artifact.rel_path} — no preview for this file type`}
+        >
+          {artifact.name}
+        </span>
+      )}
+      {!onOpen && (
+        <EyeOff
+          aria-hidden
+          className="w-3 h-3 shrink-0 text-stone-300 dark:text-stone-600"
+        />
+      )}
       <span className="shrink-0 text-[10px] text-stone-400 dark:text-stone-500">
         {formatSize(artifact.size)}
       </span>
@@ -147,12 +188,158 @@ function PlotTile({
   );
 }
 
-/** Local overlay — the chat layout's report viewer is an iframe for HTML. */
+function TablePreview({ preview }: { preview: ArtifactPreview }) {
+  const columns = preview.columns ?? [];
+  const rows = preview.rows ?? [];
+  return (
+    <table className="w-full border-collapse text-sm tabular-nums">
+      <thead>
+        <tr>
+          {columns.map((column, i) => (
+            <th
+              key={i}
+              className="sticky top-0 border-b border-[var(--border)] bg-stone-100 px-2 py-1 text-left font-semibold text-stone-600 dark:bg-stone-800 dark:text-stone-300"
+            >
+              {column}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, r) => (
+          <tr
+            key={r}
+            className="odd:bg-white even:bg-stone-50 dark:odd:bg-stone-900 dark:even:bg-stone-950"
+          >
+            {row.map((cell, c) => (
+              <td
+                key={c}
+                className="border-b border-[var(--border)] px-2 py-0.5 whitespace-nowrap text-stone-600 dark:text-stone-400"
+              >
+                {cell}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** The overlay body once the head has arrived — one renderer per kind. */
+function PreviewBody({
+  preview,
+  name,
+}: {
+  preview: ArtifactPreview;
+  name: string;
+}) {
+  if (!preview.previewable) {
+    // Reachable for a row the panel offered optimistically (or a `.csv` that
+    // turned out to be binary): say so, never render an empty box.
+    return (
+      <p className="p-4 text-sm text-stone-500 dark:text-stone-400">
+        {preview.reason === "binary"
+          ? "This file is binary — there is nothing to show as text. Use Download to inspect it."
+          : "No preview for this file type. Use Download to inspect it."}
+      </p>
+    );
+  }
+  switch (preview.kind) {
+    case "table":
+      return <TablePreview preview={preview} />;
+    case "markdown":
+      return (
+        <div className="p-4 text-sm text-stone-700 dark:text-stone-300">
+          <Streamdown>{preview.text ?? ""}</Streamdown>
+        </div>
+      );
+    case "report":
+      // The report's own HTML, sandboxed: `sandbox=""` drops every capability
+      // (scripts, same-origin, forms, navigation), so a report can lay itself
+      // out but cannot reach the app around it. `srcDoc` rather than the
+      // /resource/ URL keeps the preview honest about the byte cap — what is
+      // shown is the head that was read, and the notice above says so.
+      //
+      // A viewport height, not `h-full`: the overlay is sized by its content
+      // (up to `max-h-[85vh]`), so a percentage height here has nothing
+      // definite to resolve against and collapses to nothing.
+      return (
+        <iframe
+          title={`Preview of ${name}`}
+          srcDoc={preview.text ?? ""}
+          sandbox=""
+          className="h-[70vh] w-full border-0 bg-white"
+        />
+      );
+    default:
+      return (
+        <pre className="p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-stone-700 dark:text-stone-300">
+          {preview.text}
+        </pre>
+      );
+  }
+}
+
+/**
+ * Fetches the head for a text-kind artifact — the one place a preview is
+ * requested, and it only mounts when a row is opened.
+ */
+function TextPreview({
+  sessionId,
+  artifact,
+}: {
+  sessionId: string | null;
+  artifact: Artifact;
+}) {
+  const state = useArtifactPreview(sessionId, artifact.rel_path);
+
+  if (state.status === "loading") {
+    return (
+      <div className="flex flex-1 items-center justify-center">
+        <Spinner size="md" />
+      </div>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <p className="p-4 text-sm text-red-500 dark:text-red-400">
+        {state.message}
+      </p>
+    );
+  }
+
+  const { preview } = state;
+  return (
+    <>
+      {preview.truncated && (
+        <p className="shrink-0 border-b border-[var(--border)] bg-amber-50 px-4 py-1.5 text-[11px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-500">
+          Showing the first {preview.lines_shown} lines of a file that is{" "}
+          {formatSize(preview.total_size)}
+          {preview.total_lines != null
+            ? ` (${preview.total_lines} lines in total).`
+            : " — download it to see the rest."}
+        </p>
+      )}
+      <div className="min-h-0 flex-1 overflow-auto p-4">
+        <PreviewBody preview={preview} name={artifact.name} />
+      </div>
+    </>
+  );
+}
+
+/**
+ * Local overlay, hosting every kind: plots render from their URL, tables and
+ * markdown and logs render from a preview fetched on open. The panel is only
+ * 320px wide, so the text kinds belong here rather than inline in a row.
+ */
 function PreviewOverlay({
   artifact,
+  sessionId,
   onClose,
 }: {
   artifact: Artifact;
+  sessionId: string | null;
   onClose: () => void;
 }) {
   useEffect(() => {
@@ -174,16 +361,28 @@ function PreviewOverlay({
           <span className="truncate text-sm font-semibold text-stone-700 dark:text-stone-300">
             {artifact.rel_path}
           </span>
-          <button
-            onClick={onClose}
-            className="rounded-md px-2 py-1 text-sm text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800"
-            aria-label="Close preview"
-          >
-            ✕
-          </button>
+          <span className="flex shrink-0 items-center gap-2">
+            <span className="text-[11px] tabular-nums text-stone-400 dark:text-stone-500">
+              {formatSize(artifact.size)}
+            </span>
+            <DownloadLink artifact={artifact} />
+            <button
+              onClick={onClose}
+              className="rounded-md px-2 py-1 text-sm text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800"
+              aria-label="Close preview"
+            >
+              ✕
+            </button>
+          </span>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto bg-stone-50 p-2 dark:bg-stone-950">
-          <img src={artifact.url} alt={artifact.name} className="mx-auto" />
+        <div className="flex min-h-0 flex-1 flex-col bg-stone-50 dark:bg-stone-950">
+          {artifact.kind === "plot" ? (
+            <div className="min-h-0 flex-1 overflow-auto p-2">
+              <img src={artifact.url} alt={artifact.name} className="mx-auto" />
+            </div>
+          ) : (
+            <TextPreview sessionId={sessionId} artifact={artifact} />
+          )}
         </div>
       </div>
     </div>
@@ -278,6 +477,11 @@ export function ArtifactPanel({ sessionId }: { sessionId: string | null }) {
                         <ArtifactRow
                           key={artifact.rel_path}
                           artifact={artifact}
+                          onOpen={
+                            isPreviewable(artifact)
+                              ? () => setPreview(artifact)
+                              : null
+                          }
                         />
                       ))}
                     </div>
@@ -290,7 +494,11 @@ export function ArtifactPanel({ sessionId }: { sessionId: string | null }) {
       </div>
 
       {preview && (
-        <PreviewOverlay artifact={preview} onClose={() => setPreview(null)} />
+        <PreviewOverlay
+          artifact={preview}
+          sessionId={sessionId}
+          onClose={() => setPreview(null)}
+        />
       )}
     </div>
   );

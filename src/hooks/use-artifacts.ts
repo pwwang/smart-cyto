@@ -7,9 +7,24 @@ export type ArtifactKind =
   | "table"
   | "object"
   | "report"
+  | "markdown"
   | "data"
   | "log"
   | "internal";
+
+/**
+ * The kinds the preview endpoint will serve (it refuses the rest without
+ * reading them). Mirrored here so a row can offer a preview affordance
+ * without asking the server first — the server still has the last word, and
+ * an opened row that turns out to be binary says so in the overlay.
+ */
+export const PREVIEWABLE_KINDS: ReadonlySet<ArtifactKind> = new Set([
+  "table",
+  "report",
+  "markdown",
+  "data",
+  "log",
+]);
 
 export interface Artifact {
   name: string;
