@@ -39,11 +39,41 @@ app = FastAPI(title="Session Server", version="0.1.0")
 # ---------------------------------------------------------------------------
 
 
+def _session_has_files(session_id: str) -> bool:
+    """Whether the session has anything on disk (a transcript's artifacts).
+
+    Presence of the directory alone is not enough — an empty one is what a
+    session that never ran anything leaves behind. Only the top level is
+    looked at: one entry is all the caller needs, and the walk that lists
+    them already exists at ``/artifacts/{session_id}``.
+    """
+    try:
+        return next(session_directory(session_id).iterdir(), None) is not None
+    except OSError:
+        return False  # missing, unreadable, or not a directory
+    except HTTPException:
+        # An id that cannot address a session directory (a multi-part or ".."
+        # one — POST /sessions accepts an explicit thread_id) is a row with
+        # nothing on disk, not a reason to fail the whole listing.
+        return False
+
+
 @app.get("/sessions")
 async def handle_list_sessions(request: Request):
     limit = int(request.query_params.get("limit", 50))
     offset = int(request.query_params.get("offset", 0))
-    return JSONResponse(await asyncio.to_thread(list_sessions, limit=limit, offset=offset))
+
+    def _list() -> list[dict]:
+        # A session driven straight through the platform API never bumps
+        # updated_at, so its row alone can't say whether it is empty. The
+        # filesystem can — and the UI needs that to tell an unused row from
+        # a real session whose transcript it cannot load.
+        rows = list_sessions(limit=limit, offset=offset)
+        for row in rows:
+            row["has_files"] = _session_has_files(row["thread_id"])
+        return rows
+
+    return JSONResponse(await asyncio.to_thread(_list))
 
 
 # ---------------------------------------------------------------------------
