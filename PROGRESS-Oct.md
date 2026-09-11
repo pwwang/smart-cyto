@@ -186,3 +186,28 @@ beneath**.
   it, the fade `pointer-events: none`, **nothing pinned at `scrollTop` 0**, and clicking "3 of 5" moved `scrollTop`
   5035 → 1642 with no class change on any request.
 - Tests: **100 passed** across 10 files (+14), `npm run build` clean, and the result checked by eye in the live app.
+
+## Sticky request boxes revised: pill on top, and no floating
+
+Owner feedback after using the first version: the "+N earlier" pill belongs **above** the rows, and the stack should
+not float — it should take space in the message area. Both applied, and the consequence of the second one had to be
+handled at the source.
+
+- The `+N earlier` / `− hide earlier` control is now the strip's **topmost line**, above the request rows.
+- The stack is an **in-flow header strip** at the top of the message area (`position: static`, `shrink-0`,
+  `bg-[var(--secondary)]`, a hairline `border-b`, `--radius-block` corners). Measured: hidden → scroller 24→825
+  (801px); shown → strip 24→133.5 and scroller 133.5→825 (692px) — the transcript is **pushed down**, with
+  `strip.bottom − scroller.top = 0.0`. With nothing pinned there is no strip and **no reserved space**.
+- The **gradient fade was removed**: its only job was masking messages sliding under a floating stack, and in flow
+  there is nothing to mask. No fade node remains in the DOM.
+- **The hazard this created was fixed at the measurement, not papered over.** Showing the strip shrinks the scroller,
+  so a viewport-relative pin decision oscillates: strip appears → a request unpins → strip hides → content shifts
+  back. Pinning now measures in the **scroller's content coordinates**
+  (`origin = scroller.getBoundingClientRect().top − scrollTop`; pinned when `bottom < scrollTop`), so the decision
+  cannot depend on the strip's own height. Verified live: a 21-step sweep across the boundary reads
+  `0,1,1,1,1,1,2,2,3,3…3` — monotonic — and 10 samples × 4 probe offsets gave one distinct state each.
+- Clicking a row scrolls to the message's own cached content offset minus an 8px gap (`scrollTop` 5144 → 1752, the
+  target's top 87.2 against the scroller's 79.5 — fully visible, **no highlight**, no class change). That replaces the
+  old "stack height + 8px" offset, which only made sense while the stack floated.
+- Tests **102 passed** (10 files), `npm run build` clean, console clean across a full scroll and a click, and the
+  result checked by eye in the live app.

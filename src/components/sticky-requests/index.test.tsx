@@ -7,7 +7,7 @@ afterEach(cleanup);
 interface Request {
   id: string;
   text: string;
-  /** Distance from the scroller's top edge; negative once scrolled past. */
+  /** Viewport rect, as `getBoundingClientRect()` returns it. */
   top: number;
   bottom: number;
 }
@@ -30,10 +30,14 @@ function rect(top: number, bottom: number) {
  * jsdom has no layout, so the geometry is stubbed element by element. What
  * each stub means is the pure module's contract (see sticky-requests.test.ts);
  * this side only checks what the component does with the result.
+ *
+ * The scroller is stubbed 24px down the page, as the live one is, so these
+ * viewport rects are not already the content coordinates the component pins
+ * in — it has to do the conversion itself.
  */
 function scrollerOf(requests: Request[], scrollTop = 0) {
   const scroller = document.createElement("div");
-  scroller.getBoundingClientRect = () => rect(0, 800);
+  scroller.getBoundingClientRect = () => rect(24, 824);
   Object.defineProperty(scroller, "scrollTop", { value: scrollTop, writable: true });
 
   for (const request of requests) {
@@ -129,6 +133,30 @@ describe("StickyRequests", () => {
     expect(screen.getByTestId("sticky-request-pill").textContent).toBe("+2 earlier");
   });
 
+  it("puts the pill above the rows it stands for", () => {
+    renderStack(transcript());
+
+    const pill = screen.getByTestId("sticky-request-pill");
+    const list = screen.getByTestId("sticky-request-list");
+
+    expect(
+      pill.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it("is an in-flow header strip — not positioned over the transcript, no fade", () => {
+    renderStack(transcript());
+
+    const strip = screen.getByTestId("sticky-requests");
+
+    expect(strip.className).not.toContain("absolute");
+    expect(strip.className).not.toContain("fixed");
+    expect(strip.className).toContain("shrink-0");
+    // The transcript starts below the strip, so there is nothing to mask.
+    expect(strip.className).toContain("border-b");
+    expect(screen.queryByTestId("sticky-requests-fade")).toBeNull();
+  });
+
   it("expands the full pinned list from the pill and collapses again", () => {
     renderStack(transcript());
 
@@ -140,22 +168,19 @@ describe("StickyRequests", () => {
     expect(screen.getAllByTestId("sticky-request-row")).toHaveLength(3);
   });
 
-  it("scrolls the scrolled-to message clear of the stack, without a highlight", () => {
+  it("scrolls the clicked message to the top of the scroller, without a highlight", () => {
     const scrollTo = vi.fn();
     Element.prototype.scrollTo = scrollTo;
     const { scroller } = renderStack(transcript(), 400);
-    // jsdom reports no layout for the stack itself; give it a height so the
-    // clearance it must leave is a real number.
-    Object.defineProperty(screen.getByTestId("sticky-requests"), "offsetHeight", {
-      value: 90,
-    });
     const target = scroller.querySelector<HTMLElement>('[data-request-id="r4"]')!;
     const before = target.className;
 
     fireEvent.click(screen.getAllByTestId("sticky-request-row")[1]);
 
-    // 400 (scrollTop) + -200 (r4's top) − 90 (stack) − 8 (gap)
-    expect(scrollTo).toHaveBeenCalledWith({ top: 102, behavior: "smooth" });
+    // r4 sits at -200 on the page, the scroller's box at 24: -200 − (24 − 400)
+    // = 176 in the scroller's content, less 8 for a little air. Nothing floats
+    // over the transcript, so no stack height is subtracted.
+    expect(scrollTo).toHaveBeenCalledWith({ top: 168, behavior: "smooth" });
     expect(target.className).toBe(before);
     expect(target.className).not.toMatch(/highlight|flash|ring/);
   });
