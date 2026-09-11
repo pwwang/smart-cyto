@@ -211,3 +211,58 @@ handled at the source.
   old "stack height + 8px" offset, which only made sense while the stack floated.
 - Tests **102 passed** (10 files), `npm run build` clean, console clean across a full scroll and a click, and the
   result checked by eye in the live app.
+
+## Composer modes: Agent / Plan / Ask
+
+Owner: replace the plan-command idea with three modes in the composer — **Agent** (works normally), **Plan** (proposes
+an editable plan and waits for approval), **Ask** (answers without calling any tool). Two premises were probed before
+any UI existed, and both earned their keep: a middleware can strip tools, and a frontend `setState` reaches it.
+
+**A mode is agent state plus a middleware, never message rewriting.** `mode` is a key in the graph state; the frontend
+writes it with a spread `setState` (it *replaces*), the hook mirrors the preference from
+`localStorage["smart-cyto:agent-mode"]` on mount and on every change, and `agent/src/mode_middleware.py` turns it into
+behaviour: Plan appends its instruction and keeps every tool, Ask appends the refusal *and* hands the handler
+`request.override(tools=[], tool_choice="none")`, anything else passes through. These graphs run the **async** path, so
+the override must go to an awaited handler — the first probe delegated to the sync method and the run died at the model
+step with `AttributeError: 'coroutine' object has no attribute 'result'`. One source per mode: the two instructions
+live in `agent/src/prompts/mode_plan.md` / `mode_ask.md`, are read once at import, and are referenced by the new
+`## Modes` section of `main_sys.md` rather than duplicated in it.
+
+**The control is an icon button joined to send.** The first pass shipped a native `<select>` and the owner rejected its
+look: icon-only, seated inside the composer card immediately left of the send button, sharing an edge, `Bot` /
+`ListTodo` / `MessageCircleQuestion` from lucide, round on the outer corners and square on the shared one. The send
+button is CopilotKit's element, so this is a scoped override on `[data-testid="copilot-chat-input"]` — its last grid
+cell reserves one button width and its own left corners are squared — commented where the next reader meets it, because
+it tracks someone else's DOM. Proven by rect arithmetic rather than by eye (the seam is deliberately low-contrast):
+mode `1106-1142`, send `1142-1178`, both 36×36, 22px from the card's edge. Picking a mode collapses the list and swaps
+the glyph. The owner picked the icon stance from a sketch mocked on the composer's measured values and rendered with
+the repo's own lucide install.
+
+**Plan mode's protocol needed the card its original plan never built.** `propose_plan` is a frontend HITL tool
+(`useHumanInTheLoop`, mirroring `use-ask-user-question.tsx`) that renders an editable plan card; the earlier
+plan-mode plan specified it, was superseded before implementation, and its successor listed the card as "untouched" —
+so the mode's instruction named a tool that existed nowhere. Grepping the tree for every symbol a plan names is what
+caught it, and the superseded plan's own blocks supplied the code. The args schema is
+`{goal, steps[2..12], assumptions, open_questions}`, the tool result is JSON `{status, plan, notes}`, and the read-only
+record left after a decision lists the *returned* plan and says "Approved — <notes>" (the block specified
+`Decision: {String(result)}`, which dumped the raw JSON into the transcript).
+
+**The live gate, scored from the thread's own records instead of the transcript's prose** — the page text of the
+session the app happened to have open also contained the tool names, so a naive text search reported "tools ran before
+the card" while it was reading an older session. In mode `plan`, with the real request "Run the full pipeline on the
+staged samples: discover, QC, cluster, annotate, then report the cluster-to-cell-type table":
+
+- **`propose_plan` was the first tool call of the turn** — nothing ran before it — and it arrived with 7 steps;
+- after editing step 1, adding an 8th step and typing a note, the result the agent received carried
+  `"status":"approved"`, both edited steps and the note: the user's edits are what the agent agreed to;
+- `write_todos` fired immediately after approval, then `check_mcp`, `get_seurat_object_status`, a discovery subagent
+  and a clarifying question, with statuses advancing.
+
+Two gaps measured in that run were fixed as instruction text rather than code: the result's status vocabulary is now
+named (it was inferable only from raw JSON), and the approved steps are now the todos "one per step, in the user's
+wording" — the agent had re-worded them, dropping the edits' own text.
+
+Tests: agent **124 passed** — the four mode tests included, with two defects in the plan's own test block repaired (a
+stub whose `override()` returned `self` cannot observe the middleware, and `str(message.content)` escapes the newlines
+of a multi-line instruction, so the assertion could never match) — and the frontend suite **136 passed** across 16
+files, `tsc --noEmit` clean, `npm run build` clean.
