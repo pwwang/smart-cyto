@@ -27,7 +27,7 @@ agent = create_deep_agent(
     model=model,
     tools=[check_mcp, *get_mcp_tools("smart-cyto-main")],
     middleware=[
-        # Phase 0 probe: strips every tool when PROBE_MODE is "ask". First in
+        # Enforces the composer's mode: strips every tool in ask, appends the mode's instruction in plan/ask. First in
         # the list so the override is the outermost model-call wrapper.
         ModeMiddleware(),
         # deepagents 0.7 no longer installs TodoListMiddleware by default
