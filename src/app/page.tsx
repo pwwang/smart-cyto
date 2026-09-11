@@ -8,6 +8,7 @@ import { ArtifactPanel } from "@/components/artifact-panel";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
+import { useProposePlan } from "@/hooks/use-propose-plan";
 import { useAgentMode } from "@/hooks/use-agent-mode";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
@@ -96,6 +97,7 @@ export default function HomePage() {
   useGenerativeUIExamples();
   useSuggestions();
   useAskUserQuestion();
+  useProposePlan();
 
   const {
     currentSessionId,
