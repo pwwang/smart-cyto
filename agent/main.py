@@ -6,6 +6,7 @@ It defines the workflow graph, state, tools, nodes and edges.
 from pathlib import Path
 from copilotkit import CopilotKitMiddleware
 from deepagents import create_deep_agent
+from langchain.agents.middleware import TodoListMiddleware
 
 # Apply patches before creating the agent (must precede create_deep_agent).
 import src.patches  # noqa: F401 — monkey-patches deepagents for session_id sharing
@@ -25,6 +26,11 @@ agent = create_deep_agent(
     model=model,
     tools=[check_mcp, *get_mcp_tools("smart-cyto-main")],
     middleware=[
+        # deepagents 0.7 no longer installs TodoListMiddleware by default
+        # (no write_todos, no todos channel, no planning prose). This project's
+        # recorded runs used write_todos, and plan mode needs the todos channel.
+        # Single-purpose subagents deliberately go without it.
+        TodoListMiddleware(),
         AutoCheckAsyncTasksMiddleware(),
         CopilotKitMiddleware(),  # type: ignore
         AutoTitleMiddleware(),
