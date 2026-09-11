@@ -129,3 +129,30 @@ the table rule was retargeted after the first attempt matched nothing (streamdow
 back afterwards; the numbers reproduced across two runs.
 
 Tests **68 passed** (8 files), `npm run build` clean, and the result checked by eye in the live app.
+
+## Artifact previews for text-like files
+
+Owner: "Add preview for the artifacts. We already have it for plots, add for other file types, if binary, we can't
+preview, but files like txt, tsv, markdown, etc, we can do. If the files are too big, just show first lines for
+preview."
+
+- New agent-side `GET /artifacts/{session_id}/preview?path=<rel_path>`: reads at most **64 KiB** from the head (a
+  glance, never the file) and at most 50 table rows, and refuses `object`/`internal` kinds **without reading a byte**
+  — a NUL byte or a non-UTF-8 head is `reason: "binary"`. The client-supplied path is hostile input: empty,
+  absolute, any `..` segment, or a resolved path outside the session is a 400 before the filesystem is touched; a
+  well-formed but missing path is 404. Nested listing paths resolve (`seurat_analysis-output/qc_report.html`).
+- Tables parse with `csv.reader` and a delimiter chosen by extension — quoting and embedded delimiters are the
+  stdlib's problem, not a split's — and a row cut mid-field by the byte cap is dropped rather than shown half.
+  `truncated` is always explicit, `total_size` always present, and `total_lines` only when the file was fully in
+  hand: a preview never scans to the end just to count.
+- Frontend: previews are **lazy** (fetched when a row is opened, never during the 5 s listing poll) and render in the
+  overlay the plots already use — the panel is 320 px wide, so a table or a rendered report belongs in a bigger
+  surface. Markdown via Streamdown, JSON/log/text preformatted, the HTML report in a **sandboxed** iframe, csv/tsv as
+  a real table, with an explicit truncation notice ("showing the first N lines of a file that is X") and a Download
+  action. Rows that cannot preview keep their download link and say so instead of looking inert.
+- Verified live against the real session: `samples.tsv` → 12 rows, 1.4 KB response; `cluster_markers.csv` (1.4 MB) →
+  64 KiB read, 50 rows, **3.1 KB** response; `cell_types.json`/`seurat_object.json` pretty-printed; `seurat_analysis.log`
+  62 lines; `qc_report.html` 37 lines; `seurat_object.qs2` (382 MB) and `seurat_analysis.db` → `previewable: false`,
+  `bytes_read: 0`; and `../../../../etc/passwd`, `/etc/passwd`, `../seurat_object.qs2` → HTTP 400 `Invalid path`.
+  The cap is the point: a 1.4 MB table previews for 3 KB of traffic, and the 382 MB object costs one `stat()`.
+- Tests: vitest **86 passed** (8 files, +18), the new pytest file **30 passed** (no R daemon), `npm run build` clean.

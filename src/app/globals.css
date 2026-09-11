@@ -229,4 +229,12 @@ html {
  */
 [data-copilotkit] [data-streamdown="table-wrapper"] {
   font-variant-numeric: tabular-nums;
+  overflow-x: auto;
+}
+
+[data-copilotkit] [data-testid="copilot-chat-input"] {
+  border-radius: var(--radius);
+}
+[data-copilotkit] [data-testid="copilot-chat-input"] > div {
+  padding-block: calc(var(--cpk-spacing) * 1);
 }

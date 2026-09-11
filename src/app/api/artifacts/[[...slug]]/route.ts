@@ -4,6 +4,9 @@ import { getAgentUrl } from "@/lib/agent-url";
 /**
  * Proxy /api/artifacts/<session_id> to the agent server's session listing.
  *
+ * The `[[...slug]]` catch-all carries the preview route too — its `?path=`
+ * query is forwarded verbatim, so both endpoints share this one proxy.
+ *
  * Same request-time proxy pattern as /resource/*: the agent owns the
  * filesystem, so the list is read there and the browser only ever talks to
  * this origin. Status codes pass through — an unknown session is the agent's
@@ -16,7 +19,7 @@ export async function GET(
   const { slug = [] } = await params;
   const target = `${getAgentUrl()}/artifacts/${slug
     .map(encodeURIComponent)
-    .join("/")}`;
+    .join("/")}${req.nextUrl.search}`;
   try {
     const res = await fetch(target);
     return new Response(res.body, {

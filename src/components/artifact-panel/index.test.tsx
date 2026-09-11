@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { ArtifactPanel, formatSize } from "./index";
-import type { Artifact } from "@/hooks/use-artifacts";
+import type { ArtifactPreviewState } from "@/hooks/use-artifact-preview";
+import {
+  PREVIEWABLE_KINDS,
+  type Artifact,
+} from "@/hooks/use-artifacts";
 
 // The panel renders whatever the hook reports; stub it per test so the
 // grouping, formatting and state branches are asserted directly.
@@ -12,11 +17,55 @@ const mocks = vi.hoisted(() => ({
     error: null as string | null,
     refresh: vi.fn(),
   },
+  // Every `relPath` the panel asked the agent for. Empty means nothing was
+  // fetched — which is the assertion the "lazy" tests hang on.
+  previewCalls: [] as string[],
+  preview: { status: "loading" } as ArtifactPreviewState,
 }));
 
 vi.mock("@/hooks/use-artifacts", () => ({
   useArtifacts: () => mocks.state,
+  PREVIEWABLE_KINDS: new Set(["table", "report", "markdown", "data", "log"]),
 }));
+
+vi.mock("@/hooks/use-artifact-preview", () => ({
+  useArtifactPreview: (_sessionId: string | null, relPath: string) => {
+    mocks.previewCalls.push(relPath);
+    return mocks.preview;
+  },
+}));
+
+vi.mock("streamdown", () => ({
+  Streamdown: ({ children }: { children: ReactNode }) => (
+    <span data-testid="streamdown">{children}</span>
+  ),
+}));
+
+function showPreview(preview: ArtifactPreviewState) {
+  mocks.preview = preview;
+}
+
+/** The shape the agent returns for a `kind`. */
+function previewFor(
+  overrides: Partial<Extract<ArtifactPreviewState, { status: "ready" }>["preview"]>
+) {
+  showPreview({
+    status: "ready",
+    preview: {
+      previewable: true,
+      kind: "table",
+      rel_path: "cluster_markers.csv",
+      size: 1024,
+      total_size: 1024,
+      mime: "text/csv",
+      truncated: false,
+      bytes_read: 1024,
+      lines_shown: 3,
+      total_lines: 3,
+      ...overrides,
+    },
+  });
+}
 
 function artifact(overrides: Partial<Artifact> = {}): Artifact {
   const name = overrides.name ?? "8.png";
@@ -37,6 +86,8 @@ beforeEach(() => {
   mocks.state.isLoading = false;
   mocks.state.error = null;
   mocks.state.refresh = vi.fn();
+  mocks.previewCalls = [];
+  mocks.preview = { status: "loading" };
 });
 
 afterEach(cleanup);
@@ -166,5 +217,234 @@ describe("ArtifactPanel", () => {
     fireEvent.click(screen.getByTitle("Refresh artifacts"));
 
     expect(mocks.state.refresh).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ArtifactPanel preview", () => {
+  const table = artifact({
+    name: "cluster_markers.csv",
+    rel_path: "cluster_markers.csv",
+    kind: "table",
+    ext: ".csv",
+  });
+  const qs2 = artifact({
+    name: "seurat_object.qs2",
+    rel_path: "seurat_object.qs2",
+    kind: "object",
+    ext: ".qs2",
+    size: 400724801,
+  });
+
+  it("fetches nothing until a row is clicked", () => {
+    mocks.state.artifacts = [table, qs2];
+
+    render(<ArtifactPanel sessionId="s1" />);
+
+    // The 5 s poll refreshes the listing; it must never drag a preview with
+    // it, and a row that is merely on screen must not be fetched.
+    expect(mocks.previewCalls).toEqual([]);
+  });
+
+  it("opens a table preview on click, in the overlay", () => {
+    mocks.state.artifacts = [table];
+    previewFor({
+      kind: "table",
+      columns: ["cluster", "gene"],
+      rows: [
+        ["0", "CD3D"],
+        ["1", "IL7R"],
+      ],
+    });
+
+    const { container } = render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(mocks.previewCalls).toEqual(["cluster_markers.csv"]);
+    expect(document.querySelector(".z-50")).toBeTruthy();
+
+    const table_ = container.querySelector("table")!;
+    expect(table_).toBeTruthy();
+    // Header row distinguished from the body.
+    expect([...table_.querySelectorAll("th")].map((c) => c.textContent)).toEqual(
+      ["cluster", "gene"]
+    );
+    expect([...table_.querySelectorAll("td")].map((c) => c.textContent)).toEqual(
+      ["0", "CD3D", "1", "IL7R"]
+    );
+  });
+
+  it("renders markdown through Streamdown", () => {
+    mocks.state.artifacts = [
+      artifact({ name: "notes.md", rel_path: "notes.md", kind: "markdown", ext: ".md" }),
+    ];
+    previewFor({ kind: "markdown", text: "# Notes\n\nSome **markdown**." });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview notes.md"));
+
+    expect(screen.getByTestId("streamdown").textContent).toContain(
+      "Some **markdown**."
+    );
+  });
+
+  it.each([
+    ["json", "data", ".json", '{\n  "stage": "modified"\n}'],
+    ["log", "log", ".log", "load ok\nqc ok"],
+  ])("renders %s as preformatted text", (_label, kind, ext, text) => {
+    mocks.state.artifacts = [
+      artifact({
+        name: `file${ext}`,
+        rel_path: `file${ext}`,
+        kind: kind as Artifact["kind"],
+        ext,
+      }),
+    ];
+    previewFor({ kind, text });
+
+    const { container } = render(<ArtifactPanel sessionId="s1" />);
+    // Logs are tucked into the collapsed Session files group — expand it, as
+    // a user would.
+    if (kind === "log") fireEvent.click(screen.getByText("Session files"));
+    fireEvent.click(screen.getByTitle(`Preview file${ext}`));
+
+    expect(container.querySelector("pre")?.textContent).toBe(text);
+  });
+
+  it("renders an HTML report in a sandboxed iframe", () => {
+    mocks.state.artifacts = [
+      artifact({
+        name: "qc_report.html",
+        rel_path: "seurat_analysis-output/qc_report.html",
+        kind: "report",
+        ext: ".html",
+      }),
+    ];
+    previewFor({ kind: "report", text: "<html><body>QC</body></html>" });
+
+    const { container } = render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview qc_report.html"));
+
+    const iframe = container.querySelector("iframe")!;
+    expect(iframe).toBeTruthy();
+    // No capabilities at all: report HTML cannot script or navigate the app.
+    expect(iframe.getAttribute("sandbox")).toBe("");
+    expect(iframe.getAttribute("srcdoc")).toBe("<html><body>QC</body></html>");
+  });
+
+  it("says how much of a truncated file is on screen", () => {
+    mocks.state.artifacts = [table];
+    previewFor({
+      kind: "table",
+      columns: ["cluster", "gene"],
+      rows: [["0", "CD3D"]],
+      truncated: true,
+      total_size: 1430624,
+      lines_shown: 51,
+    });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(
+      screen.getByText(/Showing the first 51 lines of a file that is 1.4 MB/)
+    ).toBeTruthy();
+  });
+
+  it("names the total when the whole file was counted", () => {
+    mocks.state.artifacts = [table];
+    previewFor({
+      kind: "table",
+      columns: ["cluster", "gene"],
+      rows: [["0", "CD3D"]],
+      truncated: true,
+      lines_shown: 51,
+      total_lines: 18554,
+    });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(screen.getByText(/18554 lines in total/)).toBeTruthy();
+  });
+
+  it("shows no truncation notice for a file that fit", () => {
+    mocks.state.artifacts = [table];
+    previewFor({ kind: "table", columns: ["a"], rows: [["1"]] });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(screen.queryByText(/Showing the first/)).toBeNull();
+  });
+
+  it("shows a loading state while the head is in flight", () => {
+    mocks.state.artifacts = [table];
+    showPreview({ status: "loading" });
+
+    const { container } = render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(container.querySelector(".animate-spin")).toBeTruthy();
+    // The overlay is up and names the file while it waits — once in the row,
+    // once in the overlay header.
+    expect(screen.getAllByText("cluster_markers.csv")).toHaveLength(2);
+  });
+
+  it("shows a failed preview without breaking the panel", () => {
+    mocks.state.artifacts = [table];
+    showPreview({ status: "error", message: "Preview request failed (500)" });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(screen.getByText("Preview request failed (500)")).toBeTruthy();
+
+    // Closing it leaves the list intact and clickable again.
+    fireEvent.click(screen.getByLabelText("Close preview"));
+    expect(screen.getByText("cluster_markers.csv")).toBeTruthy();
+    expect(mocks.previewCalls).toEqual(["cluster_markers.csv"]);
+  });
+
+  it("reports a file the agent refused as binary", () => {
+    mocks.state.artifacts = [table];
+    previewFor({
+      previewable: false,
+      reason: "binary",
+      kind: "table",
+      columns: undefined,
+      rows: undefined,
+    });
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Preview cluster_markers.csv"));
+
+    expect(screen.getByText(/This file is binary/)).toBeTruthy();
+  });
+
+  it("leaves a binary row inert and says why, instead of doing nothing", () => {
+    mocks.state.artifacts = [qs2];
+
+    render(<ArtifactPanel sessionId="s1" />);
+
+    expect(screen.queryByTitle("Preview seurat_object.qs2")).toBeNull();
+    expect(
+      screen.getByTitle("seurat_object.qs2 — no preview for this file type")
+    ).toBeTruthy();
+    // It is not a dead button — the row is still there, with its download.
+    expect(screen.getByTitle("Download seurat_object.qs2")).toBeTruthy();
+    expect(mocks.previewCalls).toEqual([]);
+  });
+
+  it("agrees with the agent about which kinds are previewable", () => {
+    // The panel's affordance is a mirror of `_PREVIEWABLE_KINDS` in
+    // session_server.py — a kind on one side only would offer a preview the
+    // agent refuses, or hide one it would serve.
+    expect([...PREVIEWABLE_KINDS].sort()).toEqual([
+      "data",
+      "log",
+      "markdown",
+      "report",
+      "table",
+    ]);
   });
 });

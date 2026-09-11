@@ -5,7 +5,8 @@ Status: implemented (branch `copilotkit`, 2026-09-10).
 Scope: the right-hand **Artifacts** sidebar — what it shows, where the list comes from, and
 the endpoint contract behind it. Related reading:
 [data-object-lifecycle.md](data-object-lifecycle.md) for what the files *mean*
-(`seurat_object.qs2` stages, the autosave path); this document only covers listing them.
+(`seurat_object.qs2` stages, the autosave path); this document covers listing and previewing
+them.
 
 ## Intent
 
@@ -100,6 +101,67 @@ Every listed file must pass two checks, both applied to the **resolved** path:
    pointing outside the session.
 
 The walk descends at most 3 levels below the session root and skips directories past the cap.
+
+## Preview
+
+Plots already showed a thumbnail; everything else was a row with a download link. Previews extend that to the
+text-like kinds, with two invariants: **a preview is a glance, never the file**, and **a refused preview says why**.
+
+### Endpoint
+
+`GET /artifacts/{session_id}/preview?path=<rel_path>` — `rel_path` is exactly the listing's, so nested artifacts work
+(`seurat_analysis-output/qc_report.html`). The path arrives from the browser and is treated as hostile: empty,
+absolute, any `..` segment, or anything whose **resolved** path leaves the session root is a 400 before the filesystem
+is touched — the same resolved-path check the listing uses, which is what drops a symlink out of the session. A path
+that is well-formed but missing is a 404.
+
+| Field | Meaning |
+|---|---|
+| `previewable` | whether anything below is content |
+| `kind` | the listing's classification |
+| `reason` | `unsupported` (kind not previewable) or `binary` (NUL byte / not UTF-8) |
+| `truncated` | the head was cut, by bytes or by the row cap — always explicit |
+| `bytes_read` | what actually came off disk (`0` for a refused kind) |
+| `total_size` | always present, from `stat()` |
+| `lines_shown`, `total_lines` | `total_lines` only when the file was fully in hand; a preview never scans to the end just to count |
+| `text` / `columns` + `rows` | per kind |
+
+### Caps and kinds
+
+`PREVIEW_MAX_BYTES = 64 KiB`, `PREVIEW_MAX_ROWS = 50`. Read **once**, from the head:
+
+- `table` (csv/tsv) → header + up to 50 rows, parsed with `csv.reader` and the delimiter chosen by extension, so
+  RFC-4180 quoting and embedded delimiters are the stdlib's problem rather than a split's. It is not a CSV parser over
+  the whole file: a quoted field spanning the byte cap arrives unterminated, which raises — the fallback then keeps
+  the rows that did parse, and a row cut mid-field is dropped rather than shown half.
+- `data` (json) → pretty-printed when it parses, raw head when it does not (the common case for a cut head).
+- `log` / `markdown` / `report` (html) → text; the client renders markdown, and the report in a sandboxed iframe.
+- `plot` → not previewed here; the panel already has its `url` and draws the image itself.
+- `object`, `internal` → refused with `reason: "unsupported"` **without reading a byte** — that rule exists for the
+  382 MB `seurat_object.qs2` (observed: `bytes_read: 0`, a 192-byte response), and it is what keeps the SQLite queue
+  and its `-wal`/`-shm` journals out of the browser.
+
+### Verified against real artifacts
+
+| Artifact | Result |
+|---|---|
+| `samples.tsv` (1.1 KB) | table, 12 rows, not truncated, 1.4 KB response |
+| `cluster_markers.csv` (1.4 MB) | table, 64 KiB read → 50 rows, `truncated: true`, **3.1 KB** response |
+| `cell_types.json`, `seurat_object.json` | pretty-printed, complete |
+| `seurat_analysis.log` | 62 lines, complete |
+| `seurat_analysis-output/qc_report.html` | report, nested path resolves, 37 lines |
+| `seurat_object.qs2` (382 MB), `seurat_analysis.db` | `previewable: false`, `bytes_read: 0` |
+| `../../../../etc/passwd`, `/etc/passwd`, `../seurat_object.qs2` | HTTP 400 `Invalid path` |
+
+The cap is the point: a 1.4 MB marker table previews for 3 KB of traffic, and the 382 MB object costs one `stat()`.
+
+### Frontend
+
+Previews are **lazy** — fetched when a row is opened, never during the 5 s listing poll and never for the whole list —
+and they open in the **overlay** the plots already use, not inline: the panel is 320 px wide, and a table or a
+rendered report belongs in a bigger surface. The overlay carries the file name, its size, the rendered preview, an
+explicit truncation notice ("showing the first N lines of a file that is X") and a Download action. Rows that cannot
+preview keep their download link and say so rather than looking inert.
 
 ## Frontend
 
