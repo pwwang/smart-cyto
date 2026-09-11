@@ -21,11 +21,15 @@ from src.subagents.seurat_qc import spec as sqc_subagent
 from src.subagents.seurat_prep import spec as sp_subagent
 from src.tools import check_mcp
 from src.mcp_server import get_tools as get_mcp_tools
+from src.mode_middleware import ModeMiddleware
 
 agent = create_deep_agent(
     model=model,
     tools=[check_mcp, *get_mcp_tools("smart-cyto-main")],
     middleware=[
+        # Phase 0 probe: strips every tool when PROBE_MODE is "ask". First in
+        # the list so the override is the outermost model-call wrapper.
+        ModeMiddleware(),
         # deepagents 0.7 no longer installs TodoListMiddleware by default
         # (no write_todos, no todos channel, no planning prose). This project's
         # recorded runs used write_todos, and plan mode needs the todos channel.
