@@ -114,8 +114,14 @@ interface SubAgentMonitorProps {
 }
 
 export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
+  // CopilotKit 1.71 narrowed useAgent's contract: a bare `threadId` is no
+  // longer accepted, and the thread-scoped shape registers a PRIVATE agent
+  // instance that the chat does not run on — this panel would then read a
+  // state nobody writes. We bind to the shared registry instance instead,
+  // which is the one CopilotChat runs on, so agent.state below keeps
+  // reflecting the current thread. `threadId` is kept as the session
+  // identity this panel is mounted for (and by its callers/tests).
   const { agent } = useAgent({
-    threadId: threadId ?? undefined,
     updates: [UseAgentUpdate.OnStateChanged],
   });
   const [collapsed, setCollapsed] = useState(false);
