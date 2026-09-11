@@ -51,3 +51,18 @@ export type PlanStatus = "approved" | "revised" | "cancelled";
 export function planResult(status: PlanStatus, plan: Plan, notes = ""): string {
   return JSON.stringify({ status, plan, notes });
 }
+
+/** The decision the user made, parsed back out of the tool result the agent received. */
+export function decisionFrom(result: unknown): { status: string; plan: Plan; notes: string } {
+  try {
+    const parsed = JSON.parse(typeof result === "string" ? result : JSON.stringify(result ?? null));
+    return {
+      status: String(parsed?.status ?? "unknown"),
+      plan: normalizePlan(parsed?.plan),
+      notes: String(parsed?.notes ?? ""),
+    };
+  } catch {
+    // Not ours (or truncated): keep the text rather than showing nothing.
+    return { status: "unknown", plan: normalizePlan(null), notes: String(result ?? "") };
+  }
+}
