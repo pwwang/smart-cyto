@@ -95,7 +95,14 @@ export function ChatLayout({
 
   return (
     <div className="copilotKitChat flex flex-col h-full relative" onClick={handleClick}>
-      {/* Messages — scrollable, fills available space */}
+      {/* Requests scrolled out of view — a header strip in flow *above* the
+          scroller, so the transcript starts below it instead of under it.
+          Renders nothing (and reserves no space) while nothing is pinned.
+          Its pinning resets with the session because CopilotChat — this whole
+          subtree — is keyed on the session id in src/app/page.tsx. */}
+      <StickyRequests scrollRef={scrollContainerRef} />
+
+      {/* Messages — scrollable, fills the space the strip above leaves */}
       <div
         ref={scrollContainerRef}
         className="flex-1 min-h-0 overflow-y-auto"
@@ -103,11 +110,6 @@ export function ChatLayout({
         <div className="max-w-3xl mx-auto pb-2">{messageView}</div>
         <div ref={messagesEndRef} />
       </div>
-
-      {/* Requests scrolled out of view, pinned over the top of that scroller.
-          Its pinning resets with the session because CopilotChat — this whole
-          subtree — is keyed on the session id in src/app/page.tsx. */}
-      <StickyRequests scrollRef={scrollContainerRef} />
 
       {/* Suggestions — close above the input, always visible */}
       <div className="shrink-0 max-w-3xl mx-auto">{suggestionView}</div>

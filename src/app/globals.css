@@ -238,3 +238,8 @@ html {
 [data-copilotkit] [data-testid="copilot-chat-input"] > div {
   padding-block: calc(var(--cpk-spacing) * 1);
 }
+[data-copilotkit] [data-testid="copilot-user-message"] > div {
+  border-radius: calc(var(--radius) * 0.5);
+  font-size: unset;
+  line-height: unset;
+}
