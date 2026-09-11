@@ -156,3 +156,33 @@ preview."
   `bytes_read: 0`; and `../../../../etc/passwd`, `/etc/passwd`, `../seurat_object.qs2` → HTTP 400 `Invalid path`.
   The cap is the point: a 1.4 MB table previews for 3 KB of traffic, and the 382 MB object costs one `stat()`.
 - Tests: vitest **86 passed** (8 files, +18), the new pytest file **30 passed** (no R daemon), `npm run build` clean.
+
+## Sticky request boxes
+
+Owner: "when scrolling, I want the request boxes to stay at the top if they are going to be hidden due to scrolling.
+Multiple request message boxes should be stacked and they become anchors to scroll the page to the real position of
+the request messages." The four design answers: **cap at the last 3 plus a "+N earlier" pill that expands**; **one
+truncated line plus the position**; **click scrolls only, no highlight**; **float over the transcript with a soft fade
+beneath**.
+
+- Pinning lives in a **pure module** (`src/lib/sticky-requests.ts`): a request is pinned once its bottom is above the
+  scroller's top edge, the collapsed stack shows the last 3 (`STICKY_CAP`), and each label is the request's position
+  among **all** of a session's requests ("3 of 5") — not just among the pinned. DOM-free, so it is unit-tested under
+  jsdom, which has no layout.
+- Requests are marked through a **supported CopilotKit slot** — `MESSAGE_VIEW`'s `userMessage.children`, the same
+  route the assistant-message override already uses — adding `data-request-id` and `data-message-id`. That slot's
+  props carry no message array and no index, so positions come from DOM order.
+- The stack mounts in **`ChatLayout`'s** scroller, not the one the brief named: measured live, `SmartCytoLayout`'s
+  `overflow-y-auto` div is 907/907 and does **not** scroll; the messages scroll in ChatLayout's
+  `flex-1 min-h-0 overflow-y-auto` (801/5836).
+- Tracking is `scroll` (passive, rAF-coalesced) plus a `MutationObserver` rather than an `IntersectionObserver`:
+  streaming growth moves everything below it without firing a scroll event, and IO only reports at threshold
+  crossings. A signature guard skips `setState` when a frame changed nothing.
+- Clicking a row uses `scrollTo` with the stack's height + 8px as the offset — `scrollIntoView({block: "start"})`
+  would land the message *under* the floating stack — and adds **no highlight**. Reset on session change rides the
+  existing `CopilotChat key={currentSessionId}` remount (verified by switching sessions).
+- Measured live on a 5-request session: **3 pinned rows** labelled `3 of 5` / `4 of 5` / `5 of 5`, a **`+2 earlier`**
+  pill expanding to all 5 (`aria-expanded`, `max-h-[40vh]`), the stack 110px tall with the **composer 692px clear** of
+  it, the fade `pointer-events: none`, **nothing pinned at `scrollTop` 0**, and clicking "3 of 5" moved `scrollTop`
+  5035 → 1642 with no class change on any request.
+- Tests: **100 passed** across 10 files (+14), `npm run build` clean, and the result checked by eye in the live app.

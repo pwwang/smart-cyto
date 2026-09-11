@@ -33,6 +33,36 @@ import { ChatLayout } from "@/components/chat-layout";
  * Module-level so the object identity is stable across renders.
  */
 const MESSAGE_VIEW = {
+  /**
+   * Requests carry the hook the sticky stack measures: `data-request-id` is
+   * the message id, and the stack reads each request's position from the DOM
+   * order of these elements. The slot's render props carry `message` but no
+   * index (CopilotChatUserMessageProps), so an index attribute could not be
+   * filled in here anyway; the stack derives "3 of 7" from the order instead.
+   * See src/components/sticky-requests/index.tsx.
+   *
+   * The wrapper is reproduced — same classes as CopilotKit's default, since
+   * `children` replaces it (as in the assistant branch above). One thing the
+   * default does that this cannot: it renders message attachments, which this
+   * app disables (see the CopilotChat below).
+   */
+  userMessage: {
+    children: ({ messageRenderer, toolbar, message }: {
+      messageRenderer: ReactNode;
+      toolbar: ReactNode;
+      message: { id: string };
+    }) => (
+      <div
+        className="copilotKitMessage copilotKitUserMessage cpk:flex cpk:flex-col cpk:items-end cpk:group cpk:pt-10"
+        data-testid="copilot-user-message"
+        data-message-id={message.id}
+        data-request-id={message.id}
+      >
+        {messageRenderer}
+        {toolbar}
+      </div>
+    ),
+  },
   assistantMessage: {
     children: ({
       markdownRenderer,
