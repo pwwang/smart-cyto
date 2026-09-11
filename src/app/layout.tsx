@@ -25,7 +25,6 @@ export default function RootLayout({
           <CopilotKit
             runtimeUrl="/api/copilotkit"
             enableInspector={false}
-            inspectorDefaultAnchor={{ horizontal: "right", vertical: "top" }}
             openGenerativeUI={{}}
             useSingleEndpoint={false}
           >
