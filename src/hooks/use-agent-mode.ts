@@ -57,17 +57,31 @@ export function useAgentMode(agent: AgentLike | null | undefined) {
     [push],
   );
 
-  // Watch the newest user message for the Plan-mode escape hatch. Keyed on the
-  // message id so a re-render cannot apply the same text twice.
-  const messages = (agent?.state?.messages as Array<{ id?: string; role?: string; content?: unknown }>) ?? [];
-  const lastUser = [...messages].reverse().find((m) => m?.role === "user");
+  // Watch the newest user message for the Plan-mode escape hatch. These messages
+  // are LangChain-shaped — `type: "human"`, no `role` — which the first version's
+  // `role === "user"` test never matched, so the hatch could not fire in the app
+  // while a unit test that supplied `role` passed. Keyed on the message id so a
+  // re-render cannot apply the same text twice.
+  const messages =
+    (agent?.state?.messages as Array<{ id?: string; role?: string; type?: string; content?: unknown }>) ?? [];
+  const lastUser = [...messages].reverse().find((m) => m?.role === "user" || m?.type === "human");
   const lastUserId = lastUser?.id ?? null;
+  const lastUserText = (() => {
+    const raw = lastUser?.content;
+    if (typeof raw === "string") return raw;
+    // ag-ui can send content as parts; the human messages here are strings, but a
+    // part list must not silently read as empty text (that is what hid this bug).
+    if (Array.isArray(raw)) {
+      return raw.map((part) => (typeof part === "string" ? part : ((part as { text?: string })?.text ?? ""))).join(" ");
+    }
+    return "";
+  })();
   const appliedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!lastUserId || appliedRef.current === lastUserId) return;
     appliedRef.current = lastUserId;
-    const text = typeof lastUser?.content === "string" ? lastUser.content : "";
+    const text = lastUserText;
     setModeState((current) => {
       const next = nextModeFromMessage(current, text);
       if (next !== current) {
@@ -80,7 +94,7 @@ export function useAgentMode(agent: AgentLike | null | undefined) {
       }
       return next;
     });
-  }, [lastUserId, lastUser?.content, push]);
+  }, [lastUserId, lastUserText, push]);
 
   return { mode, setMode };
 }
