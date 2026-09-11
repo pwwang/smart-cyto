@@ -74,6 +74,69 @@ describe("useSessions", () => {
     expect(ids).not.toContain("t-other-empty"); // other empty threads dropped
   });
 
+  it("keeps a threadless session with artifacts but does not auto-select it", async () => {
+    // Newest row, and the one the app would otherwise land on — but its
+    // transcript cannot be loaded, so a threaded session wins the selection.
+    const artifactsOnly = session({
+      thread_id: "t-artifacts-only",
+      created_at: "2026-08-05T00:00:00Z",
+      updated_at: "2026-08-05T00:00:00Z",
+      thread_exists: false,
+      has_files: true,
+    });
+    fetchMock.mockResolvedValue(respond([artifactsOnly, NON_EMPTY]));
+
+    const { result } = renderHook(() => useSessions());
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.sessions.map((s) => s.thread_id)).toEqual([
+      "t-artifacts-only",
+      "t-used",
+    ]);
+    expect(result.current.currentSessionId).toBe("t-used");
+  });
+
+  it("falls back to the newest visible session when none has a thread", async () => {
+    const artifactsOnly = session({
+      thread_id: "t-artifacts-only",
+      created_at: "2026-08-05T00:00:00Z",
+      updated_at: "2026-08-05T00:00:00Z",
+      thread_exists: false,
+      has_files: true,
+    });
+    fetchMock.mockResolvedValue(respond([artifactsOnly]));
+
+    const { result } = renderHook(() => useSessions());
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.currentSessionId).toBe("t-artifacts-only");
+  });
+
+  it("drops a session with no thread and no files unless it is current", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    // Timestamps differ, so only the missing thread marks this one dead.
+    const gone = session({
+      thread_id: "t-gone",
+      created_at: "2026-08-06T00:00:00Z",
+      updated_at: "2026-08-07T00:00:00Z",
+      thread_exists: false,
+      has_files: false,
+    });
+    fetchMock.mockResolvedValue(respond([gone, NON_EMPTY]));
+    await act(async () => result.current.refreshSessions());
+    expect(result.current.sessions.map((s) => s.thread_id)).not.toContain(
+      "t-gone"
+    );
+
+    // Selecting it (e.g. to view its artifacts) keeps the row in the list.
+    await act(async () => result.current.switchSession("t-gone"));
+    await act(async () => result.current.refreshSessions());
+    expect(result.current.sessions.map((s) => s.thread_id)).toContain("t-gone");
+  });
+
   it("reuses the latest empty session on create instead of POSTing", async () => {
     const empty = session({
       thread_id: "t-empty",

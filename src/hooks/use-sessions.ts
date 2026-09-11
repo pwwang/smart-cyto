@@ -7,6 +7,10 @@ export interface SessionData {
   name: string | null;
   created_at: string;
   updated_at: string;
+  /** The session has files on disk (see the agent's `/sessions` listing). */
+  has_files?: boolean;
+  /** Its platform thread still exists, i.e. a transcript can be loaded. */
+  thread_exists?: boolean;
 }
 
 interface UseSessionsReturn {
@@ -35,6 +39,30 @@ function persistSessionId(threadId: string | null) {
   }
 }
 
+// A session with nothing to show — no transcript (its thread is gone, or it
+// never had a run) and nothing on disk — is hidden from the sidebar.
+//
+// `created_at === updated_at` on its own is not that signal: `updated_at` is
+// only bumped by this app's request path, so a session driven straight
+// through the platform API keeps the two equal while its transcript and
+// artifacts pile up. The server's `has_files` is what settles it, and for
+// rows that carry neither flag the old rule applies unchanged.
+function isHidden(s: SessionData): boolean {
+  return (
+    !s.has_files &&
+    (s.thread_exists === false || s.created_at === s.updated_at)
+  );
+}
+
+// The sessions worth showing, keeping `keep` (the currently-selected one)
+// even when it is hidden — it is what the pane is showing.
+export function visibleSessions(
+  sessions: SessionData[],
+  keep: string | null
+): SessionData[] {
+  return sessions.filter((s) => s.thread_id === keep || !isHidden(s));
+}
+
 export function useSessions(): UseSessionsReturn {
   const [sessions, setSessions] = useState<SessionData[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -54,22 +82,12 @@ export function useSessions(): UseSessionsReturn {
       const res = await fetch("/api/sessions?limit=50");
       if (!res.ok) throw new Error("Failed to fetch sessions");
       const rawData = await res.json();
-      setSessions(filterNonEmpty(rawData));
+      setSessions(visibleSessions(rawData, currentSessionRef.current));
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load sessions");
     }
   }, []);
-
-  // Filter out threads that have never had a run (created_at === updated_at).
-  // These are empty threads created by clicking "+" but never used.
-  // Preserves the current session even if empty (e.g., when reused).
-  function filterNonEmpty(sessions: SessionData[]): SessionData[] {
-    const keep = currentSessionRef.current;
-    return sessions.filter(
-      (s) => s.created_at !== s.updated_at || s.thread_id === keep
-    );
-  }
 
   // On mount: fetch sessions and select the most recent non-empty one.
   // We do NOT auto-create sessions — the user must click "+" to start.
@@ -91,15 +109,16 @@ export function useSessions(): UseSessionsReturn {
         }
         // Restore the last-selected session across reloads (kept even if
         // empty, e.g. a freshly created one). Falls back to the most recent
-        // non-empty session when the persisted one no longer exists.
-        const data = rawData.filter(
-          (s) =>
-            s.created_at !== s.updated_at || s.thread_id === persisted
-        );
+        // session that still has a thread — auto-selecting one whose
+        // transcript cannot be loaded lands the user on an empty pane. Only
+        // when no visible session has a thread does the newest one win.
+        const data = visibleSessions(rawData, persisted);
         const selectedId =
           persisted && rawData.some((s) => s.thread_id === persisted)
             ? persisted
-            : (data[0]?.thread_id ?? null);
+            : (data.find((s) => s.thread_exists !== false)?.thread_id ??
+              data[0]?.thread_id ??
+              null);
 
         if (selectedId) {
           setSessions(data);
@@ -125,7 +144,9 @@ export function useSessions(): UseSessionsReturn {
   const createSession = useCallback(async () => {
     // Check if the most recently created session is empty — if so, reuse
     // it instead of creating another one. An empty session is one where
-    // created_at === updated_at (thread was created but never had messages).
+    // created_at === updated_at (thread was created but never had messages)
+    // AND has nothing on disk — a session with files is someone's work, not
+    // a spare thread to hand out.
     // We fetch a batch (not limit=1) because the sort is by updated_at, and
     // the latest-by-created_at session might not be the latest-by-updated_at.
     try {
@@ -137,7 +158,7 @@ export function useSessions(): UseSessionsReturn {
           const latest = list.reduce((a, b) =>
             a.created_at > b.created_at ? a : b
           );
-          if (latest.created_at === latest.updated_at) {
+          if (latest.created_at === latest.updated_at && !latest.has_files) {
             // Bump updated_at client-side so the sidebar shows "just now".
             // We deliberately do NOT touch the server thread — that would
             // change updated_at and break the "empty" signal for subsequent clicks.
