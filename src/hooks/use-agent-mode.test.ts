@@ -43,3 +43,37 @@ describe("useAgentMode", () => {
     expect(result.current.mode).toBe("agent");
   });
 });
+
+describe("the Plan-mode escape hatch", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(cleanup);
+
+  // The live state carries LangChain-shaped messages: `type: "human"`, no `role`.
+  // Feeding the hook the shape the app really produces is what the first version
+  // lacked (its predicate matched nothing, so the hatch silently never fired).
+  it("flips out of Plan when the newest human message starts with a run verb", () => {
+    localStorage.setItem(MODE_STORAGE_KEY, "plan");
+    const { agent, setState } = fakeAgent({
+      mode: "plan",
+      messages: [{ id: "h1", type: "human", content: "run it" }],
+    });
+    const { result } = renderHook(() => useAgentMode(agent));
+    expect(result.current.mode).toBe("agent");
+    expect(localStorage.getItem(MODE_STORAGE_KEY)).toBe("agent");
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "agent" }));
+  });
+
+  it("keeps Plan when the run verb is not the first word", () => {
+    localStorage.setItem(MODE_STORAGE_KEY, "plan");
+    const { agent } = fakeAgent({ mode: "plan", messages: [{ id: "h2", type: "human", content: "can you run it?" }] });
+    const { result } = renderHook(() => useAgentMode(agent));
+    expect(result.current.mode).toBe("plan");
+  });
+
+  it("still reads the older `role: \"user\"` shape", () => {
+    localStorage.setItem(MODE_STORAGE_KEY, "plan");
+    const { agent } = fakeAgent({ mode: "plan", messages: [{ id: "h3", role: "user", content: "go ahead" }] });
+    const { result } = renderHook(() => useAgentMode(agent));
+    expect(result.current.mode).toBe("agent");
+  });
+});
