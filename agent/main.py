@@ -19,6 +19,7 @@ from src.subagents.discover_dataset import agent as dd_subagent
 from src.subagents.visualize_sampletable import spec as viz_subagent
 from src.subagents.seurat_qc import spec as sqc_subagent
 from src.subagents.seurat_prep import spec as sp_subagent
+from src.subagents.celltype_annotation import spec as cta_subagent
 from src.tools import check_mcp
 from src.mcp_server import get_tools as get_mcp_tools
 from src.mode_middleware import ModeMiddleware
@@ -39,7 +40,7 @@ agent = create_deep_agent(
         CopilotKitMiddleware(),  # type: ignore
         AutoTitleMiddleware(),
     ],
-    subagents=[dd_subagent, viz_subagent, sqc_subagent, sp_subagent],
+    subagents=[dd_subagent, viz_subagent, sqc_subagent, sp_subagent, cta_subagent],
     system_prompt=(
         Path(__file__).parent.joinpath("src", "prompts", "main_sys.md").read_text()
     ),

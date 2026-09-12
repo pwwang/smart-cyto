@@ -23,9 +23,17 @@ _sys_prompt_path = (
     .parent.parent.joinpath("prompts", "seurat_prep_sys.md")
 )
 
+# Only the clustering half — annotation is its own subagent (see celltype_annotation.py).
+# Its module docstring already promises two tools; this makes that true.
+_CLUSTERING_TOOLS = ("get_seurat_prep_args", "run_seurat_prep")
+
 graph = create_deep_agent(
     model=model,
-    tools=[*get_mcp_tools("smart-cyto-seurat_prep")],
+    tools=[
+        t
+        for t in get_mcp_tools("smart-cyto-seurat_prep")
+        if t.name.split("__")[-1] in _CLUSTERING_TOOLS
+    ],
     middleware=[TodoListMiddleware()],
     system_prompt=_sys_prompt_path.read_text(),
 )
