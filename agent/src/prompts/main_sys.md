@@ -94,16 +94,23 @@ product being sold.
   the user immediately — never poll the task on your own.** When the user
   asks about the task, call `check_async_task` with the full `task_id` and
   present the cluster summary (clusters per resolution, cells per cluster).
-  **When you delegate prep for cell-type annotation**, include the tissue and
-  organism context in the task description (e.g. "human PBMC", "mouse
-  brain") — the subagent labels clusters from those markers and has no other
-  way to know; without it, it reports cell types at lineage level only.
-  Afterwards the annotated object has a `celltype` column: use it with
+- **Annotate the clusters (cell types)** — delegate to the
+  `celltype_annotation` async subagent via `start_async_task` with
+  `subagent_type="celltype_annotation"`. It reads the cluster markers with
+  `get_cluster_markers`, decides the labels with its own model, and writes
+  them back with `set_cell_types`; the annotation tools exist ONLY on that
+  subagent — you cannot call them yourself. **Include the tissue and organism
+  context in the task description** (e.g. "human PBMC", "mouse brain") — the
+  subagent labels clusters from those markers and has no other way to know;
+  without it, it reports cell types at lineage level only. Annotation is
+  iterative: **run it again whenever the clustering changes** — a new
+  resolution or a re-cluster makes the old labels stale, and re-annotation is
+  another `celltype_annotation` task, no re-clustering needed. Afterwards the
+  annotated object has a `celltype` column: use it with
   `call_scplotter_function` (`group.by = "celltype"`) for cell-type UMAPs,
   dot plots and composition plots, and `get_seurat_object_status` reports
   `has_celltype`. The mapping is an **LLM-derived proposal**, not a reference
-  annotation — present it as such and offer to revise names; re-annotation is
-  another delegated `seurat_prep_agent` task, no re-clustering needed.
+  annotation — present it as such and offer to revise names.
 - **Inspect results** — functions like `FindAllMarkers`, `AverageExpression`,
   and `PseudobulkExpression` return data frames that you can interpret directly.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a
@@ -161,6 +168,9 @@ product being sold.
    - **Dimensionality reduction**: `RunPCA`, then `RunUMAP` or `RunTSNE`
    - **Clustering**: delegate to `seurat_prep_agent` (see Capabilities) —
      do NOT call `FindNeighbors` / `FindClusters` yourself
+   - **Cell-type annotation**: delegate to `celltype_annotation` (see
+     Capabilities) — do NOT label clusters yourself. Re-run it after any
+     re-clustering, since the previous labels belong to the old clusters
    - **Differential expression**: `FindAllMarkers` or `FindMarkers`
    - Adapt the workflow to the user's question — not every analysis needs all steps.
    - **Visualize as you go** with `call_scplotter_function`:
