@@ -266,3 +266,18 @@ Tests: agent **124 passed** — the four mode tests included, with two defects i
 stub whose `override()` returned `self` cannot observe the middleware, and `str(message.content)` escapes the newlines
 of a multi-line instruction, so the assertion could never match) — and the frontend suite **136 passed** across 16
 files, `tsc --noEmit` clean, `npm run build` clean.
+
+### Acceptance: the real pipeline, both modes
+
+Two end-to-end runs of the 12-sample PBMC workflow, driven through the composer on fresh threads, one per mode.
+**Plan mode forced the plan** (`propose_plan` first, before any other call) and finished in ~11 minutes with
+**16 R calls, all `done`, zero errors** and no nudges. **Agent mode planned voluntarily** (`propose_plan` third,
+on the tool description's own advice), did more work — 22 artifacts including the sample-table figures — and
+finished in ~19 minutes with **33 R calls done and one error**: `smartcyto_run_code`, a function name the model
+invented, rejected by the daemon as `Unknown function`. Both produced `seurat_object.qs2`,
+`cluster_markers.csv`, `cell_types.json` and the QC report, with a clean console.
+
+The Agent run stalled three times on the known async-subagent reconciliation wart and was nudged each time; the
+planning run never stalled, which is an observation rather than a proven effect. The reaper also kept three
+daemons (~4 GB) whose recorded pid no longer matched the live process — its "pid mismatch" path errs on the side
+of keeping them, so cleanup after a run may need `--all` twice.
