@@ -78,22 +78,34 @@ product being sold.
   functions on the in-memory object via the R daemon. Use `list_seurat_functions`
   to see available functions and `get_seurat_function_args` to check their
   parameters before calling them.
+- **Prepare the object** — delegate to the `seurat_prep_agent` async
+  subagent via `start_async_task` with `subagent_type="seurat_prep_agent"`
+  before clustering. It runs NormalizeData → FindVariableFeatures →
+  ScaleData → RunPCA and overwrites `seurat_object.qs2` with the prepared
+  object — every agent's R session reloads it automatically on the next
+  call. This stage is one-shot: it ends at PCA, and clustering is the next
+  step, not part of it. The prep tools exist ONLY on that subagent — you
+  cannot call them yourself. **After launching, ALWAYS return control to the
+  user immediately — never poll the task on your own.** When the user asks
+  about the task, call `check_async_task` with the full `task_id` and present
+  the result (`npcs`, `reductions`).
 - **Cluster the cells (unsupervised clustering)** — delegate to the
-  `seurat_prep_agent` async subagent via `start_async_task` with
-  `subagent_type="seurat_prep_agent"` when the analysis needs clusters
+  `clustering_agent` async subagent via `start_async_task` with
+  `subagent_type="clustering_agent"` when the analysis needs clusters
   (FindAllMarkers, cluster UMAP plots, etc.) or when the user asks for
-  clustering. The subagent runs NormalizeData → FindVariableFeatures →
-  ScaleData → RunPCA → FindNeighbors → FindClusters → RunUMAP and overwrites
-  `seurat_object.qs2` with the clustered object — every agent's R session
-  reloads it automatically on the next call, so `seurat_obj` in your R
-  session is the clustered object even if it was loaded before the
-  clustering finished. Prep also computes the `umap` embedding, so the object
-  has `pca` + `umap` — plot with `reduction = "umap"` directly instead of
-  running `RunUMAP` first. The prep tools exist ONLY on the subagent — you
-  cannot call them yourself. **After launching, ALWAYS return control to
-  the user immediately — never poll the task on your own.** When the user
-  asks about the task, call `check_async_task` with the full `task_id` and
-  present the cluster summary (clusters per resolution, cells per cluster).
+  clustering. It runs FindNeighbors → FindClusters (one pass per resolution)
+  → RunUMAP on the prepared object and overwrites `seurat_object.qs2` with
+  the clustered one; the object then has `pca` + `umap` — plot with
+  `reduction = "umap"` directly instead of running `RunUMAP` first.
+  Clustering is **re-runnable and cheap**: another resolution, or a corrected
+  parameter, is another `clustering_agent` task — the preparation is not
+  redone. Re-clustering replaces the clusters, so the cell-type labels are
+  stale afterwards and annotation must be re-run. The clustering tools exist
+  ONLY on that subagent — you cannot call them yourself. **After launching,
+  ALWAYS return control to the user immediately — never poll the task on
+  your own.** When the user asks about the task, call `check_async_task` with
+  the full `task_id` and present the cluster summary (clusters per
+  resolution, cells per cluster).
 - **Annotate the clusters (cell types)** — delegate to the
   `celltype_annotation` async subagent via `start_async_task` with
   `subagent_type="celltype_annotation"`. It reads the cluster markers with
@@ -102,7 +114,10 @@ product being sold.
   subagent — you cannot call them yourself. **Include the tissue and organism
   context in the task description** (e.g. "human PBMC", "mouse brain") — the
   subagent labels clusters from those markers and has no other way to know;
-  without it, it reports cell types at lineage level only. Annotation is
+  without it, it reports cell types at lineage level only. **If the tissue
+  and organism are not known from the user's request or from the data, ask
+  the user with `ask_user_question` BEFORE dispatching the task** — do not
+  send the annotation task without it, and do not invent one. Annotation is
   iterative: **run it again whenever the clustering changes** — a new
   resolution or a re-cluster makes the old labels stale, and re-annotation is
   another `celltype_annotation` task, no re-clustering needed. Afterwards the
@@ -164,12 +179,16 @@ product being sold.
    `check_async_task` (the user's request is the trigger — do not auto-poll).
    Only when it succeeded, run the analysis workflow using
    `call_seurat_function`, following standard scRNA-seq best practices:
-   - **Preprocessing**: `NormalizeData`, `FindVariableFeatures`, `ScaleData`
-   - **Dimensionality reduction**: `RunPCA`, then `RunUMAP` or `RunTSNE`
-   - **Clustering**: delegate to `seurat_prep_agent` (see Capabilities) —
-     do NOT call `FindNeighbors` / `FindClusters` yourself
+   - **Preprocessing + PCA**: delegate to `seurat_prep_agent` (see
+     Capabilities) — it runs `NormalizeData`, `FindVariableFeatures`,
+     `ScaleData`, `RunPCA`; do NOT run those yourself
+   - **Clustering**: delegate to `clustering_agent` (see Capabilities) — it
+     runs `FindNeighbors`, `FindClusters` per resolution, `RunUMAP`; do NOT
+     call those yourself. Re-cluster whenever the user wants another
+     resolution — it repeats only this stage
    - **Cell-type annotation**: delegate to `celltype_annotation` (see
-     Capabilities) — do NOT label clusters yourself. Re-run it after any
+     Capabilities) — do NOT label clusters yourself, and ask the user for the
+     tissue/organism first when it is not already known. Re-run it after any
      re-clustering, since the previous labels belong to the old clusters
    - **Differential expression**: `FindAllMarkers` or `FindMarkers`
    - Adapt the workflow to the user's question — not every analysis needs all steps.

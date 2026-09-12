@@ -189,23 +189,27 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     """Check whether a prepared Seurat object (``seurat_object.qs2``) exists for this session.
 
     The Seurat object produced by ``load_seurat`` (via the ``seurat_qc_agent``),
-    overwritten by ``run_seurat_prep`` (via the ``seurat_prep_agent``) and
-    re-saved by every modifying call is persisted to ``seurat_object.qs2`` in
-    the session's working directory, alongside a ``seurat_object.json``
-    sidecar written at save time.
+    overwritten by ``run_seurat_prep`` / ``run_seurat_clustering`` (via the
+    ``seurat_prep_agent`` / ``clustering_agent``) and re-saved by every
+    modifying call is persisted to ``seurat_object.qs2`` in the session's
+    working directory, alongside a ``seurat_object.json`` sidecar written at
+    save time.
     Call this BEFORE deciding how to get the Seurat object:
 
     - ``found`` — a persisted object exists; analysis can start directly
       (``call_seurat_function`` / ``call_scplotter_function`` reload it from
       the file automatically). Do NOT delegate loading again. The content
       also carries the ``stage`` recorded at save time (``loaded`` after
-      ``load_seurat``, ``prepared`` after ``run_seurat_prep``, ``modified``
-      after a modifying analysis call) together with ``has_clusters`` and
-      ``reductions``; when the sidecar is missing or unreadable the stage is
-      reported as ``unknown``. ``has_celltype`` (with ``n_celltypes``) says
+      ``load_seurat``, ``prepared`` after ``run_seurat_prep`` /
+      ``run_seurat_clustering``, ``modified`` after a modifying analysis
+      call) together with ``has_clusters`` (whether the clustering step has
+      run — ``stage`` alone cannot say, since clustering saves ``prepared``)
+      and ``reductions``; when the sidecar is missing or unreadable the stage
+      is reported as ``unknown``. ``has_celltype`` (with ``n_celltypes``) says
       whether the object carries an LLM-derived ``celltype`` column from the
-      ``seurat_prep_agent`` — when it does, ``group.by = "celltype"`` works in
-      ``call_scplotter_function`` and analysis can be grouped by cell type.
+      ``celltype_annotation`` subagent — when it does, ``group.by =
+      "celltype"`` works in ``call_scplotter_function`` and analysis can be
+      grouped by cell type.
     - ``not_found`` — no persisted object yet; delegate loading + QC to the
       ``seurat_qc_agent`` first.
 

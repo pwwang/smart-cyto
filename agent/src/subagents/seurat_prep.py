@@ -1,10 +1,14 @@
 """
-Async subagent for unsupervised clustering (Seurat object prep).
+Async subagent for Seurat object preparation.
 
 Provides two tools:
-- ``get_seurat_prep_args`` — run_seurat_prep parameter documentation
-- ``run_seurat_prep`` — NormalizeData → … → FindClusters → RunUMAP, then
-  overwrite the common seurat_object.qs2 with the clustered object
+- ``get_seurat_prep_args`` — run_seurat_prep / run_seurat_clustering parameter
+  documentation
+- ``run_seurat_prep`` — NormalizeData → FindVariableFeatures → ScaleData →
+  RunPCA, then overwrite the common seurat_object.qs2 with the prepared object
+
+The preparation stops at PCA; clustering is its own subagent
+(clustering.py) because it is re-runnable at new resolutions.
 """
 from __future__ import annotations
 
@@ -23,16 +27,16 @@ _sys_prompt_path = (
     .parent.parent.joinpath("prompts", "seurat_prep_sys.md")
 )
 
-# Only the clustering half — annotation is its own subagent (see celltype_annotation.py).
-# Its module docstring already promises two tools; this makes that true.
-_CLUSTERING_TOOLS = ("get_seurat_prep_args", "run_seurat_prep")
+# Only the preparation half — clustering and annotation are their own subagents
+# (see clustering.py and celltype_annotation.py).
+_PREP_TOOLS = ("get_seurat_prep_args", "run_seurat_prep")
 
 graph = create_deep_agent(
     model=model,
     tools=[
         t
         for t in get_mcp_tools("smart-cyto-seurat_prep")
-        if t.name.split("__")[-1] in _CLUSTERING_TOOLS
+        if t.name.split("__")[-1] in _PREP_TOOLS
     ],
     middleware=[TodoListMiddleware()],
     system_prompt=_sys_prompt_path.read_text(),
@@ -41,10 +45,10 @@ graph = create_deep_agent(
 spec = AsyncSubAgent(
     name="seurat_prep_agent",
     description=(
-        "Run unsupervised clustering on the session's Seurat object "
-        "(NormalizeData -> FindVariableFeatures -> ScaleData -> RunPCA -> "
-        "FindNeighbors -> FindClusters) and overwrite seurat_object.qs2 with "
-        "the clustered object."
+        "Prepare the session's Seurat object for clustering (NormalizeData -> "
+        "FindVariableFeatures -> ScaleData -> RunPCA) and overwrite "
+        "seurat_object.qs2 with the prepared object. Stops at PCA — "
+        "clustering is the clustering_agent's job."
     ),
     graph_id="seurat_prep_agent",
 )
