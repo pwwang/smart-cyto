@@ -9,6 +9,7 @@
     "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph",
     "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph",
     "seurat_prep_agent": "./src/subagents/seurat_prep.py:graph",
+    "clustering_agent": "./src/subagents/clustering.py:graph",
     "celltype_annotation": "./src/subagents/celltype_annotation.py:graph"
   },
   "env": "../.env",

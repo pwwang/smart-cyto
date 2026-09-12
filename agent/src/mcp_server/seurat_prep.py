@@ -1,20 +1,28 @@
 """
-MCP server for the seurat_prep_agent async subagent.
+MCP server for the Seurat preparation, clustering and annotation subagents.
 
-Provides four tools:
-- ``get_seurat_prep_args`` — run_seurat_prep parameter documentation
-- ``run_seurat_prep`` — unsupervised clustering (NormalizeData → … →
-  FindClusters → RunUMAP) on the session's Seurat object
+Provides five tools:
+- ``get_seurat_prep_args`` — run_seurat_prep / run_seurat_clustering parameter
+  documentation
+- ``run_seurat_prep`` — object preparation (NormalizeData →
+  FindVariableFeatures → ScaleData → RunPCA) on the session's Seurat object
+- ``run_seurat_clustering`` — clustering (FindNeighbors → FindClusters, one
+  pass per resolution → RunUMAP) on the prepared object
 - ``get_cluster_markers`` — each cluster's positive markers, plus a
   ready-to-answer prompt for the calling agent's own LLM
 - ``set_cell_types`` — write the agent's cluster → cell-type mapping into the
   object as a ``celltype`` metadata column
 
+Preparation and clustering are separate tools because clustering is iterative
+— a resolution sweep re-runs it on the already-PCAd object — while
+normalize/scale/PCA are one-shot.
+
 The tools live on their own server so the main agent physically cannot call
-them directly — it must delegate clustering to the seurat_prep_agent async
-subagent. The prep runs on the shared ``seurat_analysis`` R daemon and
-overwrites the session's ``seurat_object.qs2`` when done, so every agent's
-R session reloads the clustered object on its next call.
+them directly — it must delegate to the async subagents that own them
+(seurat_prep_agent, clustering_agent, celltype_annotation). Both prep and
+clustering run on the shared ``seurat_analysis`` R daemon and overwrite the
+session's ``seurat_object.qs2`` when done, so every agent's R session reloads
+the latest object on its next call.
 """
 from __future__ import annotations
 
@@ -80,19 +88,26 @@ mcp = FastMCP(
 
 @mcp.tool()
 def get_seurat_prep_args() -> str:
-    """Get the documentation for the Seurat prep (unsupervised clustering) arguments.
+    """Get the documentation for the Seurat prep and clustering arguments.
 
-    Always call this BEFORE ``run_seurat_prep`` to discover what clustering
-    parameters are available.
+    Covers both stages this server documents: ``run_seurat_prep``
+    (NormalizeData → FindVariableFeatures → ScaleData → RunPCA) and
+    ``run_seurat_clustering`` (FindNeighbors → FindClusters → RunUMAP).
+
+    Always call this BEFORE either tool to discover what parameters are
+    available.
 
     Returns:
         Full documentation of all arguments accepted by
-        ``smartcyto_seurat_prep()``.
+        ``smartcyto_seurat_prep()`` and ``smartcyto_seurat_cluster()``.
     """
-    docfile = Path(__file__).parent / "seurat" / "SeuratPrep.md"
-    if not docfile.exists():
-        return "Documentation for SeuratPrep not found."
-    return docfile.read_text()
+    docs = []
+    for name in ("SeuratPrep", "SeuratCluster"):
+        docfile = Path(__file__).parent / "seurat" / f"{name}.md"
+        if not docfile.exists():
+            return f"Documentation for {name} not found."
+        docs.append(docfile.read_text())
+    return "\n\n".join(docs)
 
 
 @mcp.tool()
@@ -100,14 +115,13 @@ async def run_seurat_prep(
     session_id: str = "",
     params: str = "{}",
 ) -> dict:
-    """Run unsupervised clustering on the session's Seurat object.
+    """Prepare the session's Seurat object for clustering.
 
-    Runs the standard clustering workflow (NormalizeData →
-    FindVariableFeatures → ScaleData → RunPCA → FindNeighbors →
-    FindClusters, one pass per resolution → RunUMAP) on the session's Seurat
-    object, then overwrites ``seurat_object.qs2`` with the clustered object so
-    every agent's R session reloads it automatically. The object carries the
-    ``umap`` reduction afterwards, ready for plotting.
+    Runs the one-shot preparation workflow (NormalizeData →
+    FindVariableFeatures → ScaleData → RunPCA) on the session's Seurat
+    object, then overwrites ``seurat_object.qs2`` with the prepared object so
+    every agent's R session reloads it automatically. The preparation stops at
+    PCA — clustering itself is ``run_seurat_clustering``.
 
     **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
     of available parameters. Requires a persisted Seurat object — delegate
@@ -120,10 +134,11 @@ async def run_seurat_prep(
         params: JSON string of keyword arguments forwarded to
             ``smartcyto_seurat_prep()``. Use ``get_seurat_prep_args``
             to discover valid argument names and their meanings.
-            Common example: ``{"resolutions": [0.5, 1]}``
+            Common example: ``{"npcs": 30}``
 
     Returns:
-        Dict with status and content keys.
+        Dict with status and content keys. ``content`` carries ``npcs`` and
+        the object's ``reductions``.
     """
     if not session_id:
         return {
@@ -146,10 +161,10 @@ async def run_seurat_prep(
             "content": "`params` must be a JSON object (dictionary).",
         }
 
-    # `smartcyto_seurat_prep` takes `...`, so a misspelled argument would be
-    # accepted and ignored (a `resolution` instead of `resolutions` would
-    # silently cluster at the default). Check the keys against its doc before
-    # the injections below, which are the tool's own.
+    # Check the keys against the function's own doc before the injections
+    # below, which are the tool's own: a near-miss names the documented
+    # spelling, and an argument that belongs to the clustering stage
+    # (`resolutions`, `run_umap`) is reported rather than silently dropped.
     rejection, guard_warnings = check_or_reject("seurat", "SeuratPrep", r_args)
     if rejection:
         return rejection
@@ -174,12 +189,12 @@ async def run_seurat_prep(
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
 
     # The persisted Seurat object is the primary input; qs2_file tells the
-    # function where to write the clustered object.
+    # function where to write the prepared object.
     r_args["object"] = "r:seurat_obj"
     r_args["qs2_file"] = str(qs2_file)
 
-    # Reload the persisted object before clustering (mtime-guarded), then
-    # run the prep. Same seurat_analysis daemon as load_seurat / analysis.
+    # Reload the persisted object before the prep (mtime-guarded). Same
+    # seurat_analysis daemon as load_seurat / analysis.
     setup = (
         f"source('{prep_r}')\n"
         f"source('{persist_r}')\n"
@@ -197,7 +212,7 @@ async def run_seurat_prep(
             setup=setup,
             force_setup=True,
             session_id=session_id,
-            _timeout=1800,  # 30 min — full clustering pipeline on large data
+            _timeout=1800,  # 30 min — normalize/scale/PCA on large data
         )
     except TimeoutError:
         return {
@@ -211,6 +226,141 @@ async def run_seurat_prep(
         return {
             "status": "error",
             "content": f"R error running Seurat prep: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    response = {
+        "status": "success",
+        "content": result,
+    }
+
+    # Undocumented arguments went to R as-is and may have been ignored —
+    # report which, without failing a run that did happen.
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+
+    return response
+
+
+@mcp.tool()
+async def run_seurat_clustering(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Run unsupervised clustering on the session's prepared Seurat object.
+
+    Runs FindNeighbors → FindClusters (one pass per resolution) → RunUMAP on
+    the session's Seurat object, then overwrites ``seurat_object.qs2`` with
+    the clustered object so every agent's R session reloads it automatically.
+    The object carries the ``umap`` reduction afterwards, ready for plotting.
+
+    The clustering is **re-runnable**: it uses the ``pca`` reduction the
+    preparation already computed, so calling it again at new resolutions
+    re-runs neither normalize/scale nor PCA.
+
+    **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
+    of available parameters. Requires a *prepared* persisted Seurat object —
+    delegate the ``seurat_qc_agent`` (load_seurat) and then the
+    ``seurat_prep_agent`` (run_seurat_prep) first if ``seurat_object.qs2``
+    does not exist yet.
+
+    Args:
+        session_id: Session ID provided in your task description.
+            Required to locate the session's working directory.
+        params: JSON string of keyword arguments forwarded to
+            ``smartcyto_seurat_cluster()``. Use ``get_seurat_prep_args``
+            to discover valid argument names and their meanings.
+            Common example: ``{"resolutions": [0.5, 1]}``
+
+    Returns:
+        Dict with status and content keys. ``content`` carries one entry per
+        resolution: ``n_clusters`` and ``cells_per_cluster``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    # Parse params JSON
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+
+    # Same guard as the prep: a near-miss on `resolutions` is rejected with
+    # the documented spelling, before the injections below.
+    rejection, guard_warnings = check_or_reject("seurat", "SeuratCluster", r_args)
+    if rejection:
+        return rejection
+
+    # Clustering builds on the persisted (prepared) Seurat object
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return {
+            "status": "error",
+            "content": (
+                f"No seurat_object.qs2 found for session '{session_id}'. "
+                "Run the seurat_qc_agent (load_seurat) and then the "
+                "seurat_prep_agent (run_seurat_prep) first — clustering "
+                "builds on the prepared, persisted Seurat object."
+            ),
+        }
+
+    prep_r = Path(__file__).parent / "seurat" / "prep.R"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+
+    # The persisted Seurat object is the primary input; qs2_file tells the
+    # function where to write the clustered object.
+    r_args["object"] = "r:seurat_obj"
+    r_args["qs2_file"] = str(qs2_file)
+
+    # Reload the persisted object before clustering (mtime-guarded), then
+    # cluster it. Same seurat_analysis daemon as load_seurat / analysis.
+    setup = (
+        f"source('{prep_r}')\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_seurat_cluster",
+            args=r_args,
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,  # 30 min — FindClusters + UMAP on large data
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": (
+                "Seurat clustering timed out (30 minute limit). "
+                "The dataset may be too large — a resolution sweep over many "
+                "resolutions is the usual cause; retry with fewer resolutions."
+            ),
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error running Seurat clustering: {e}",
         }
     except Exception as e:
         return {
@@ -254,8 +404,9 @@ def _no_seurat_object(session_id: str, tool: str) -> dict:
         "content": (
             f"No seurat_object.qs2 found for session '{session_id}'. "
             f"{tool} needs a persisted Seurat object — delegate the "
-            "seurat_qc_agent (load_seurat) first, then run the clustering "
-            "step (run_seurat_prep) so the object has clusters to annotate."
+            "seurat_qc_agent (load_seurat) first, then prepare and cluster it "
+            "(run_seurat_prep, then run_seurat_clustering) so the object has "
+            "clusters to annotate."
         ),
     }
 
@@ -279,7 +430,8 @@ async def get_cluster_markers(
     other tool to "run" the prompt: answering it is your job.
 
     FindAllMarkers on a large object is slow — this call can take many
-    minutes. Requires a clustered object (run ``run_seurat_prep`` first).
+    minutes. Requires a clustered object (run ``run_seurat_clustering``
+    first).
 
     Args:
         session_id: Session ID provided in your task description.
