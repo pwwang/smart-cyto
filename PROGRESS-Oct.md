@@ -281,3 +281,34 @@ The Agent run stalled three times on the known async-subagent reconciliation war
 planning run never stalled, which is an observation rather than a proven effect. The reaper also kept three
 daemons (~4 GB) whose recorded pid no longer matched the live process — its "pid mismatch" path errs on the side
 of keeping them, so cleanup after a run may need `--all` twice.
+
+### Three stages, three subagents — and the strand, reproduced
+
+The owner's ruling: "I need the clustering to be out of the prep, in a separate subagent and cell type annotation to
+be separated in another." Clustering is iterative (a resolution sweep is re-clustered, then its labels are
+re-derived) while normalize/scale/PCA are one-shot — and `run_seurat_prep` did the whole workflow in a single call,
+so a clustering subagent holding that tool would have redone the prep on every re-cluster. The split therefore
+needed the R side, not just prompts: `smartcyto_seurat_prep()` now ends at PCA (returning `{npcs, reductions}`) and
+a new `smartcyto_seurat_cluster()` runs FindNeighbors → FindClusters per resolution → UMAP over a prepped object,
+keeping the old `cluster_summary` shape and safely re-runnable. `run_seurat_clustering` is a new MCP tool (the args
+doc documents both), `clustering_agent` is a new subagent, `seurat_prep_agent` is prep only, and the server's five
+tools partition across the three subagents with no leakage — the only shared tool is the read-only args doc.
+
+**Verified live**, one full pipeline in Agent mode with the tissue named in the request ("human PBMC (whole blood),
+10X Genomics CellRanger"): every stage went to its own subagent — `discover_dataset_agent`, `seurat_qc_agent`,
+`seurat_prep_agent`, `clustering_agent`, `celltype_annotation` — with the tissue carried into the QC, clustering and
+annotation task descriptions. The annotation completed and `cell_types.json` recorded `tissue: "human PBMC / whole
+blood"` and 32 labelled clusters (CD4/CD8 subsets, γδ T, MAIT, NK, classical monocytes, Tfh, Treg, plasma, naive B,
+proliferating, mito-high low-quality, and honest `Unknown` for two contamination clusters) across 43,194 cells.
+Suite 126 passed; the split's own tests included.
+
+**The unfinished-looking pipeline is now a clean, isolated reproduction.** With nothing blocking, the run's records
+end with three tasks `success` and the last one — `celltype_annotation` — `pending`, while that subagent's own
+thread is `idle` with its work finished. The mechanism: reconciliation lives in `auto_check_async_tasks.py` and runs
+"before each model call"; the parent run ends by design right after dispatching ("After launching, ALWAYS return
+control"), so if the user never sends another message, nothing ever revisits the task and the UI shows a pipeline
+that never finishes. An end-of-run hook cannot fix it — at run end the task is legitimately pending. The honest
+fixes are a periodic server-side reconciliation, or the UI cross-checking the subagent thread before rendering
+"pending". This supersedes the earlier guess that the tissue gap caused the unfinishing: that gap was real and
+separate (it stalled annotation inside `get_cluster_markers`), and the missing tissue is now a prompt rule — include
+tissue/organism when delegating annotation, asking the user first when it is not known.
