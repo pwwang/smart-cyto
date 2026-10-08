@@ -1,7 +1,7 @@
 # Smart-Cyto — Process Log (since Sept 10, 2026)
 
 ## Session artifact panel in a right sidebar
-
+<!--
 **Request:** "Add a sidebar on the right to show the artifacts generated in the session
 (sample table file, object file, plots etc)".
 
@@ -21,7 +21,7 @@ request-time proxy mirroring `/resource`.
 named after the daemon tag (`seurat_analysis-output/`), `cell_types.json` and
 `cluster_markers.csv` only exist on annotated runs, and QC writes its HTML report beside
 the plots. A hardcoded list would silently under-report.
-
+-->
 **UI.** `ArtifactPanel` (right `aside`, `w-80`, collapsible with the choice in
 `localStorage`, hidden below `lg` like the left one, wired through a new
 `artifactContent` prop on `SmartCytoLayout`) groups artifacts as Plots (thumbnails, click
@@ -40,7 +40,7 @@ route table.
 Docs: new `docs/design/artifact-panel.md`, a README feature bullet, and CLAUDE.md (test
 counts, the three-column call-stack tree, the new API route row, an artifact-proxy
 section).
-
+<!--
 ## Transcript tool blocks restyled as a rail
 
 **Request:** change the session-message styling, "especially the blocks (e.g. tool call, subagent spawn)", borrowing
@@ -129,7 +129,7 @@ the table rule was retargeted after the first attempt matched nothing (streamdow
 back afterwards; the numbers reproduced across two runs.
 
 Tests **68 passed** (8 files), `npm run build` clean, and the result checked by eye in the live app.
-
+-->
 ## Artifact previews for text-like files
 
 Owner: "Add preview for the artifacts. We already have it for plots, add for other file types, if binary, we can't
@@ -186,7 +186,7 @@ beneath**.
   it, the fade `pointer-events: none`, **nothing pinned at `scrollTop` 0**, and clicking "3 of 5" moved `scrollTop`
   5035 → 1642 with no class change on any request.
 - Tests: **100 passed** across 10 files (+14), `npm run build` clean, and the result checked by eye in the live app.
-
+<!--
 ## Sticky request boxes revised: pill on top, and no floating
 
 Owner feedback after using the first version: the "+N earlier" pill belongs **above** the rows, and the stack should
@@ -211,7 +211,7 @@ handled at the source.
   old "stack height + 8px" offset, which only made sense while the stack floated.
 - Tests **102 passed** (10 files), `npm run build` clean, console clean across a full scroll and a click, and the
   result checked by eye in the live app.
-
+-->
 ## Composer modes: Agent / Plan / Ask
 
 Owner: replace the plan-command idea with three modes in the composer — **Agent** (works normally), **Plan** (proposes
