@@ -5,13 +5,46 @@
 
 Smart-Cyto is an agent for single-cell RNA-seq analysis built around one living Seurat object. A conversation drives
 it: you ask for a step, the agent checks what the object already carries, prepares whatever is missing, runs the step
-in R, and tells you what it would do next. Every stage is its own function, its own tool and its own subagent, so any
-stage can be re-run on its own; every stage records itself on the object (the `commands` slot) and persists a full
+in R, and tells you what it would do next. Every stage is its own function and its own tool, grouped into a handful of agents by the loop they belong to, so
+any stage can be re-run on its own; every stage records itself on the object (the `commands` slot) and persists a full
 snapshot (qs2), so a dead daemon costs a reload rather than the work. Heavy stages run asynchronously — you keep
 exploring the object you have while a subagent works on a new one — and the conversation, the artifacts and the
 object's own status are the three sources of truth about where the analysis stands.
 
 ## Full Workflow
+
+### The workflow at a glance
+
+Every stage below is one R function, one atomic MCP tool and one agent, so any stage can be re-run on its own
+(that is what makes "redo this step" cheap). Stage 1 is the only synchronous one: nothing can be planned before the
+sample table exists. Stages 4 and 5 are optional, and stage 12 is a loop — enrichment over the DE results.
+
+```mermaid
+flowchart LR
+  S1["1 Sample table<br/>(sync)"] --> S2["2 Load"]
+  S2 --> S3["3 QC"]
+  S3 --> S4["4 Contamination<br/>(optional)"]
+  S3 --> S5["5 Doublets<br/>(optional)"]
+  S3 -.->|"no correction or doublets"| S6["6 Transform + Integrate"]
+  S4 --> S5
+  S5 --> S6
+  S6 --> S7["7 Clustering"]
+  S7 --> S8["8 Cell-type annotation"]
+  S8 --> S9["9 Cell-type markers"]
+  S9 --> S11["11 Differential expression"]
+  S9 --> S10["10 Pathway enrichment"]
+  S11 --> S10
+  S10 --> S13["13 Biological insights"]
+  S11 --> S13
+  S13 --> S14["14 Report<br/>(HTML artifact)"]
+  S12["12 = run 10 over 11"] -.-> S10
+  classDef sync fill:#eef4ff,stroke:#88a,stroke-width:1px
+  classDef optional fill:#fff7e6,stroke:#caa,stroke-dasharray:4 4
+  classDef output fill:#eaffea,stroke:#8a8,stroke-width:1px
+  class S1 sync
+  class S4,S5,S10,S11 optional
+  class S14 output
+```
 
 1. Finding/Discovering/Editing sample information (sample table). (Retain the ability to find dataset from public repos, e.g. GEO)
 	If find from local/cloud directory, compose the sample table; otherwise from the internet, download to the workdir and compose the sample table
@@ -146,36 +179,168 @@ Whenever:
 
 ## Architecture
 
-Every stage of the workflow is three small, independent things: **one or more R functions** (from `biopipen.utils`, or a
-wrapper we provide) that performs the stage and writes its own name into the object's `commands` slot; **one atomic
-MCP tool** that calls exactly that function, so redoing the stage is just another call; and **one async subagent**
-that owns that tool, so the main agent delegates the stage instead of performing it.
+### Runtime topology
 
-| Stage | R function | Server | Subagent |
+```mermaid
+flowchart TB
+  subgraph UI["Browser (Next.js)"]
+    C["Composer: Agent / Plan / Ask"]
+    T["Transcript: tool rail, plan card, questions"]
+    A["Artifact panel: figures, tables, report"]
+  end
+
+  subgraph AG["Agent layer (LangGraph + deepagents)"]
+    M["Main agent<br/>status first, then plan and delegate"]
+    A1["sampletable_agent<br/>(sync for discovery)"]
+    A2["preprocessing_agent<br/>(async)"]
+    A3["clustering_agent<br/>(async)"]
+    A4["celltype_annotation<br/>(async)"]
+    A5["differential_agent<br/>(async)"]
+    A6["mutate_agent<br/>(async, arbitrary R)"]
+    A7["insights_agent<br/>(async)"]
+  end
+
+  subgraph SV["MCP servers"]
+    MS["smart-cyto-main<br/>status, seurat/scplotter calls, run_r_code"]
+    MD["smart-cyto-discover_dataset"]
+    MV["smart-cyto-visualize_sampletable"]
+    MQ["smart-cyto-seurat_qc<br/>load, QC, and the stages to build"]
+    MP["smart-cyto-seurat_prep<br/>prep, clustering, markers, set_cell_types"]
+  end
+
+  subgraph RS["R sessions"]
+    RM["Main session's R session<br/>resident object — what the user explores"]
+    RSub["Each subagent's own R session<br/>loads the newest snapshot, writes a new one"]
+  end
+
+  subgraph DS["Session directory"]
+    Q["seurat_object.qs2<br/>a full snapshot per stage, carrying the<br/>commands slot — the authoritative stage history"]
+    J["seurat_object.json<br/>saved_at, counts, newest command"]
+    O["figures, tables, qc_report.html, report.html"]
+  end
+
+  C --> M
+  M --> T
+  M --> A
+  M -->|"sync"| A1
+  M --> A2
+  M --> A3
+  M --> A4
+  M --> A5
+  M --> A6
+  M --> A7
+  M --> MS
+  A1 --> MD
+  A1 --> MV
+  A2 --> MQ
+  A2 --> MP
+  A3 --> MP
+  A4 --> MP
+  A5 --> MP
+  A6 --> MS
+  A7 --> MS
+  MS --> RM
+  MV --> RM
+  MQ --> RSub
+  MP --> RSub
+  RSub -->|"writes"| Q
+  RM -->|"next request: mtime-guarded reload"| Q
+  Q --- J
+  Q --- O
+  A -.->|"reads"| O
+  style UI fill:#eef4ff,stroke:#88a,stroke-width:1px
+  style AG fill:#f6f0ff,stroke:#a8a,stroke-width:1px
+  style SV fill:#fff7e6,stroke:#caa,stroke-width:1px
+  style RS fill:#eaffea,stroke:#8a8,stroke-width:1px
+  style DS fill:#f5f5f5,stroke:#999,stroke-width:1px
+  ```
+
+Every delegation from the main agent is a `start_async_task` except discovery, which is the synchronous `task`. Two
+things the diagram makes explicit, because both are design decisions rather than incidental wiring: the main
+agent's R session keeps the object the user is exploring, while **each subagent works in its own R session** and the
+main session picks up the result by reloading the newest qs2 on the next request; and the `commands` slot, not the
+sidecar, is what "current status" means.
+
+Every stage of the workflow is **one or more R functions** (from `biopipen.utils`, or a wrapper we provide) that
+perform the stage and write their names into the object's `commands` slot; **one atomic MCP tool** that calls exactly
+those functions, so redoing the stage is just another call; and **one agent that owns a group of those tools**. The
+tools stay atomic so any stage can be re-run alone; the agents are grouped by *loop*, not by stage, so the design does
+not grow a prompt per step. A subagent is a place where the work *iterates* - R work, model labelling, interpretation -
+not a synonym for a stage.
+
+| Agent | Dispatch | Owns (one atomic tool per stage) | Stages |
 |---|---|---|---|
-| 1 sample table | LLM + `edit_sampletable` guard | `smart-cyto-main` | `discover_dataset_agent` (**sync**) |
-| 2 load | `biopipen.utils::LoadSeuratSamples` | `smart-cyto-seurat_loading` | `seurat_loading_agent` (to build) |
-| 3 QC | `biopipen.utils::PerformSeuratQC` | `smart-cyto-seurat_qc` | `seurat_qc_agent` (to modify) |
-| 4 contamination | `biopipen.utils::RunContamCorrection` | `smart-cyto-seurat_contam` | `seurat_contam_agent` (to build) |
-| 5 doublets | `biopipen.utils::RunSeuratDoubletDetection` | `smart-cyto-seurat_doublet` | `seurat_doublet_agent` (to build) |
-| 6 preparation | `biopipen.utils::RunSeuratPreparation` | `smart-cyto-seurat_prep` | `seurat_prep_agent` (to build) |
-| 7 clustering | `biopipen.utils::RunSeuratClustering` | `smart-cyto-seurat_clustering` | `seurat_clustering_agent` (to build) |
-| 8.1 annotation | markers → agent's model → write-back (sanctioned route) | `smart-cyto-seurat_annotation1` | `seurat_annotation1_agent` (to build) |
-| 8.2 annotation | `biopipen.utils::RunSeuratCellTypeAnnotation` | `smart-cyto-seurat_annotation2` | `seurat_annotation2_agent` (to build) |
-| 9 cell-type markers | `biopipen.utils::RunSeuratDEAnalysis` | `smart-cyto-seurat_prep` | `seurat_marker_agent` (to build) |
-| 10 enrichment | `biopipen.utils::RunEnrichment` | `smart-cyto-seurat_prep` | `seurat_enrichment_agent` (to build) |
-| 11 differential expression | `biopipen.utils::RunSeuratDEAnalysis` (contrast mode) | `smart-cyto-seurat_prep` | `seurat_de_agent` (to build) |
-| 13 insights | customized tools | `smart-cyto-main` | `seurat_insights_agent` (to build) |
-| 14 report | assembly only | `smart-cyto-main` | `seurat_report_agent` (to build) |
-| whenever | metadata edits | `biopipen.utils::MutateSeuratMeta` | `smart-cyto-main` | `seurat_metadata_agent` (to build) |
+| `sampletable_agent` | sync for discovery, async otherwise | `discover_dataset`, `read_sampletable`, `edit_sampletable`, sample-table plots | 1 |
+| `preprocessing_agent` | async | `load`, `qc`, `contamination`, `doublets`, `transform`, `integrate` | 2-6 |
+| `clustering_agent` | async | `run_clustering` (plus its args doc) | 7 |
+| `celltype_annotation` | async | `get_cluster_markers`, `set_cell_types` | 8 |
+| `differential_agent` | async | `run_de` (marker mode), `run_de` (contrast mode), `run_enrichment` | 9-12 |
+| `mutate_agent` | async | `mutate_meta` (structured), `run_r_code` (guarded fallback) | object metadata, "whenever" |
+| `insights_agent` | async | literature search, `build_report` | 13, 14, literature |
 
-All twelve `biopipen.utils` functions named in this document are present in the installed build (verified), so the
-workflow needs no upstream changes — only tools, subagents and the markers.
+**Why these seams.** The test is *what has a different loop*, not what has a different stage:
+
+- **2-6 share `preprocessing_agent`** because they are asked for together ("load and QC", "then correct and doublet",
+  "then normalize and integrate") and share one server - while each remains its own tool, so a QC redo does not reload
+  and a doublet redo does not redo QC.
+- **clustering and annotation stay separate** - the one place where fewer agents would fight the reason they exist:
+  they alternate (re-cluster then re-annotate), but they are different kinds of loop, R work versus the model labelling
+  clusters, and the labelling is the part that needs the tissue context and can stall.
+- **9-12 share `differential_agent`** because markers, DE and enrichment are one analysis family, and stage 12 is
+  literally a loop inside it (enrichment over the DE result).
+- **13, 14 and the literature search share `insights_agent`** because they are the same phase: interpretation feeding a
+  document, where the report is assembly over artifacts that already exist.
+- **`mutate_agent` is its own** because metadata work is open-ended (see below).
+- **discovery and the sample table share `sampletable_agent`** even though discovery is sync: the dispatch type belongs
+  to the *call* (`task` versus `start_async_task`), not to the agent.
+
+All twelve `biopipen.utils` functions named in this document are available — verified against the source checkout
+(`~/github/biopipen.utils.R`, **0.4.12**) and the installed build (**0.4.11**). Four details that shape the work:
+
+- **`RunEnrichment` is a re-export** from `enrichit` (`NAMESPACE:35`, `man/re-exports.Rd`), not a function in `R/`, so a
+  source scan of `R/` alone reports it missing. Stage 10 therefore depends on the `enrichit` package.
+- **`AddSeuratCommand(object, name, call.string, params, assay.used, time.stamp)` is the `commands` mechanism**
+  (`R/scrna-macros.R:146`): it writes a `SeuratCommand` under `object@commands[[name]]`, so the authoritative stage
+  history is `names(object@commands)` and each stage wrapper appends through it. It clones a template command from
+  Seurat's example object, so the name and call string are the fields to trust.
+- **`MutateSeuratMeta(object, mutaters, log)`** (`R/scrna-macros.R:23`) takes `mutaters` as a named list of **R
+  expressions as strings** (`mutate()` + `parse_expr`), with a `:ident` suffix to set the new identity column — so the
+  mutate agent's structured tool maps one-to-one onto it, and `run_r_code` stays the escape hatch for multi-step work.
+- **Stage 8's native route exists**: `RunSeuratCellTypeAnnotation(object, tool, args, ...)`
+  (`R/scrna-celltype-annotation.R:4498`) is a tool runner (`LLMCelltype` and friends) — the upstream version of the
+  marker → labels → write-back loop this repo implements by hand. Prefer it where it covers the tool we need.
+
+The signatures line up with the stages: `RunSeuratTransformation`, `RunSeuratIntegration` and `RunSeuratClustering` are
+separate (transformation does normalize/scale/PCA; clustering takes `FindNeighborsArgs`, `FindClustersArgs`,
+`RunUMAPArgs`), and `RunSeuratDEAnalysis` serves both marker mode (`group_by`) and contrast mode (`ident_1`, `ident_2`).
+Also available and worth using rather than rewriting: `VizSeuratCellQC`, `VizSeuratGeneQC`, `VizSeuratContamination`,
+`VizSeuratDoublets` for the stage figures, `RunSeuratPreparation` (transform and integrate in one call),
+`RunSeuratSubClustering`, and `RenameSeuratIdents`.
+
+**Prerequisite:** the source is **0.4.12** while the installed build is **0.4.11** — reinstall the package before stage
+work, so the wrappers are written against the code that will actually run.
 
 **Atomicity is the point.** One stage per tool and per subagent, even inside a server, so a step can be redone without
 redoing its neighbours: a QC redo must not reload, a doublet redo must not redo QC, a re-cluster must not redo the prep
 (that separation already exists for clustering and annotation, where each subagent's tool list is filtered to its own
 two tools). The servers themselves are then free to grow; the split that matters is at the tool and subagent level.
+
+### The metadata agent and arbitrary R
+
+Metadata work is open-ended - add a clinical group column, derive a percentage from two existing ones, rename or recode
+a factor - so it gets an agent of its own rather than being buried in preprocessing.
+
+- **Two layers.** A structured `mutate_meta` tool covers the common, validateable cases (set, recode, rename or drop a
+  column; derive one column from others); arbitrary R covers the rest. **The agent is the generator**: its own model
+  writes the R, and the existing guarded `run_r_code` executes it (static denylist on the Python and R sides, a 4 kB
+  cap, the `SC_ALLOW_R_CODE` kill switch, an audit line in the daemon log). No second code-generator tool is needed.
+- **Shape guard.** A metadata mutation must not change the cells: the tool asserts `nrow(meta.data)` is unchanged and
+  reports which columns appeared or disappeared, so a stray subset or a silent drop fails loudly instead of corrupting
+  the session's object.
+- **`commands` marker.** The structured path appends `MutateSeuratMeta`; the arbitrary path appends `run_r_code` with a
+  one-line scope, so the stage history stays honest about what touched the object.
+- **Verify, then persist.** The agent reads back the affected columns (types, levels, counts) and only then lets the
+  normal autosave path persist - a bad transform is caught while it is still a message, not a snapshot.
 
 ## The R object and the daemon model
 
@@ -273,14 +438,21 @@ cross-checking the subagent's thread before rendering "pending".
 3. **Server granularity:** one server per stage group, or keep growing the two existing servers now that stages are
    atomic at the tool and subagent level?
 4. **Literature search** (the "Whenever" item): which sources, and do the results live in the session as an artifact?
+5. **Arbitrary R in `mutate_agent`:** keep it to `meta.data` - with the shape guard enforcing cell identity - or allow
+   any object mutation through that tool?
 
 ## Work list
 
-1. **`commands` as authoritative** — every existing stage writes its name; the status tool reports it; the tables above
-   become mechanical. (Touches the R functions, the status tool, the prompts.)
+0. **Reinstall `biopipen.utils`** from `~/github/biopipen.utils.R` (0.4.12) — the design's signatures are the source's,
+   not the installed 0.4.11's — and confirm `enrichit` comes with it.
+1. **`commands` as authoritative** — every existing stage writes its name through `AddSeuratCommand`; the status tool
+   reports `names(object@commands)`; the tables above become mechanical. (Touches the R functions, the status tool, the
+   prompts.)
 2. **Split `smart-cyto-seurat_qc`** into one tool per stage: load, QC, contamination, doublets.
-3. **Build the missing subagents** — contamination, doublets, transformation/integration (after the wrappers arrive),
-   markers, DE, enrichment, metadata, insights, report — each modelled on the existing ones.
+3. **Build the agents** — `preprocessing_agent` (load → QC → contamination → doublets → transform/integrate),
+   `clustering_agent`, `celltype_annotation`, `differential_agent` (markers → DE → enrichment), `mutate_agent`
+   (structured `mutate_meta` over `MutateSeuratMeta` + guarded `run_r_code`), `insights_agent` (insights → report) and
+   `sampletable_agent`, each modelled on the existing ones.
 4. **Status-first planning** plus the stage dependency table in the main prompt, so the Scenarios run mechanically.
 5. **Suggestions** from `commands`.
 6. **Report** as an HTML artifact assembled from the session's artifacts and `commands` history.
