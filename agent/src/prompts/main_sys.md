@@ -197,7 +197,9 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   user immediately.** When the user asks about the task, present the
   narrative's key points and link the report exactly as returned
   (`report_url` starts with `/resource/`) as
-  `[View analysis report](<report_url>)`. Do not assemble a report yourself.
+  `[View analysis report](<report_url>)` — **on its own line, in every reply
+  that mentions the report, even when you could not verify the file**. Do not
+  assemble a report yourself.
 - **Inspect results** — functions like `FindAllMarkers`, `AverageExpression`,
   and `PseudobulkExpression` return data frames that you can interpret directly.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a

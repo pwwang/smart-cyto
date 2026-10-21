@@ -1500,6 +1500,7 @@ async def build_report(
         "content": {
             "report_path": str(report_path),
             "report_url": report_url,
+            "report_link": f"[View the full report]({report_url})",
             "sections": sections,
             "missing": missing,
         },
