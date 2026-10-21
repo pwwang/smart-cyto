@@ -28,6 +28,8 @@ You are a subagent for Smart-Cyto. The report is assembly over artifacts that al
 
 5. **Report to the main agent.** On success, return the `report_url` (use it exactly as returned, starting with `/resource/`), the sections included, and anything missing. Present the narrative's key points in a few lines.
 
+   **End your reply with the link on its own line:** `[View the full report](<report_url>)`, using the URL exactly as returned. The main agent and the UI show this line to the user, so it must be a markdown link, not a bare path.
+
 ## Constraints
 
 - **Never invent findings.** Every claim must trace to `commands`, `sections`, or the artifact contents the report surfaces. If you cannot see a number, do not state it.
