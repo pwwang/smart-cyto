@@ -39,7 +39,7 @@ def _closed(status: str = "success") -> dict:
         (DONE_TASK, _closed(), "idle", [OPEN_TASK], 0, "open"),
         (DONE_TASK, _closed("cancelled"), "idle", [], 0, "cancelled"),
         (_closed(), _closed(), "idle", [], 0, "not closed this pass"),
-        (DONE_TASK, _closed(), "idle", [], 12, "cap"),
+        (DONE_TASK, _closed(), "idle", [], 1000, "cap"),
     ],
 )
 def test_should_resume_parent(before, after, parent, open_tasks, resumes, resume):
@@ -68,6 +68,8 @@ class FakeClient:
     ):
         self.thread_status = threads
         self.states = {t: {k: dict(v) for k, v in s.items()} for t, s in states.items()}
+        # The other channels (messages, todos).
+        self.values: dict[str, dict] = {}
         self.run_status = runs
         self.fail_threads = fail_threads or set()
         self.fail_create = fail_create
@@ -82,9 +84,12 @@ class FakeClient:
 
         async def search(self, limit, offset, sort_by, sort_order):
             ids = list(self.outer.thread_status)
+            from datetime import datetime, timezone
+            now = datetime.now(timezone.utc).isoformat()
             return [
                 {"thread_id": t, "status": self.outer.thread_status[t],
-                 "metadata": {}}
+                 # The real API always carries this; the todos trigger keys on it.
+                 "updated_at": now, "metadata": {}}
                 for t in ids[offset:offset + limit]
             ]
 
@@ -93,7 +98,8 @@ class FakeClient:
             # assistant id, though the graph's state does not.
             return {
                 "metadata": {"assistant_id": "main-assistant"},
-                "values": {"async_tasks": self.outer.states.get(thread_id, {})},
+                "values": {"async_tasks": self.outer.states.get(thread_id, {}),
+                           **self.outer.values.get(thread_id, {})},
             }
 
         async def update_state(self, thread_id, values, checkpoint_id=None):
@@ -151,7 +157,8 @@ def _client(**kwargs) -> FakeClient:
 
 
 async def _pass(client, tmp_path) -> int:
-    return await session_server._reconcile_once(client, tmp_path / "none.db")
+    # A per-test sidecar db (the progress guard's table is created on write).
+    return await session_server._reconcile_once(client, tmp_path / "checkpoints.db")
 
 
 @pytest.mark.asyncio
@@ -232,6 +239,7 @@ async def test_another_open_task_blocks_resume(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cap(tmp_path):
+    assert session_server.MAX_AUTO_RESUMES == 1000
     client = _resumable()
     # Twelve resumes already recorded on the thread, none of them this task's.
     client.states["p"] = {
@@ -262,3 +270,132 @@ async def test_failed_resume_does_not_abort_the_pass(tmp_path):
     assert client.states["p-idle"]["t1"]["reconcile"]["events"] == {"r1": "skipped"}
     await _pass(client, tmp_path)
     assert client.created == []
+
+
+# -- the second trigger: an idle parent with unfinished todos -----------------
+
+TODOS = "[auto] You still have unfinished todos. Continue with the next one."
+
+
+def _todo_client(todos, messages=None) -> FakeClient:
+    """One idle thread: no tasks, `todos`, and a finished exchange."""
+    client = _client(threads={"p": "idle"}, states={"p": {}}, runs={})
+    client.values["p"] = {
+        "todos": todos,
+        "messages": messages or [
+            {"type": "human", "content": "analyse the data"},
+            {"type": "ai", "content": "Done with the first step."},
+        ],
+    }
+    return client
+
+
+def _say(client, text: str, **extra) -> None:
+    """The thread's next message, as the user (or the agent) would add it."""
+    client.values["p"]["messages"].append({"content": text, "type": "ai", **extra})
+
+
+@pytest.mark.asyncio
+async def test_unfinished_todos_resume_idle_parent(tmp_path):
+    client = _todo_client([
+        {"content": "discover", "status": "completed"},
+        {"content": "QC", "status": "in_progress"},
+        {"content": "report"},  # no status: not completed
+    ])
+    count = len(client.values["p"]["messages"])
+
+    await _pass(client, tmp_path)
+
+    (run,) = client.created
+    assert run["thread_id"] == "p"
+    assert run["input"] == {"messages": [{"type": "human", "content": TODOS}]}
+    # The progress mark is persisted in the filesystem sidecar, past a process.
+    assert session_server._progress_read(
+        str(tmp_path / "checkpoints.db"), "p") == count
+
+
+@pytest.mark.asyncio
+async def test_completed_todos_do_not_resume(tmp_path):
+    client = _todo_client([
+        {"content": "discover", "status": "completed"},
+        {"content": "QC", "done": True},
+    ])
+
+    await _pass(client, tmp_path)
+
+    assert client.created == []
+
+
+@pytest.mark.asyncio
+async def test_unanswered_question_does_not_resume(tmp_path):
+    client = _todo_client(
+        [{"content": "QC", "status": "pending"}],
+        messages=[
+            {"type": "human", "content": "analyse the data"},
+            {"type": "ai", "content": "", "tool_calls": [{
+                "id": "c1", "name": "ask_user_question", "args": {},
+            }]},
+        ],
+    )
+
+    await _pass(client, tmp_path)
+
+    assert client.created == []
+
+
+@pytest.mark.asyncio
+async def test_progress_guard_stops_a_second_resume(tmp_path):
+    client = _todo_client([{"content": "QC", "status": "pending"}])
+    await _pass(client, tmp_path)
+    assert len(client.created) == 1
+
+    await _pass(client, tmp_path)  # nothing new was said since that resume
+
+    assert len(client.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_again_after_the_thread_grew(tmp_path):
+    client = _todo_client([{"content": "QC", "status": "pending"}])
+    await _pass(client, tmp_path)
+
+    _say(client, "QC is still running — I will wait.")
+    await _pass(client, tmp_path)
+
+    assert [run["input"] for run in client.created] == [
+        {"messages": [{"type": "human", "content": TODOS}]},
+        {"messages": [{"type": "human", "content": TODOS}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_original_task_close_resume_still_fires(tmp_path):
+    # No `todos` key: the case the pass was built for is unchanged.
+    client = _client(threads={"p-idle": "idle"})
+
+    await _pass(client, tmp_path)
+
+    (run,) = client.created
+    assert "Subagent task t1 finished" in run["input"]["messages"][0]["content"]
+
+
+# -- the "waiting for the user" scan -----------------------------------------
+
+
+def test_waiting_on_user_ignores_answered_tool_calls():
+    """A turn that ended after a tool result is finished, not waiting."""
+    msgs = [
+        {"type": "human", "content": "go"},
+        {"type": "ai", "tool_calls": [{"name": "write_todos"}]},
+        {"type": "tool", "content": "Updated todo list"},
+        {"type": "ai", "content": "done"},
+    ]
+    assert session_server._waiting_on_user(msgs) is False
+
+
+def test_waiting_on_user_detects_an_unanswered_question():
+    msgs = [
+        {"type": "human", "content": "go"},
+        {"type": "ai", "tool_calls": [{"name": "ask_user_question"}]},
+    ]
+    assert session_server._waiting_on_user(msgs) is True

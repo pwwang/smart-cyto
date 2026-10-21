@@ -21,7 +21,7 @@ import os
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -46,9 +46,35 @@ logger = logging.getLogger(__name__)
 # as pending, and resumes the parent once when it is idle.
 RECONCILE_INTERVAL = 15
 
-# A parent may be resumed this many times per thread; past that the pipeline
-# is looping, so the pass logs and stops resuming rather than run forever.
-MAX_AUTO_RESUMES = 12
+# A runaway valve, not a budget: the progress guard (a resume only when the
+# thread's messages grew since the last one) is what stops a loop. Past this
+# the pass logs and stops resuming, so a genuinely broken graph cannot spin.
+MAX_AUTO_RESUMES = 1000
+
+# The todos trigger is for a stalled *live* run. A thread with unfinished todos
+# from days ago is history: resuming it runs the model for a session the user
+# walked away from. Only a recently updated thread is considered.
+TODO_RESUME_WINDOW = timedelta(minutes=60)
+
+
+def _recent(thread: dict) -> bool:
+    """Whether the thread was updated inside `TODO_RESUME_WINDOW`."""
+    stamp = thread.get("updated_at")
+    if not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - when <= TODO_RESUME_WINDOW
+
+# The progress guard's sidecar table, in the checkpointer's own file: each
+# thread's message count at its last auto-resume. (A state write's metadata
+# cannot carry it — `update_state` here takes no metadata and the checkpoint's
+# own keys are LangGraph's.)
+_PROGRESS_TABLE = "reconcile_progress"
 
 # The pass writes a close in the same `update_state` write that marks it, so a
 # crash after the write cannot close it again. A task that closed with
@@ -66,6 +92,9 @@ _TERMINAL_STATUSES = frozenset(OPEN_STATUSES) | {"success", "error", "timeout",
 # per process, not once per pass.
 _warned_threads: set[str] = set()
 
+# (thread, message count) pairs whose todo stall was logged — see `_stall_logged`.
+_todo_logged: set[tuple[str, int]] = set()
+
 
 def should_resume_parent(
     task_before: dict,
@@ -73,13 +102,15 @@ def should_resume_parent(
     parent_status: str | None,
     open_tasks: Iterable[dict],
     auto_resumes: int,
+    progressed: bool = True,
 ) -> tuple[bool, str]:
     """Whether a just-closed task should start a continuation run on its parent.
 
     Returns ``(True, "")`` or ``(False, reason)``. Conditions, all required:
     the task was open, is now terminal, and is not `cancelled`; its parent is
     idle; no other task of the parent is still open; this thread has fewer
-    than `MAX_AUTO_RESUMES` resumes so far.
+    than `MAX_AUTO_RESUMES` resumes so far; `progressed` — its messages grew
+    since the last auto-resume.
     """
     if task_before.get("status") not in OPEN_STATUSES or (
         task_after.get("status") not in _TERMINAL_STATUSES
@@ -93,6 +124,8 @@ def should_resume_parent(
         return False, "parent has another open task"
     if auto_resumes >= MAX_AUTO_RESUMES:
         return False, f"resume cap reached ({auto_resumes})"
+    if not progressed:
+        return False, "no message since the last auto-resume"
     return True, ""
 
 
@@ -168,39 +201,178 @@ async def _replayed_async(db_path: str, values: dict, thread_id: str) -> dict:
     return _replayed(values, history, thread_id)
 
 
-async def _resume_parent(client, thread: dict, task_id: str, status: str) -> bool:
-    """Start one continuation run on an idle parent.
+def _task_message(task_id: str, status: str) -> str:
+    return (
+        f"[auto] Subagent task {task_id[:8]} finished with status "
+        f"'{status}'. Check its result and continue with the next "
+        "step, or report the failure."
+    )
+
+
+def _unfinished(todo) -> bool:
+    """A todo in any of the shapes a graph writes: `status` not `completed`, or
+    a boolean `done` that is false."""
+    if not isinstance(todo, dict):
+        return False
+    if "status" in todo:
+        return str(todo["status"]).lower() != "completed"
+    return todo.get("done") is False
+
+
+def _messages(values: dict) -> list:
+    """The thread's messages as a list (a snapshot channel is not one)."""
+    messages = values.get("messages")
+    if messages is None:
+        return []
+    return messages.tolist() if hasattr(messages, "tolist") else list(messages)
+
+
+def _waiting_on_user(messages: list) -> bool:
+    """Whether the thread's last message is a tool call nothing answered —
+    `ask_user_question` is the usual one, and its answer is the user's move."""
+    for message in reversed(messages):
+        role = getattr(message, "type", None) or (
+            message.get("type") or message.get("role") if isinstance(message, dict) else None
+        )
+        # A tool result answers the call before it: skip it, or every turn that
+        # ended after a write_todos looks like an unanswered question.
+        if role == "tool":
+            continue
+        calls = getattr(message, "tool_calls", None)
+        if calls is None and isinstance(message, dict):
+            calls = message.get("tool_calls")
+        if calls:
+            return True
+        if role in ("human", "user"):
+            return False
+        # The first non-tool message is an assistant turn with no calls: a
+        # finished turn, not a question.
+        return False
+    return False
+
+
+def _progress_read(db_path: str, thread_id: str) -> int | None:
+    """The message count recorded at the thread's last auto-resume — None
+    before the first one, or when the file/table does not exist yet."""
+    if not Path(db_path).exists():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+            (_PROGRESS_TABLE,),
+        ).fetchone()
+        if not exists:
+            return None
+        row = conn.execute(
+            f"SELECT n_messages FROM {_PROGRESS_TABLE} WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def _progress_write(db_path: str, thread_id: str, count: int) -> None:
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        with conn:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {_PROGRESS_TABLE} "
+                "(thread_id TEXT PRIMARY KEY, n_messages INTEGER NOT NULL)"
+            )
+            conn.execute(
+                f"INSERT INTO {_PROGRESS_TABLE} (thread_id, n_messages) VALUES (?, ?) "
+                "ON CONFLICT(thread_id) DO UPDATE SET n_messages = excluded.n_messages",
+                (thread_id, count),
+            )
+    finally:
+        conn.close()
+
+
+async def _read_state(client, thread_id: str) -> tuple[dict, dict]:
+    """The thread's `get_state` by value, with JSON-safe `values`.
+
+    Deserialized state carries LangChain message objects (the SDK's response
+    is plain dicts), so everything is copied through the API's JSON form —
+    which is also the form the tests can drive.
+    """
+    state = json.loads(json.dumps(await client.threads.get_state(thread_id),
+                                  default=_json_default))
+    return state, state.get("values") or {}
+
+
+def _json_default(o):
+    if hasattr(o, "model_dump"):
+        try:
+            return o.model_dump(exclude_none=True)
+        except Exception:
+            pass
+    if hasattr(o, "tolist"):
+        return o.tolist()
+    # Nested containers may hold objects still (a converter state carries types).
+    return json.loads(json.dumps(o, default=str))
+
+
+def _stall_logged(thread_id: str, count: int) -> bool:
+    """Whether to log a stalled thread — once per message count, so the next
+    stall after the user's message speaks again."""
+    if (thread_id, count) in _todo_logged:
+        return False
+    if len(_todo_logged) >= 10_000:
+        _todo_logged.clear()
+    _todo_logged.add((thread_id, count))
+    return True
+
+
+def _no_resume_reason(
+    values: dict, assistant_id, auto_resumes: int, progressed: bool
+) -> str | None:
+    """Why a thread with no open task must not be resumed for its todos, or
+    None when it should: it has unfinished todos, no unanswered tool call, and
+    the same gates a task close passes."""
+    todos = values.get("todos")
+    if todos is None:
+        return "no todos"
+    if not any(_unfinished(t) for t in todos):
+        return "every todo is completed"
+    if _waiting_on_user(_messages(values)):
+        return "waiting for the user"
+    if assistant_id is None:
+        return "no assistant to resume with"
+    if auto_resumes >= MAX_AUTO_RESUMES:
+        return f"resume cap reached ({auto_resumes})"
+    if not progressed:
+        return "no message since the last auto-resume"
+    return None
+
+
+async def _resume_parent(
+    client, db_path: str, thread: dict, assistant_id, count: int, content: str
+) -> bool:
+    """Start one continuation run on an idle parent; record it as that resume.
 
     Returns whether a run was created. The create is the part that can fail
-    (logged, never raised: a failed resume must not abort the pass).
+    (logged, never raised: a failed resume must not abort the pass). The
+    progress record goes first, so a crash before the create leaves the thread
+    marked as resumed — never resumed twice — where the reverse could.
     """
     thread_id = thread["thread_id"]
     try:
-        # The assistant that ran the parent last, as its checkpoint names it —
-        # the thread itself need not carry one.
-        state = await client.threads.get_state(thread_id)
-        assistant_id = (state.get("metadata") or {}).get(
-            "assistant_id") or thread.get("metadata", {}).get("graph_id")
+        await asyncio.to_thread(_progress_write, db_path, thread_id, count)
         await client.runs.create(
             thread_id=thread_id,
             assistant_id=assistant_id,
-            input={"messages": [{
-                "type": "human",
-                "content": (
-                    f"[auto] Subagent task {task_id[:8]} finished with status "
-                    f"'{status}'. Check its result and continue with the next "
-                    "step, or report the failure."
-                ),
-            }]},
+            input={"messages": [{"type": "human", "content": content}]},
         )
     except Exception as e:
         logger.warning(
-            "async reconcile: cannot resume thread %s after task %s: %s",
-            thread_id, task_id[:8], str(e).splitlines()[0][:300],
+            "async reconcile: cannot resume thread %s: %s",
+            thread_id, str(e).splitlines()[0][:300],
         )
         return False
-    logger.info("async reconcile: resumed %s after task %s (%s)",
-                thread_id, task_id[:8], status)
+    logger.info("async reconcile: resumed %s: %s", thread_id, content)
     return True
 
 
@@ -223,12 +395,18 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
             if thread.get("status") == "busy":
                 continue
             try:
-                state = await client.threads.get_state(thread_id)
+                state, values = await _read_state(client, thread_id)
+                # The assistant that ran the parent last, as its checkpoint names
+                # it — the thread itself need not carry one. That write carries the
+                # last auto-resume's marks, so it is read before this pass writes.
+                assistant_id = (state.get("metadata") or {}).get(
+                    "assistant_id"
+                ) or thread.get("metadata", {}).get("graph_id")
                 # A snapshot, not the server's object: a client that returns a live
                 # mapping would otherwise see this pass's own close and report the
                 # task as "already closed" when deciding to resume.
                 raw = {tid: dict(task) for tid, task in
-                       ((state.get("values") or {}).get("async_tasks") or {}).items()}
+                       (values.get("async_tasks") or {}).items()}
                 updates = {
                     task_id: updated_task(
                         task,
@@ -253,6 +431,14 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                 # history cannot be read, silently drops the close marks that
                 # decide a resume.
                 after = tasks
+                count = len(_messages(values))
+                recorded = await asyncio.to_thread(_progress_read, db_path, thread_id)
+                progressed = recorded is None or count > recorded
+                auto_resumes = sum(
+                    v == _NOTIFIED for t in after.values() for v in _events(t).values()
+                )
+                resumed = False
+                closed_this_pass = False
                 for task_id, task in after.items():
                     # A close without a mark was made by the parent's own run
                     # (it closed while the parent still ran) — no turn ended.
@@ -267,15 +453,15 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                         t for tid, t in after.items()
                         if tid != task_id and t.get("status") in OPEN_STATUSES
                     ]
-                    resumed = sum(
-                        v == _NOTIFIED for t in after.values() for v in _events(t).values()
-                    )
                     ok, reason = should_resume_parent(
-                        before, task, thread.get("status"), open_tasks, resumed
+                        before, task, thread.get("status"), open_tasks,
+                        auto_resumes, progressed,
                     )
                     resumed_ok = ok and await _resume_parent(
-                        client, thread, task_id, task["status"]
+                        client, db_path, thread, assistant_id, count,
+                        _task_message(task_id, task["status"]),
                     )
+                    closed_this_pass = closed_this_pass or ok
                     if not ok:
                         logger.debug("async reconcile: %s not resumed — %s",
                                      str(task_id)[:8], reason)
@@ -288,8 +474,34 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                         checkpoint_id=None,
                     )
                     tasks[task_id] = _marked({**before, **task}, settled)
+                    resumed = resumed or resumed_ok
                 if marked and await _shows(client, thread_id, after):
                     closed += len(marked)
+                # The second trigger: a turn that ended with no task open and
+                # todos unfinished — nothing would ever resume it. A close
+                # that could not resume yet is left to the next pass, not
+                # taken over here.
+                if (thread.get("status") == "idle" and not resumed
+                        and _recent(thread)
+                        and not closed_this_pass
+                        and not any(t.get("status") in OPEN_STATUSES
+                                    for t in after.values())):
+                    reason = _no_resume_reason(
+                        values, assistant_id, auto_resumes, progressed
+                    )
+                    if reason is None:
+                        resumed = await _resume_parent(
+                            client, db_path, thread, assistant_id, count,
+                            "[auto] You still have unfinished todos. Continue "
+                            "with the next one.",
+                        )
+                    elif (reason != "no todos" and not progressed
+                          and _stall_logged(thread_id, count)):
+                        # Once per message count — a user's message re-arms it.
+                        logger.info(
+                            "async reconcile: %s has unfinished todos but was "
+                            "not resumed — %s", thread_id, reason
+                        )
             except Exception as e:
                 if thread_id not in _warned_threads:
                     _warned_threads.add(thread_id)
