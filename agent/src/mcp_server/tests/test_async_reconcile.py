@@ -399,3 +399,32 @@ def test_waiting_on_user_detects_an_unanswered_question():
         {"type": "ai", "tool_calls": [{"name": "ask_user_question"}]},
     ]
     assert session_server._waiting_on_user(msgs) is True
+
+
+# -- the todos trigger never chains off its own resume -----------------------
+
+
+def _todo_values(last_human: str) -> dict:
+    return {
+        "todos": [{"content": "x", "status": "pending"}],
+        "messages": [
+            {"type": "human", "content": last_human},
+            {"type": "ai", "content": "working"},
+        ],
+    }
+
+
+def test_no_todos_resume_after_an_auto_turn():
+    """An [auto] turn that ends with new todos must not resume itself again."""
+    reason = session_server._no_resume_reason(
+        _todo_values("[auto] You still have unfinished todos. Continue with the next one."),
+        "main-assistant", 0, True,
+    )
+    assert reason is not None and "auto-resume" in reason
+
+
+def test_todos_resume_after_a_real_user_turn():
+    reason = session_server._no_resume_reason(
+        _todo_values("run the full pipeline"), "main-assistant", 0, True,
+    )
+    assert reason is None

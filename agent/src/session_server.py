@@ -326,6 +326,24 @@ def _stall_logged(thread_id: str, count: int) -> bool:
     return True
 
 
+def _last_human_text(messages: list) -> str:
+    """The text of the most recent human message, or '' when there is none."""
+    for message in reversed(messages):
+        role = getattr(message, "type", None) or (
+            message.get("type") or message.get("role") if isinstance(message, dict) else None
+        )
+        if role in ("human", "user"):
+            content = getattr(message, "content", None)
+            if content is None and isinstance(message, dict):
+                content = message.get("content")
+            if isinstance(content, list):
+                return " ".join(
+                    str(x.get("text", "")) for x in content if isinstance(x, dict)
+                )
+            return str(content or "")
+    return ""
+
+
 def _no_resume_reason(
     values: dict, assistant_id, auto_resumes: int, progressed: bool
 ) -> str | None:
@@ -339,6 +357,11 @@ def _no_resume_reason(
         return "every todo is completed"
     if _waiting_on_user(_messages(values)):
         return "waiting for the user"
+    # A todos-resume must follow a real user turn. Chaining one off `[auto]`
+    # lets the agent invent follow-up work and resume itself forever — the
+    # message count keeps growing, so the progress guard alone cannot stop it.
+    if _last_human_text(_messages(values)).startswith("[auto]"):
+        return "the last turn was itself an auto-resume — the user must speak"
     if assistant_id is None:
         return "no assistant to resume with"
     if auto_resumes >= MAX_AUTO_RESUMES:
