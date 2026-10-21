@@ -207,6 +207,53 @@ async def test_run_umap_false_skips_the_embedding(session_id):
     assert "pca" in reductions  # the rest of the pipeline still ran
 
 
+async def _seed_qc_marked_object(session_id) -> Path:
+    """The toy object with a `.QC` column marking cells c1-c10 as failing —
+    the state `run_qc` leaves behind (load keeps every cell)."""
+    qs2_file = await workdir(session_id) / "seurat_object.qs2"
+    setup = (
+        f"{TOY_OBJECT_R}"
+        "seurat_obj$.QC <- !colnames(seurat_obj) %in% paste0('c', 1:10)\n"
+        f"biopipen.utils::save_obj(seurat_obj, '{qs2_file}', type = 'qs2')\n"
+    )
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": setup},
+        tag="seurat_analysis",
+        setup=setup,
+        force_setup=True,
+        session_id=session_id,
+    )
+    return qs2_file
+
+
+@asyncio_test
+async def test_prep_filters_the_cells_qc_marked_failing(session_id):
+    """PerformSeuratQC only marks `.QC`; prep must drop the failing cells and
+    the marker, so the persisted object has 50 cells and no `.QC` column."""
+    await _seed_qc_marked_object(session_id)
+
+    result = await run_seurat_prep(session_id=session_id)
+
+    assert result["status"] == "success", result
+    assert await _probe_persisted(
+        session_id, await workdir(session_id) / "seurat_object.qs2",
+        "probe <- c(ncol(probe_obj), '.QC' %in% colnames(probe_obj@meta.data))",
+    ) == [50, False]
+
+
+@asyncio_test
+async def test_clustering_records_itself_in_commands(session_id):
+    """The stage table reads `RunSeuratClustering`; the sidecar must carry it."""
+    qs2_file = await _seed_toy_object(session_id)
+    await run_seurat_prep(session_id=session_id)
+
+    result = await run_seurat_clustering(session_id=session_id)
+
+    assert result["status"] == "success", result
+    assert "RunSeuratClustering" in _sidecar(qs2_file)["commands"]
+
+
 @asyncio_test
 async def test_clustering_summary_is_per_resolution_and_re_runnable(session_id):
     """Two resolutions → two entries; a second call re-clusters on the same

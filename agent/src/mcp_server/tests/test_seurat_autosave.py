@@ -49,6 +49,126 @@ async def _make_session(session_id, tmp_path) -> Path:
     return (await workdir(session_id)) / "seurat_object.qs2"
 
 
+async def test_sidecar_commands_are_the_objects_commands(session_id, tmp_path):
+    """`commands` in the sidecar is names(seurat_obj@commands) — nothing else.
+
+    The biopipen stage functions write their own names (FindVariableFeatures
+    stamps RunPCA.RNA, RunPCA stamps FindNeighbors.RNA.pca), so what the
+    sidecar must carry is whatever the object says, not what was called.
+    """
+    qs2_file = await _make_session(session_id, tmp_path)
+    # smartcyto_commands: list() (JSON []) when nothing is in memory.
+    commands_r = await call_rfunction(
+        rfunction=".setup",
+        args={"code": "cmds <- smartcyto_commands()\n"},
+        tag="seurat_analysis",
+        setup=(
+            f"library(Seurat)\n"
+            f"source('{PERSIST_R}')\n"
+            f"smartcyto_register_qs2('{qs2_file}')\n"
+        ),
+        force_setup=True,
+        session_id=session_id,
+    )
+    assert commands_r is None
+    assert await call_rfunction(
+        rfunction="identity",
+        args={"x": "r:cmds"},
+        tag="seurat_analysis",
+        session_id=session_id,
+    ) == []
+
+    # Mark the object through biopipen's own QC stage, then save it — the
+    # sidecar is written from that object, not from what was called.
+    prefix = (
+        f"library(Seurat)\n"
+        f"source('{PERSIST_R}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        "counts <- matrix(1:24, nrow = 6, ncol = 4, "
+        "dimnames = list(paste0('g', 1:6), paste0('c', 1:4)))\n"
+    )
+    for code in (
+        "seurat_obj <- biopipen.utils::PerformSeuratQC("
+        "SeuratObject::CreateSeuratObject(counts))\n",
+        "seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)\n"
+        "seurat_obj <- FindVariableFeatures(seurat_obj, verbose = FALSE)\n"
+        "seurat_obj <- ScaleData(seurat_obj, verbose = FALSE)\n"
+        "seurat_obj <- RunPCA(seurat_obj, npcs = 3, verbose = FALSE)\n"
+        f"smartcyto_save_seurat('{qs2_file}', stage = 'prepared')\n",
+    ):
+        await call_rfunction(
+            rfunction=".setup",
+            args={"code": ""},
+            tag="seurat_analysis",
+            setup=prefix + code,
+            force_setup=True,
+            session_id=session_id,
+        )
+
+    sidecar = json.loads(qs2_file.with_suffix(".json").read_text())
+    # The object's own names — read from the object, not restated here.
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": (
+            "object_commands <- names(seurat_obj@commands)\n"
+            "seurat_obj <- biopipen.utils::load_obj("
+            f"'{qs2_file}', type = 'qs2')\n"
+            "persisted_commands <- names(seurat_obj@commands)\n"
+        )},
+        tag="seurat_analysis",
+        setup="",
+        session_id=session_id,
+    )
+    object_commands = await call_rfunction(
+        rfunction="identity", args={"x": "r:object_commands"},
+        tag="seurat_analysis", session_id=session_id,
+    )
+    persisted_commands = await call_rfunction(
+        rfunction="identity", args={"x": "r:persisted_commands"},
+        tag="seurat_analysis", session_id=session_id,
+    )
+    assert sidecar["commands"] == object_commands == persisted_commands
+    assert sidecar["commands"], "the object records no commands"
+    assert "PerformSeuratQC" in sidecar["commands"]
+    assert "FindVariableFeatures.RNA" in sidecar["commands"]
+    assert sidecar["stage"] == "prepared"
+    assert sidecar["reductions"] == ["pca"]
+
+
+async def test_status_reports_the_sidecar_commands(session_id, tmp_path):
+    """get_seurat_object_status returns `commands` and names the stages."""
+    from src.mcp_server.main import get_seurat_object_status
+
+    qs2_file = await _make_session(session_id, tmp_path)
+    # A hand-written sidecar: this is about reading it, not producing it.
+    qs2_file.write_bytes(b"x" * 1024)
+    qs2_file.with_suffix(".json").write_text(json.dumps({
+        "stage": "prepared",
+        "saved_at": "2026-10-20T00:00:00Z",
+        "commands": ["PerformSeuratQC", "NormalizeData.RNA", "FindClusters"],
+        "has_clusters": True,
+        "reductions": ["pca", "umap"],
+        "has_celltype": False,
+        "n_celltypes": 0,
+    }))
+
+    result = await get_seurat_object_status(session_id=session_id)
+    assert result["status"] == "found"
+    assert result["commands"] == [
+        "PerformSeuratQC", "NormalizeData.RNA", "FindClusters"
+    ]
+    assert "Stages recorded: PerformSeuratQC, NormalizeData.RNA, FindClusters." in result["content"]
+
+    # An older sidecar without `commands` keeps today's message.
+    qs2_file.with_suffix(".json").write_text(json.dumps({
+        "stage": "prepared", "has_clusters": True, "reductions": ["pca"],
+    }))
+    old = await get_seurat_object_status(session_id=session_id)
+    assert old["commands"] == []
+    assert "Stages recorded" not in old["content"]
+    assert old["stage"] == "prepared"
+
+
 async def test_modification_is_persisted_and_staged(session_id, tmp_path):
     """A call returning a Seurat object autosaves it and writes the stage."""
     qs2_file = await _make_session(session_id, tmp_path)

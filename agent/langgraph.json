@@ -5,12 +5,13 @@
   "package_manager": "uv",
   "graphs": {
     "main_agent": "./main.py:graph",
-    "discover_dataset_agent": "./src/subagents/discover_dataset.py:graph",
-    "visualize_sampletable_agent": "./src/subagents/visualize_sampletable.py:graph",
-    "seurat_qc_agent": "./src/subagents/seurat_qc.py:graph",
-    "seurat_prep_agent": "./src/subagents/seurat_prep.py:graph",
+    "sampletable_agent": "./src/subagents/sampletable.py:plot_graph",
+    "preprocessing_agent": "./src/subagents/preprocessing.py:graph",
     "clustering_agent": "./src/subagents/clustering.py:graph",
-    "celltype_annotation": "./src/subagents/celltype_annotation.py:graph"
+    "celltype_annotation": "./src/subagents/celltype_annotation.py:graph",
+    "differential_agent": "./src/subagents/differential.py:graph",
+    "mutate_agent": "./src/subagents/mutate.py:graph",
+    "insights_agent": "./src/subagents/insights.py:graph"
   },
   "env": "../.env",
   "checkpointer": {

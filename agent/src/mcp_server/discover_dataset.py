@@ -1,4 +1,4 @@
-"""MCP tools for the discover_dataset_agent"""
+"""MCP tools for the sampletable_agent's discovery step"""
 
 from __future__ import annotations
 from pathlib import Path
@@ -18,7 +18,7 @@ PREVIEW_ROWS = 10
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 mcp = FastMCP(
-    "SmartCyto Tools for the discover_dataset_agent",
+    "SmartCyto Tools for dataset discovery",
     mount_path="/discover_dataset",
 )
 

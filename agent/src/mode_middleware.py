@@ -29,6 +29,18 @@ class ModeState(AgentState):
     mode: str
 
 
+# Plan mode's tool. Agent mode must not offer it: a model that calls it there
+# ends its turn waiting for an approval the UI never sends (observed: mode
+# "agent", propose_plan called, async_tasks empty, run idle).
+PLAN_ONLY_TOOLS = frozenset({"propose_plan"})
+
+
+def _without_plan_tools(request):
+    """The request with the Plan-only tools removed (no-op when absent)."""
+    tools = [t for t in (request.tools or []) if getattr(t, "name", "") not in PLAN_ONLY_TOOLS]
+    return request.override(tools=tools)
+
+
 def _appended(request, text: str) -> SystemMessage:
     """Append `text` to the request's system message (the TodoListMiddleware shape)."""
     if request.system_message is not None:
@@ -53,7 +65,7 @@ class ModeMiddleware(AgentMiddleware):
             )
         if mode == "plan":
             return handler(request.override(system_message=_appended(request, PLAN_INSTRUCTION)))
-        return handler(request)
+        return handler(_without_plan_tools(request))
 
     async def awrap_model_call(self, request, handler):
         mode = (request.state or {}).get("mode") or "agent"
@@ -67,4 +79,4 @@ class ModeMiddleware(AgentMiddleware):
             )
         if mode == "plan":
             return await handler(request.override(system_message=_appended(request, PLAN_INSTRUCTION)))
-        return await handler(request)
+        return await handler(_without_plan_tools(request))

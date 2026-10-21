@@ -25,6 +25,14 @@ smartcyto_seurat_prep <- function(
   npcs = 30,
   seed = 42
 ) {
+  # QC marks failures in `.QC` (PerformSeuratQC); the combined
+  # LoadSeuratAndPerformQC used to filter them here. Prep is the first stage
+  # that must not see them: filter, then drop the marker so a re-run is a no-op.
+  if (".QC" %in% colnames(object@meta.data)) {
+    object <- subset(object, subset = .QC)
+    object@meta.data$.QC <- NULL
+  }
+
   set.seed(seed)
   object <- Seurat::NormalizeData(object)
   object <- Seurat::FindVariableFeatures(object)
@@ -73,6 +81,9 @@ smartcyto_seurat_cluster <- function(
   if (isTRUE(run_umap)) {
     object <- Seurat::RunUMAP(object, dims = seq_len(npcs), verbose = FALSE)
   }
+
+  # The stage dependency table reads this name, so clustering has to record it.
+  object <- biopipen.utils::AddSeuratCommand(object, "RunSeuratClustering")
 
   # The clustered object is the prepared object — the sidecar's `has_clusters`
   # says whether the clustering has run.

@@ -8,7 +8,7 @@ Provides two tools, both from the seurat_prep MCP server:
   resolution) → RunUMAP, then overwrite the common seurat_object.qs2 with the
   clustered object
 
-Split out from ``seurat_prep_agent`` because clustering is iterative: a new
+Separate from ``preprocessing_agent`` because clustering is iterative: a new
 resolution re-runs only this step on the already-PCAd object, and clustering
 is what cell-type annotation is re-run against.
 """

@@ -7,7 +7,7 @@ Provides two tools, both from the seurat_prep MCP server:
 - ``set_cell_types`` — write the LLM's cluster → cell-type mapping into the
   object's ``celltype`` column (autosaved to seurat_object.qs2)
 
-Split out from ``seurat_prep_agent`` because annotation is iterative —
+Separate from ``preprocessing_agent`` because annotation is iterative —
 re-clustering at a new resolution invalidates the labels and annotation is
 re-run against the new clusters, without redoing normalize/scale/PCA.
 """
