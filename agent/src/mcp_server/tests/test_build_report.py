@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from src.mcp_server import main
-from src.mcp_server.utils import workdir
+from src.mcp_server import main, stage_summaries
+from src.mcp_server.utils import session_dir, workdir
 
 SIDECAR = {
     "stage": "modified",
@@ -111,6 +111,78 @@ async def test_report_holds_timeline_artifacts_and_narrative(session_id):
     assert "T cells dominate the sample." in html
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
+
+
+STAGE_SUMMARIES = {
+    "qc": {"n_cells": 4142, "n_cells_failing": 137, "by_sample": {"s1": 77, "s2": 60}},
+    "doublets": {"tool": "DoubletFinder", "n_removed": 219},
+    "contamination": {"method": "<b>decontx</b>"},
+}
+
+
+def seed_summaries(root: Path, summaries: dict) -> Path:
+    path = root / "seurat_analysis-output" / "stage_summaries.json"
+    path.write_text(json.dumps(summaries))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_report_renders_stage_summaries(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    seed_summaries(root, STAGE_SUMMARIES)
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    assert "stage_summaries" in result["content"]["sections"]
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert "Stage summaries" in html
+    # Scalar numbers and labels straight from the persisted summaries.
+    for value in ("4142", "137", "219", "DoubletFinder", "decontx", "77"):
+        assert value in html
+    assert "stage_summaries.json" in html
+    # A stage that never ran is named as missing, and the report still renders.
+    assert "stage_summaries:prep" in result["content"]["missing"]
+    assert "stage_summaries:qc" not in result["content"]["missing"]
+    # Summary values are escaped, whatever wrote them.
+    assert "<b>decontx</b>" not in html
+    assert "&lt;b&gt;decontx&lt;/b&gt;" in html
+
+
+@pytest.mark.asyncio
+async def test_no_stage_summaries_no_section(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    assert "stage_summaries" not in result["content"]["sections"]
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert "Stage summaries" not in html
+
+
+@pytest.mark.asyncio
+async def test_stage_summary_record_and_read(session_id):
+    root = await workdir(session_id)
+
+    await stage_summaries.record(session_id, "qc", {"n_cells": 10})
+    await stage_summaries.record(session_id, "doublets", {"n_removed": 2})
+
+    assert stage_summaries.read(session_id) == {
+        "qc": {"n_cells": 10},
+        "doublets": {"n_removed": 2},
+    }
+    assert (root / "seurat_analysis-output" / "stage_summaries.json").exists()
+
+
+def test_stage_summary_read_survives_corrupt_file(session_id):
+    path = session_dir(session_id) / "seurat_analysis-output" / "stage_summaries.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+
+    assert stage_summaries.read(session_id) == {}
 
 
 @pytest.mark.asyncio

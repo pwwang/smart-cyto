@@ -27,6 +27,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, call_rfunction, workdir,
@@ -391,6 +392,7 @@ async def run_qc(
     )
     if error:
         return error
+    await stage_summaries.record(session_id, "qc", result)
     response = {"status": "success", "content": result}
     if guard_warnings:
         response["warnings"] = guard_warnings
@@ -448,6 +450,7 @@ async def run_contam_correction(
     )
     if error:
         return error
+    await stage_summaries.record(session_id, "contamination", result)
     response = {"status": "success", "content": result}
     if guard_warnings:
         response["warnings"] = guard_warnings
@@ -505,6 +508,7 @@ async def run_doublet_detection(
     )
     if error:
         return error
+    await stage_summaries.record(session_id, "doublets", result)
     response = {"status": "success", "content": result}
     if guard_warnings:
         response["warnings"] = guard_warnings

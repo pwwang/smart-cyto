@@ -29,6 +29,11 @@ async def workdir(session_id: str) -> Path:
     return d
 
 
+def session_dir(session_id: str) -> Path:
+    """The session working directory without creating it (sync readers)."""
+    return Path(MCP_WORKDIR) / ".smart-cyto" / session_id
+
+
 async def samples_table_path(session_id: str) -> Path:
     """Return the path to the samples.tsv for a given session."""
     wd = await workdir(session_id)

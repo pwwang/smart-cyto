@@ -19,6 +19,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
@@ -1162,6 +1163,37 @@ def _report_source(path: Path | str) -> str:
     return f'<p class="src">Source: <code>{html_lib.escape(str(path))}</code></p>'
 
 
+_SUMMARY_ROW_CAP = 20
+
+
+def _report_scalar(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _report_summary(stage: str, payload: dict) -> str:
+    """One stage's summary: its scalar values, then its nested entries."""
+    out = [f"<h3>{html_lib.escape(stage)}</h3>"]
+    scalars = [
+        {"metric": k, "value": _report_scalar(v)}
+        for k, v in payload.items()
+        if not isinstance(v, (dict, list))
+    ]
+    if scalars:
+        out.append(_report_table(["metric", "value"], scalars))
+    for key, value in payload.items():
+        if not isinstance(value, (dict, list)):
+            continue
+        rows = [
+            {"key": k, "value": _report_scalar(v)}
+            for k, v in (value.items() if isinstance(value, dict) else enumerate(value))
+        ]
+        out.append(f"<h4>{html_lib.escape(key)}</h4>")
+        out.append(_report_table(["key", "value"], rows[:_SUMMARY_ROW_CAP]))
+        if len(rows) > _SUMMARY_ROW_CAP:
+            out.append(f"<p>… {len(rows) - _SUMMARY_ROW_CAP} more</p>")
+    return "\n".join(out)
+
+
 @mcp.tool()
 async def build_report(
     narrative: str = "",
@@ -1246,6 +1278,22 @@ async def build_report(
             body.append("<p>No stages recorded in the sidecar.</p>")
         body.append(_report_source(sidecar_path) + "</div>")
         sections.append("commands")
+
+    # -- Stage summaries (the numbers behind the timeline) ------------------
+    summaries = {
+        k: v for k, v in stage_summaries.read(session_id).items() if isinstance(v, dict)
+    }
+    if summaries:
+        summaries_path = out_dir / stage_summaries.FILENAME
+        body.append("<h2>Stage summaries</h2>")
+        ordered = [s for s in stage_summaries.STAGES if s in summaries]
+        ordered += sorted(s for s in summaries if s not in stage_summaries.STAGES)
+        for stage in ordered:
+            body.append(_report_summary(stage, summaries[stage]))
+        for stage in (s for s in stage_summaries.STAGES if s not in summaries):
+            missing.append(f"stage_summaries:{stage}")
+        body.append(_report_source(summaries_path))
+        sections.append("stage_summaries")
 
     # -- Sample table -------------------------------------------------------
     samples_path = wdir / "samples.tsv"
