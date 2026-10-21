@@ -32,6 +32,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import call_rfunction, workdir
 
@@ -233,6 +234,7 @@ async def run_seurat_prep(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    await stage_summaries.record(session_id, "prep", result)
     response = {
         "status": "success",
         "content": result,
@@ -367,6 +369,7 @@ async def run_seurat_clustering(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    await stage_summaries.record(session_id, "clustering", result)
     response = {
         "status": "success",
         "content": result,
@@ -696,6 +699,11 @@ async def set_cell_types(
         (wdir / "cell_types.json").write_text(json.dumps(audit, indent=2))
     except OSError as e:
         summary["audit_error"] = f"could not write cell_types.json: {e}"
+
+    await stage_summaries.record(session_id, "annotation", {
+        "n_celltypes": len(set(celltypes)),
+        "tissue": tissue,
+    })
 
     return {
         "status": "success",
