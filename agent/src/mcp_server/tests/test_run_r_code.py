@@ -118,6 +118,51 @@ async def test_every_denied_category_is_rejected(session_id, spy_daemon):
     assert spy_daemon == []
 
 
+async def test_de_cluster_markers_is_delegated_not_run(session_id, spy_daemon):
+    """DE entry points belong to differential_agent, not an ad-hoc snippet."""
+    result = await main.run_r_code(
+        code="FindAllMarkers(seurat_obj)", session_id=session_id
+    )
+
+    assert result["executed"] is False
+    assert result["guard"] == "delegation"
+    assert "FindAllMarkers" in result["error"]
+    assert "differential_agent" in result["error"]
+    assert spy_daemon == []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'FindMarkers(seurat_obj, ident.1 = "A", ident.2 = "B")',
+        "FindConservedMarkers(seurat_obj, ident.1 = 'A')",
+        'RunSeuratDEAnalysis("A", "B")',
+        'RunEnrichment(list = c("g1", "g2"))',
+        'enrichit(seurat_obj, ident = "Group")',
+    ],
+)
+async def test_every_de_entry_point_is_delegated(
+    session_id, spy_daemon, snippet
+):
+    result = await main.run_r_code(code=snippet, session_id=session_id)
+
+    assert result["executed"] is False
+    assert result["guard"] == "delegation"
+    assert "differential_agent" in result["error"]
+    assert spy_daemon == []
+
+
+async def test_security_denial_wins_over_delegation(session_id, spy_daemon):
+    """Order check: the security guard is checked first and names its pattern."""
+    result = await main.run_r_code(
+        code='system("ls"); FindMarkers(seurat_obj)', session_id=session_id
+    )
+
+    assert result["executed"] is False
+    assert result["guard"] == "system("
+    assert spy_daemon == []
+
+
 async def test_disabled_by_env_short_circuits(session_id, spy_daemon, monkeypatch):
     """SC_ALLOW_R_CODE=false disables the tool without touching the daemon."""
     monkeypatch.setenv("SC_ALLOW_R_CODE", "false")
@@ -208,6 +253,31 @@ async def test_metadata_aggregation_returns_a_table(session_id):
     # matrix(1:48, nrow = 6): column sums 21, 57, 93, 129 | 165, 201, 237, 273
     assert [row["Group"] for row in table] == ["A", "B"]
     assert [row["nCount_RNA"] for row in table] == [75, 219]
+
+
+async def test_plain_snippet_still_runs(session_id):
+    """No regression: the delegation guard only catches DE entry points."""
+    await _seed_object(session_id)
+
+    result = await main.run_r_code(
+        code="table(seurat_obj$Group)", session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    assert result["executed"] is True
+
+
+async def test_average_expression_still_runs(session_id):
+    """Summarising existing data is legitimate — not a DE stage."""
+    await _seed_object(session_id)
+
+    result = await main.run_r_code(
+        code='as.data.frame(AverageExpression(seurat_obj, group.by = "Group")$RNA)',
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    assert result["executed"] is True
 
 
 async def test_snippet_returning_the_object_autosaves(session_id):

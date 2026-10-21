@@ -200,8 +200,12 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   `[View analysis report](<report_url>)` — **on its own line, in every reply
   that mentions the report, even when you could not verify the file**. Do not
   assemble a report yourself.
-- **Inspect results** — functions like `FindAllMarkers`, `AverageExpression`,
-  and `PseudobulkExpression` return data frames that you can interpret directly.
+- **Inspect results** — you may read and interpret markers/DE tables that
+  already exist (returned by `AverageExpression` / `PseudobulkExpression`, or
+  written by `differential_agent`). Computing differential expression, markers
+  or enrichment with `run_r_code` (`FindMarkers`, `FindAllMarkers`,
+  `FindConservedMarkers`, `enrichit`, …) is refused by the tool — delegate it
+  to `differential_agent` via `start_async_task`.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a
   metadata column, a quick statistic, a small filter (e.g.
   `aggregate(nCount_RNA ~ Group, data = seurat_obj@meta.data, FUN = mean)`).

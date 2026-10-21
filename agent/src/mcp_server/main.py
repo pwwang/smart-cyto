@@ -597,6 +597,30 @@ def _check_r_code(code: str) -> str | None:
     return None
 
 
+# DE entry points — routing, not security: these belong to
+# `differential_agent`. Kept separate from the denylist because the message
+# ("delegate it") differs from "this is not allowed".
+_DE_DELEGATION = {
+    name: rf"\b{re.escape(name)}\s*\("
+    for name in (
+        "FindAllMarkers",
+        "FindMarkers",
+        "FindConservedMarkers",
+        "RunSeuratDEAnalysis",
+        "RunEnrichment",
+        "enrichit",
+    )
+}
+
+
+def _check_delegation(code: str) -> str | None:
+    """Return the DE entry point named in the snippet, or None."""
+    for name, pattern in _DE_DELEGATION.items():
+        if re.search(pattern, code):
+            return name
+    return None
+
+
 def _r_code_enabled() -> bool:
     """SC_ALLOW_R_CODE — default enabled; "false" (any case) disables."""
     return os.environ.get("SC_ALLOW_R_CODE", "true").strip().lower() != "false"
@@ -674,6 +698,21 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
                 f"run_r_code guard: the snippet uses '{denied}', which is not "
                 f"allowed and was not executed. This is a guard, not a sandbox "
                 f"— use a catalog function instead."
+            ),
+        }
+
+    de_stage = _check_delegation(code)
+    if de_stage:
+        return {
+            "status": "error",
+            "executed": False,
+            "guard": "delegation",
+            "error": (
+                f"`{de_stage}` is a differential-expression stage, not an "
+                "ad-hoc snippet. Delegate it to `differential_agent` with "
+                "`start_async_task` (subagent_type=\"differential_agent\"); "
+                "it owns markers, two-group contrasts and enrichment, and "
+                "writes the tables to the session."
             ),
         }
 
