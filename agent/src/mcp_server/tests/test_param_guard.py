@@ -29,6 +29,7 @@ CATALOGS = ("seurat", "scplotter")
 FEW_ARG_DOCS = {
     ("seurat", "SeuratPrep"): 2,
     ("seurat", "SeuratCluster"): 4,
+    ("seurat", "PerformSeuratQC"): 3,
 }
 
 # What each doc must document, spot-checked against the R signatures.

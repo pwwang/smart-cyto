@@ -173,6 +173,15 @@ smartcyto_set_cell_types <- function(
   # would otherwise show up as empty categories in a group.by="celltype" plot.
   object[[column]] <- factor(mapped, levels = sort(unique(mapped)))
 
+  # Record the stage under biopipen's own command name — the one its native
+  # RunSeuratCellTypeAnnotation writes — so later biopipen passes recognise
+  # the annotation. How it was made goes in `params`.
+  object <- biopipen.utils::AddSeuratCommand(
+    object,
+    "RunSeuratCellTypeAnnotation",
+    params = list(impl = "smartcyto_set_cell_types")
+  )
+
   assign(
     ".smartcyto_celltype_summary",
     list(

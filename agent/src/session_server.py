@@ -15,23 +15,328 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import mimetypes
 import os
+import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
-from src.config import MCP_WORKDIR, WORKDIR
+from langgraph_sdk import get_client
+from src.auto_check_async_tasks import OPEN_STATUSES, updated_task
+from src.config import AGENT_URL, MCP_WORKDIR, WORKDIR
 from src.sqlite_checkpointer import (
+    _db_path,
     delete_session,
     get_session,
     list_sessions,
     upsert_session,
 )
 
-app = FastAPI(title="Session Server", version="0.1.0")
+logger = logging.getLogger(__name__)
+
+# A finished subagent's task is otherwise closed only before the parent's
+# next model call — and the parent ends right after dispatching. This pass
+# closes it on the parent thread instead, so a finished pipeline never shows
+# as pending, and resumes the parent once when it is idle.
+RECONCILE_INTERVAL = 15
+
+# A parent may be resumed this many times per thread; past that the pipeline
+# is looping, so the pass logs and stops resuming rather than run forever.
+MAX_AUTO_RESUMES = 12
+
+# The pass writes a close in the same `update_state` write that marks it, so a
+# crash after the write cannot close it again. A task that closed with
+# `cancelled` is marked like any other (it is bookkeeping-complete) but never
+# resumed: that status is the user's "stop".
+_EVENTS_KEY = "reconcile"
+_CLOSED, _NOTIFIED, _SKIPPED = "closed", "resumed", "skipped"
+
+# Task statuses that end a task. `cancelled` is one of them, but it is the
+# user's "stop" — it closes the task and never resumes the parent.
+_TERMINAL_STATUSES = frozenset(OPEN_STATUSES) | {"success", "error", "timeout",
+                                                "interrupted", "cancelled"}
+
+# Threads whose write has already been warned about — each one is logged once
+# per process, not once per pass.
+_warned_threads: set[str] = set()
+
+
+def should_resume_parent(
+    task_before: dict,
+    task_after: dict,
+    parent_status: str | None,
+    open_tasks: Iterable[dict],
+    auto_resumes: int,
+) -> tuple[bool, str]:
+    """Whether a just-closed task should start a continuation run on its parent.
+
+    Returns ``(True, "")`` or ``(False, reason)``. Conditions, all required:
+    the task was open, is now terminal, and is not `cancelled`; its parent is
+    idle; no other task of the parent is still open; this thread has fewer
+    than `MAX_AUTO_RESUMES` resumes so far.
+    """
+    if task_before.get("status") not in OPEN_STATUSES or (
+        task_after.get("status") not in _TERMINAL_STATUSES
+    ):
+        return False, "not closed this pass"
+    if task_after["status"] == "cancelled":
+        return False, "cancelled by the user — stop, do not resume"
+    if parent_status != "idle":
+        return False, f"parent is {parent_status or 'missing'}, not idle"
+    if any(t.get("status") in OPEN_STATUSES for t in open_tasks):
+        return False, "parent has another open task"
+    if auto_resumes >= MAX_AUTO_RESUMES:
+        return False, f"resume cap reached ({auto_resumes})"
+    return True, ""
+
+
+def _events(task: dict) -> dict:
+    """The task's record of its closes: close key (task id, then run id) → state."""
+    return (task.get(_EVENTS_KEY) or {}).get("events") or {}
+
+
+def _close_key(task: dict) -> str:
+    # The run id: a task re-run by `update_async_task` is a new close, the same
+    # task id closing twice would not be.
+    return task.get("run_id") or task["task_id"]
+
+
+def _marked(task: dict, state: str) -> dict:
+    """The task with its current close marked — earlier closes kept."""
+    return {**task, _EVENTS_KEY: {"events": {**_events(task), _close_key(task): state}}}
+
+
+def _payloads(db_path: str) -> list[dict]:
+    """Every `async_tasks` write the checkpointer kept, in write order.
+
+    That table is each thread's history of the channel — the one place a close
+    whose checkpoint does not carry `values` can be read back.
+    """
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        # The namespace is part of the key, so the scan (which leaves
+        # `checkpoint_ns` out because so many rows are per-node) is safe: a
+        # subgraph has a namespace of its own.
+        clusters = conn.execute(
+            "SELECT DISTINCT thread_id, checkpoint_ns, checkpoint_id, task_id, idx "
+            "FROM writes WHERE channel = 'async_tasks'"
+        ).fetchall()
+        out = []
+        for thread_id, ns, checkpoint_id, task_id, idx in clusters:
+            (value,) = conn.execute(
+                "SELECT value FROM writes WHERE thread_id = ? AND checkpoint_ns = ? "
+                "AND checkpoint_id = ? AND task_id = ? AND idx = ? "
+                "AND channel = 'async_tasks' ORDER BY rowid DESC LIMIT 1",
+                (thread_id, ns, checkpoint_id, task_id, idx),
+            ).fetchone()
+            if isinstance(value, dict):
+                out.append({"thread_id": thread_id, "value": value})
+        return out
+    finally:
+        conn.close()
+
+
+def _merge(tasks: dict, update: dict) -> dict:
+    """The reducer's merge, over copies — never mutate `tasks`."""
+    merged = dict(tasks)
+    for task_id, task_update in update.items():
+        merged[task_id] = {**merged.get(task_id, {}), **task_update}
+    return merged
+
+
+def _replayed(values: dict, history: list[dict], thread_id: str) -> dict:
+    """The thread's `async_tasks` with every write merged onto `values`."""
+    tasks = values.get("async_tasks") or {}
+    for write in history:
+        if write["thread_id"] == thread_id:
+            tasks = _merge(tasks, write["value"])
+    return tasks
+
+
+async def _replayed_async(db_path: str, values: dict, thread_id: str) -> dict:
+    try:
+        history = await asyncio.to_thread(_payloads, db_path)
+    except (sqlite3.Error, OSError) as e:
+        logger.warning("async reconcile: cannot read the checkpoint history: %s", e)
+        history = []
+    return _replayed(values, history, thread_id)
+
+
+async def _resume_parent(client, thread: dict, task_id: str, status: str) -> bool:
+    """Start one continuation run on an idle parent.
+
+    Returns whether a run was created. The create is the part that can fail
+    (logged, never raised: a failed resume must not abort the pass).
+    """
+    thread_id = thread["thread_id"]
+    try:
+        # The assistant that ran the parent last, as its checkpoint names it —
+        # the thread itself need not carry one.
+        state = await client.threads.get_state(thread_id)
+        assistant_id = (state.get("metadata") or {}).get(
+            "assistant_id") or thread.get("metadata", {}).get("graph_id")
+        await client.runs.create(
+            thread_id=thread_id,
+            assistant_id=assistant_id,
+            input={"messages": [{
+                "type": "human",
+                "content": (
+                    f"[auto] Subagent task {task_id[:8]} finished with status "
+                    f"'{status}'. Check its result and continue with the next "
+                    "step, or report the failure."
+                ),
+            }]},
+        )
+    except Exception as e:
+        logger.warning(
+            "async reconcile: cannot resume thread %s after task %s: %s",
+            thread_id, task_id[:8], str(e).splitlines()[0][:300],
+        )
+        return False
+    logger.info("async reconcile: resumed %s after task %s (%s)",
+                thread_id, task_id[:8], status)
+    return True
+
+
+async def _reconcile_once(client, db_path: str = _db_path()) -> int:
+    """Close finished async tasks on every idle parent thread; return how many.
+
+    A parent whose own thread is busy is skipped (its next model call polls).
+    Every thread's failure is contained: warned once, skipped from then on.
+    Closes are durable first (one write, with their marks), the parent is
+    resumed second, so a crash at any point never resumes a task twice.
+    """
+    closed = 0
+    offset = 0
+    while True:
+        threads = await client.threads.search(
+            limit=100, offset=offset, sort_by="updated_at", sort_order="desc"
+        )
+        for thread in threads:
+            thread_id = thread["thread_id"]
+            if thread.get("status") == "busy":
+                continue
+            try:
+                state = await client.threads.get_state(thread_id)
+                # A snapshot, not the server's object: a client that returns a live
+                # mapping would otherwise see this pass's own close and report the
+                # task as "already closed" when deciding to resume.
+                raw = {tid: dict(task) for tid, task in
+                       ((state.get("values") or {}).get("async_tasks") or {}).items()}
+                updates = {
+                    task_id: updated_task(
+                        task,
+                        (await client.runs.get(thread_id=task["thread_id"],
+                                               run_id=task["run_id"]))["status"],
+                    )
+                    for task_id, task in raw.items()
+                    if task.get("status") in OPEN_STATUSES
+                    and (await client.runs.get(thread_id=task["thread_id"],
+                                               run_id=task["run_id"]))["status"]
+                    not in OPEN_STATUSES
+                }
+                marked = {tid: _marked(t, _CLOSED) for tid, t in updates.items()}
+                if marked:
+                    # The one write: the closes, and their mark. It goes first.
+                    await client.threads.update_state(
+                        thread_id, {"async_tasks": marked}, checkpoint_id=None
+                    )
+                tasks = _merge(raw, marked)
+                # The in-memory merge: raw state + this pass's closes. Replaying
+                # the checkpoint table adds a sqlite dependency and, when the
+                # history cannot be read, silently drops the close marks that
+                # decide a resume.
+                after = tasks
+                for task_id, task in after.items():
+                    # A close without a mark was made by the parent's own run
+                    # (it closed while the parent still ran) — no turn ended.
+                    if _events(task).get(_close_key(task)) != _CLOSED or task.get(
+                        "status") not in _TERMINAL_STATUSES:
+                        continue
+                    # The PRE-write entry: `tasks` already carries this pass's close,
+                    # so reading it here would make the task look closed-for-ages
+                    # and `should_resume_parent` would never fire.
+                    before = raw.get(task_id, {})
+                    open_tasks = [
+                        t for tid, t in after.items()
+                        if tid != task_id and t.get("status") in OPEN_STATUSES
+                    ]
+                    resumed = sum(
+                        v == _NOTIFIED for t in after.values() for v in _events(t).values()
+                    )
+                    ok, reason = should_resume_parent(
+                        before, task, thread.get("status"), open_tasks, resumed
+                    )
+                    resumed_ok = ok and await _resume_parent(
+                        client, thread, task_id, task["status"]
+                    )
+                    if not ok:
+                        logger.debug("async reconcile: %s not resumed — %s",
+                                     str(task_id)[:8], reason)
+                    # Anything but a created run leaves the close closed and
+                    # no longer resumable: a failed create is not retried.
+                    settled = _NOTIFIED if resumed_ok else _SKIPPED
+                    await client.threads.update_state(
+                        thread_id,
+                        {"async_tasks": {task_id: _marked(task, settled)}},
+                        checkpoint_id=None,
+                    )
+                    tasks[task_id] = _marked({**before, **task}, settled)
+                if marked and await _shows(client, thread_id, after):
+                    closed += len(marked)
+            except Exception as e:
+                if thread_id not in _warned_threads:
+                    _warned_threads.add(thread_id)
+                    logger.warning(
+                        "async reconcile: thread %s cannot be reconciled: %s",
+                        thread_id, str(e).splitlines()[0][:300],
+                    )
+        if len(threads) < 100:
+            return closed
+        offset += len(threads)
+
+
+async def _shows(client, thread_id: str, tasks: dict) -> bool:
+    """Whether the thread's state now reads back with these closes in it."""
+    try:
+        state = await client.threads.get_state(thread_id)
+    except Exception:
+        return False
+    shown = (state.get("values") or {}).get("async_tasks") or {}
+    return all(shown.get(tid, {}).get("status") == t.get("status")
+               for tid, t in tasks.items())
+
+
+async def _reconcile_forever() -> None:
+    client = get_client(url=AGENT_URL)
+    while True:
+        try:
+            closed = await _reconcile_once(client)
+            if closed:
+                logger.info("async reconcile: closed %d task(s)", closed)
+        except Exception as e:
+            logger.warning("async reconcile pass failed: %s", e)
+        await asyncio.sleep(RECONCILE_INTERVAL)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_reconcile_forever())
+    yield
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+app = FastAPI(title="Session Server", version="0.1.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,8 @@
 
 Updates state["async_tasks"] with live statuses from the LangGraph server so the
 frontend always sees current subagent status without manual LLM intervention.
+The same status resolution backs the server-side reconciliation pass
+(session_server.py) for parents that end before their tasks do.
 """
 
 from datetime import datetime, timezone
@@ -10,6 +12,17 @@ from langchain.agents.middleware.types import AgentMiddleware
 from langgraph_sdk import get_client, get_sync_client
 
 from src.config import AGENT_URL
+
+OPEN_STATUSES = ("running", "pending")
+
+
+def updated_task(task: dict, new_status: str) -> dict:
+    """The task entry with its new status and timestamp."""
+    return {
+        **task,
+        "status": new_status,
+        "last_updated_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
@@ -38,7 +51,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
         client = self._get_sync_client()
         updated = {}
         for task_id, task in tasks.items():
-            if task.get("status") not in ("running", "pending"):
+            if task.get("status") not in OPEN_STATUSES:
                 continue
             try:
                 run = client.runs.get(
@@ -46,11 +59,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
                 )
                 new_status = run["status"]
                 if new_status != task["status"]:
-                    updated[task_id] = {
-                        **task,
-                        "status": new_status,
-                        "last_updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
+                    updated[task_id] = updated_task(task, new_status)
             except Exception:
                 pass
 
@@ -65,7 +74,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
         client = self._get_async_client()
         updated = {}
         for task_id, task in tasks.items():
-            if task.get("status") not in ("running", "pending"):
+            if task.get("status") not in OPEN_STATUSES:
                 continue
             try:
                 run = await client.runs.get(
@@ -73,11 +82,7 @@ class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
                 )
                 new_status = run["status"]
                 if new_status != task["status"]:
-                    updated[task_id] = {
-                        **task,
-                        "status": new_status,
-                        "last_updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
+                    updated[task_id] = updated_task(task, new_status)
             except Exception:
                 pass
 

@@ -26,7 +26,7 @@ def _get_plotthis_functions() -> dict:
 
 
 mcp = FastMCP(
-    "SmartCyto Tools for the visualize_sampletable_agent",
+    "SmartCyto Tools for sample-table plots",
     mount_path="/visualize_sampletable",
 )
 
@@ -57,7 +57,7 @@ async def read_sampletable(session_id: str = "") -> dict:
         return {
             "error": (
                 f"No sample table found for session '{session_id}'. "
-                f"Run the discover_dataset_agent before visualizing."
+                f"Run the sampletable_agent (discover_dataset) first."
             )
         }
 
@@ -220,7 +220,7 @@ async def call_plot_function(
             "content": (
                 f"Error: No sample table found for session '{session_id}'. "
                 f"Expected at: {table_path}\n"
-                f"Run the discover_dataset_agent before visualizing."
+                f"Run the sampletable_agent (discover_dataset) first."
             ),
         }
 

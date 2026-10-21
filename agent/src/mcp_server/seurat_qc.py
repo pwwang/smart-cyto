@@ -1,76 +1,236 @@
 """
-MCP server for the seurat_qc_agent async subagent.
+MCP server for the preprocessing stage tools (stages 2-5).
 
-Provides three tools:
+One tool per stage (DESIGN.md, "Atomicity is the point"), so any stage can be
+re-run on its own:
 - ``get_load_seurat_args`` — load_seurat parameter documentation
-- ``load_seurat`` — load a Seurat object from the session's sample table
+- ``load_seurat`` — load the sample table into one Seurat object (no QC)
+- ``get_qc_args`` / ``run_qc`` — cell and gene QC
+- ``get_contam_args`` / ``run_contam_correction`` (optional) — contaminant
+  RNA correction
+- ``get_doublet_args`` / ``run_doublet_detection`` (optional) — doublet
+  detection
 - ``run_qc_report`` — per-sample QC summary + violin plots + HTML report
 
-The tools live on their own server so the main agent physically cannot call
-them directly — it must delegate the whole load/QC/report flow to the
-seurat_qc_agent async subagent, keeping the chat responsive while the heavy
-R work runs in the background.
+Every stage tool takes ``params`` (a JSON object of keyword arguments checked
+against the stage function's own doc) and returns the resulting ``commands``.
+The tools live on their own server so the main agent cannot call the heavy
+stages directly — it delegates them to the preprocessing_agent async subagent,
+keeping the chat responsive while the R work runs in the background.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, call_rfunction, workdir,
 )
 
 mcp = FastMCP(
-    "SmartCyto Tools for the seurat_qc_agent",
+    "SmartCyto Tools for preprocessing",
     mount_path="/seurat_qc",
 )
+
+# Every stage tool runs on the shared seurat_analysis daemon (the one the
+# main agent's calls use), so `seurat_obj` survives between stages.
+TAG = "seurat_analysis"
+SEURAT_DIR = Path(__file__).parent / "seurat"
+PERSIST_R = SEURAT_DIR / "seurat_persist.R"
+STAGE_R = SEURAT_DIR / "stage_tools.R"
+
+# Per-tool names for load_seurat's `params`: read from LoadSeuratSamples.md,
+# but `samples` is the tool's own knob (below), so it is not a stage param.
+_SAMPLES_KNOB = "samples"
+
+
+def _read_docs(*names: str) -> str:
+    docs = []
+    for name in names:
+        docfile = SEURAT_DIR / f"{name}.md"
+        if not docfile.exists():
+            return f"Documentation for {name} not found."
+        docs.append(docfile.read_text())
+    return "\n\n".join(docs)
+
+
+def _parse_params(params: str) -> tuple[dict | None, dict | None]:
+    """``(args, error_response)`` — the shared ``params`` JSON contract."""
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return None, {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+    if not isinstance(r_args, dict):
+        return None, {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+    return r_args, None
+
+
+def _stage_setup(qs2_file: Path) -> str:
+    """R setup shared by the stage tools (the `_annotation_setup` pattern).
+
+    Sources the stage helpers and the persistence helpers, registers the
+    session's qs2 file for autosave, and reloads the persisted object when
+    another agent has overwritten it (mtime-guarded).
+    """
+    return (
+        f"source('{STAGE_R}')\n"
+        f"source('{PERSIST_R}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+
+def _no_seurat_object(session_id: str, tool: str) -> dict:
+    return {
+        "status": "error",
+        "content": (
+            f"No seurat_object.qs2 found for session '{session_id}'. "
+            f"{tool} runs on the persisted Seurat object — call load_seurat "
+            "first."
+        ),
+    }
+
+
+def _error(tool: str, e: Exception) -> dict:
+    """The tool's error response for a failed daemon call."""
+    if isinstance(e, TimeoutError):
+        return {
+            "status": "error",
+            "content": (
+                f"{tool} timed out (20 minute limit). "
+                "The dataset may be too large or there may be an issue with the data."
+            ),
+        }
+    if isinstance(e, RuntimeError):
+        return {
+            "status": "error",
+            "content": f"R error running {tool}: {e}",
+        }
+    return {
+        "status": "error",
+        "content": f"Unexpected error: {type(e).__name__}: {e}",
+    }
+
+
+async def _call_stage(
+    session_id: str,
+    rfunction: str,
+    args: dict,
+    setup: str,
+    *,
+    timeout: float = 1200,
+) -> tuple[Any, dict | None]:
+    """Run one stage on the seurat_analysis daemon; ``(result, error_response)``."""
+    try:
+        result = await call_rfunction(
+            rfunction=rfunction,
+            args=args,
+            tag=TAG,
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=timeout,
+        )
+    except Exception as e:
+        return None, _error(rfunction, e)
+    return result, None
 
 
 @mcp.tool()
 def get_load_seurat_args() -> str:
-    """Get the documentation for ``LoadSeuratAndPerformQC()`` arguments.
+    """Get the documentation for ``LoadSeuratSamples()`` arguments.
 
-    Always call this BEFORE ``load_seurat`` to discover what QC and loading
-    parameters are available.
+    Covers loading only (``biopipen.utils::LoadSeuratSamples()``) — QC is a
+    separate stage, see ``get_qc_args``. Always call this BEFORE
+    ``load_seurat`` to discover the loading parameters.
 
     Returns:
         Full documentation of all arguments accepted by
-        ``biopipen.utils::LoadSeuratAndPerformQC()``.
+        ``biopipen.utils::LoadSeuratSamples()``.
     """
-    docfile = Path(__file__).parent / "seurat" / "LoadSeuratAndPerformQC.md"
-    if not docfile.exists():
-        return "Documentation for LoadSeuratAndPerformQC not found."
-    return docfile.read_text()
+    return _read_docs("LoadSeuratSamples")
+
+
+@mcp.tool()
+def get_qc_args() -> str:
+    """Get the documentation for the ``run_qc`` arguments.
+
+    Covers ``biopipen.utils::PerformSeuratQC(object, cell_qc, gene_qc)``:
+    the cell and gene QC criteria. ``run_qc_report``'s grouping is a direct
+    argument of that tool.
+
+    Returns:
+        Full documentation of the ``cell_qc`` and ``gene_qc`` criteria.
+    """
+    return _read_docs("PerformSeuratQC")
+
+
+@mcp.tool()
+def get_contam_args() -> str:
+    """Get the documentation for the ``run_contam_correction`` arguments.
+
+    Returns:
+        Full documentation of ``biopipen.utils::RunContamCorrection()``'s
+        arguments (method, decontXArgs, scCDCArgs, keep_contam_assay).
+    """
+    return _read_docs("RunContamCorrection")
+
+
+@mcp.tool()
+def get_doublet_args() -> str:
+    """Get the documentation for the ``run_doublet_detection`` arguments.
+
+    Returns:
+        Full documentation of ``biopipen.utils::RunSeuratDoubletDetection()``'s
+        arguments (tool, DoubletFinderArgs, scDblFinderArgs, filter).
+    """
+    return _read_docs("RunSeuratDoubletDetection")
 
 
 @mcp.tool()
 async def load_seurat(
     session_id: str = "",
     params: str = "{}",
+    samples: str = "[]",
 ) -> dict:
-    """Load a Seurat object from the session's sample table and perform QC.
+    """Load the session's samples into one Seurat object. No QC.
 
-    Calls ``biopipen.utils::LoadSeuratAndPerformQC()`` via the R daemon.
-    The ``meta`` (sample table) argument is injected automatically — do
-    NOT pass it in ``params``.
+    Calls ``biopipen.utils::LoadSeuratSamples()`` via the R daemon, one
+    sample at a time, then merges them into one object saved to
+    ``seurat_object.qs2``. QC is the separate ``run_qc`` stage, so it can be
+    re-run (or skipped) without reloading. ``LoadSeuratSamples`` records no
+    command; the stage history starts at ``PerformSeuratQC``.
 
     **IMPORTANT:** Call ``get_load_seurat_args`` FIRST to see the full list
-    of available QC and loading parameters. Then construct ``params`` using
-    only the argument names documented there.
+    of loading parameters. Then construct ``params`` using only the argument
+    names documented there.
 
     Args:
         session_id: Session ID provided in your task description.
             Required to locate the sample table.
         params: JSON string of keyword arguments forwarded to
-            ``LoadSeuratAndPerformQC()``. Use ``get_load_seurat_args``
+            ``LoadSeuratSamples()``. Use ``get_load_seurat_args``
             to discover valid argument names and their meanings.
             Common example: ``{"min_cells": 3, "min_features": 200}``
+        samples: JSON array of sample names to load (``[]`` = the whole
+            sample table). Use it to load a subset — to load the rest, list
+            them here.
 
     Returns:
-        Dict with status and content keys.
+        Dict with status and content keys, plus ``persisted`` and a ``note``.
+        ``content`` carries ``loaded`` (false when no sample produced data),
+        ``samples``, ``n_samples``, ``n_cells`` and ``n_features``.
     """
     if not session_id:
         return {
@@ -78,19 +238,35 @@ async def load_seurat(
             "content": "`session_id` is required. It was provided in your task description.",
         }
 
-    # Parse params JSON
+    r_args, error = _parse_params(params)
+    if error:
+        return error
     try:
-        r_args = json.loads(params)
+        named_samples = json.loads(samples)
     except json.JSONDecodeError as e:
         return {
             "status": "error",
-            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+            "content": f"`samples` must be a JSON array. {e}\nReceived: {samples[:200]}",
         }
-
-    if not isinstance(r_args, dict):
+    if not isinstance(named_samples, list) or not all(
+        isinstance(s, str) and s.strip() for s in named_samples
+    ):
         return {
             "status": "error",
-            "content": "`params` must be a JSON object (dictionary).",
+            "content": '`samples` must be a JSON array of sample names, e.g. ["C1", "C2"].',
+        }
+
+    rejection, guard_warnings = check_or_reject("seurat", "LoadSeuratSamples", r_args)
+    if rejection:
+        return rejection
+    if _SAMPLES_KNOB in r_args:
+        return {
+            "status": "error",
+            "guard": "unknown_argument",
+            "content": (
+                "Pass sample names through the tool's `samples` argument, "
+                "not `params`."
+            ),
         }
 
     # Locate the sample table
@@ -101,107 +277,238 @@ async def load_seurat(
             "content": (
                 f"No sample table found for session '{session_id}'. "
                 f"Expected at: {table_path}\n"
-                f"Run the discover_dataset_agent before loading Seurat data."
+                f"Run the sampletable_agent (discover_dataset) first."
             ),
         }
 
-    # Build R setup: load biopipen and read the sample table
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+
+    # Reading the table is the load's business (biopipen does it anyway);
+    # from here on the stage helpers own the object and its qs2 file.
     setup = (
         f"library(biopipen.utils)\n"
         f"samples <- read.csv('{table_path}', sep='\\t', check.names=FALSE)\n"
+        f"source('{PERSIST_R}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
     )
 
     # The sample table data frame is the primary input
     r_args["meta"] = "r:samples"
+    r_args["qs2_file"] = str(qs2_file)
+    r_args["samples"] = named_samples or None
 
-    tag = "seurat_analysis"
+    result, error = await _call_stage(
+        session_id, "smartcyto_load_seurat", r_args, setup, timeout=1200,
+    )
+    if error:
+        return error
 
-    try:
-        result = await call_rfunction(
-            rfunction="biopipen.utils::LoadSeuratAndPerformQC",
-            args=r_args,
-            tag=tag,
-            setup=setup,
-            force_setup=True,
-            session_id=session_id,
-            _timeout=1200,  # 20 min — Seurat loading + QC can be slow
-        )
-    except TimeoutError:
+    if not result.get("loaded"):
         return {
-            "status": "error",
-            "content": (
-                "Seurat loading timed out (20 minute limit). "
-                "The dataset may be too large or there may be an issue with the data."
+            "status": "success",
+            "content": result,
+            "persisted": False,
+            "note": (
+                "No sample produced data — nothing was loaded or saved. "
+                "Check the sample table's RNAData paths."
             ),
         }
-    except RuntimeError as e:
-        return {
-            "status": "error",
-            "content": f"R error loading Seurat object: {e}",
-        }
-    except Exception as e:
-        return {
-            "status": "error",
-            "content": f"Unexpected error: {type(e).__name__}: {e}",
-        }
 
-    # Persist the loaded Seurat object to the session's seurat_object.qs2 so
-    # the main agent's R session and future agents can reload it from disk
-    # instead of re-reading the raw count matrices. The daemon already keeps
-    # the object in .GlobalEnv as `seurat_obj` (Seurat-class results are
-    # stored there automatically).
-    wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
-    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
-    # Register the qs2 file too, so a later modifying call on this daemon
-    # autosaves to the same file (see seurat_persist.R).
-    persist_setup = (
-        f"source('{persist_r}')\n"
-        f"smartcyto_register_qs2('{qs2_file}')\n"
-    )
-    note = ""
-    persisted = False
-    errors = []
-    # Two attempts: a transient failure (e.g. a momentarily busy disk) should
-    # not cost the session its canonical copy — without it the object lives
-    # in this daemon's memory only.
-    for attempt in (1, 2):
-        try:
-            await call_rfunction(
-                rfunction="smartcyto_save_seurat",
-                args={"qs2_file": str(qs2_file), "stage": "loaded"},
-                tag=tag,
-                setup=persist_setup,
-                force_setup=True,
-                session_id=session_id,
-                _timeout=600,
-            )
-            if qs2_file.exists():
-                persisted = True
-                note = (
-                    "The loaded Seurat object was saved to seurat_object.qs2 "
-                    f"({qs2_file.stat().st_size / 1e6:.1f} MB)."
-                )
-                break
-            errors.append(f"attempt {attempt}: qs2 file missing after the save")
-        except Exception as e:
-            errors.append(f"attempt {attempt}: {e}")
-
-    if not persisted:
+    persisted = qs2_file.exists()
+    if persisted:
+        note = (
+            f"The loaded Seurat object ({result['n_samples']} sample(s), "
+            f"{result['n_cells']} cells) was saved to seurat_object.qs2 "
+            f"({qs2_file.stat().st_size / 1e6:.1f} MB)."
+        )
+    else:
         note = (
             "WARNING: the Seurat object was NOT persisted — the qs2 save "
-            "failed (" + "; ".join(errors) + "). The object lives in the R "
-            "session's memory only: it is lost when that R session exits or "
-            "restarts, and seurat_prep_agent will fail with "
-            "'No seurat_object.qs2 found'. Re-run load_seurat to retry."
+            "failed. The object lives in the R session's memory only: it is "
+            "lost when that R session exits, and the later stages will fail "
+            "with 'No seurat_object.qs2 found'. Re-run load_seurat to retry."
         )
 
-    return {
+    response = {
         "status": "success",
         "content": result,
         "note": note,
         "persisted": persisted,
     }
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+    return response
+
+
+@mcp.tool()
+async def run_qc(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Run cell and gene QC on the loaded Seurat object.
+
+    Calls ``biopipen.utils::PerformSeuratQC()``: adds the QC metrics
+    (``percent.mt``, ``percent.ribo``, …) and marks passing cells in
+    ``.QC`` — it does not drop cells, so it is re-runnable with different
+    criteria. Records ``PerformSeuratQC`` in ``commands`` and autosaves.
+
+    **IMPORTANT:** Call ``get_qc_args`` FIRST for the criteria's shape.
+    Requires a persisted Seurat object (``load_seurat``).
+
+    Args:
+        session_id: Session ID provided in your task description.
+        params: JSON string of keyword arguments forwarded to
+            ``PerformSeuratQC()``: ``cell_qc`` (an R expression string, e.g.
+            ``"nFeature_RNA > 200 & nCount_RNA > 500 & percent.mt < 20"``)
+            and ``gene_qc`` (e.g. ``{"min_cells": 3}``). Default: no criteria.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries ``n_cells``,
+        ``n_cells_failing``, ``n_features``, ``n_features_failing``,
+        ``by_sample`` and the resulting ``commands``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    r_args, error = _parse_params(params)
+    if error:
+        return error
+    rejection, guard_warnings = check_or_reject("seurat", "PerformSeuratQC", r_args)
+    if rejection:
+        return rejection
+
+    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "run_qc")
+    r_args["object"] = "r:seurat_obj"
+    r_args["qs2_file"] = str(qs2_file)
+
+    result, error = await _call_stage(
+        session_id, "smartcyto_run_qc", r_args, _stage_setup(qs2_file),
+    )
+    if error:
+        return error
+    response = {"status": "success", "content": result}
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+    return response
+
+
+@mcp.tool()
+async def run_contam_correction(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Correct contaminant RNA in the QC'd Seurat object (optional stage).
+
+    Calls ``biopipen.utils::RunContamCorrection()``: corrects the ``RNA``
+    counts with decontX or scCDC. Records ``RunContamCorrection`` in
+    ``commands`` and autosaves. Only run it when the user asks for it.
+
+    **IMPORTANT:** Call ``get_contam_args`` FIRST.
+    Requires a persisted Seurat object (``load_seurat``).
+
+    Args:
+        session_id: Session ID provided in your task description.
+        params: JSON string of keyword arguments forwarded to
+            ``RunContamCorrection()``: ``method`` (``"decontx"`` or
+            ``"sccdc"``), ``decontXArgs``, ``scCDCArgs``,
+            ``keep_contam_assay``. Default: ``{"method": "decontx"}``.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries ``method``,
+        ``n_cells``, ``n_features``, ``contamination_column`` and
+        ``commands``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    r_args, error = _parse_params(params)
+    if error:
+        return error
+    rejection, guard_warnings = check_or_reject(
+        "seurat", "RunContamCorrection", r_args
+    )
+    if rejection:
+        return rejection
+
+    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "run_contam_correction")
+    r_args["object"] = "r:seurat_obj"
+    r_args["qs2_file"] = str(qs2_file)
+
+    result, error = await _call_stage(
+        session_id, "smartcyto_run_contam", r_args, _stage_setup(qs2_file),
+    )
+    if error:
+        return error
+    response = {"status": "success", "content": result}
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+    return response
+
+
+@mcp.tool()
+async def run_doublet_detection(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Detect and drop doublets in the QC'd Seurat object (optional stage).
+
+    Calls ``biopipen.utils::RunSeuratDoubletDetection()`` with DoubletFinder
+    or scDblFinder. Records ``RunSeuratDoubletDetection`` in ``commands`` and
+    autosaves. Only run it when the user asks for it.
+
+    **IMPORTANT:** Call ``get_doublet_args`` FIRST.
+    Requires a persisted Seurat object (``load_seurat``).
+
+    Args:
+        session_id: Session ID provided in your task description.
+        params: JSON string of keyword arguments forwarded to
+            ``RunSeuratDoubletDetection()``: ``tool`` (``"DoubletFinder"``
+            or ``"scDblFinder"``), ``DoubletFinderArgs``, ``scDblFinderArgs``,
+            ``filter``. Default: DoubletFinder, doublets filtered out.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries ``tool``,
+        ``n_cells_before``, ``n_cells``, ``n_doublets``, ``n_removed``,
+        ``filtered`` and ``commands``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    r_args, error = _parse_params(params)
+    if error:
+        return error
+    rejection, guard_warnings = check_or_reject(
+        "seurat", "RunSeuratDoubletDetection", r_args
+    )
+    if rejection:
+        return rejection
+
+    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "run_doublet_detection")
+    r_args["object"] = "r:seurat_obj"
+    r_args["qs2_file"] = str(qs2_file)
+
+    result, error = await _call_stage(
+        session_id, "smartcyto_run_doublets", r_args, _stage_setup(qs2_file),
+    )
+    if error:
+        return error
+    response = {"status": "success", "content": result}
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+    return response
 
 
 # -- QC reporting ------------------------------------------------------------
@@ -279,7 +586,8 @@ async def run_qc_report(
 ) -> dict:
     """Generate an automated QC report for the loaded Seurat object.
 
-    Call this AFTER ``load_seurat``. Computes per-group QC summary
+    Call this AFTER ``load_seurat`` (and ``run_qc``, which adds the QC
+    metrics it summarises). Computes per-group QC summary
     statistics (cell counts, pass rate against standard QC thresholds,
     median/mean of nCount_RNA / nFeature_RNA / percent.mt) and renders
     violin plots of each metric per group.
@@ -318,7 +626,7 @@ async def run_qc_report(
     # and HTML header must never disagree about how the data is grouped.
     group = group_by or "Sample"
     # Reload the persisted object when it is newer than the in-memory one
-    # (e.g. seurat_prep_agent overwrote it) — QC then reflects the latest
+    # (e.g. run_seurat_prep overwrote it) — QC then reflects the latest
     # object. Also recovers when the daemon restarted and nothing is in
     # memory: the guard loads from qs2 instead of erroring.
     setup = (
