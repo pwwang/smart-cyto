@@ -59,6 +59,66 @@ DE = (
 
 NARRATIVE = "T cells dominate the sample.\n\n<script>alert(1)</script>"
 
+LITERATURE_SEARCH = {
+    "schema_version": 1,
+    "searched_at": "2026-10-23T00:00:00Z",
+    "source": "Europe PMC",
+    "queries": ["PBMC interferon T cells"],
+    "evidence_scope": "External evidence only; not dataset validation.",
+    "records": [
+        {
+            "title": "Interferon signalling in PBMC T cells",
+            "authors": "Doe J; Roe R",
+            "year": "2024",
+            "journal": "Journal of Test Biology",
+            "abstract_snippet": "T cells respond to interferon in vitro.",
+            "doi": "10.1000/test.1",
+            "pmid": "123456",
+            "pmcid": "PMC1",
+            "source_url": "https://doi.org/10.1000/test.1",
+        },
+        {
+            "title": "<script>lit()</script>",
+            "authors": "",
+            "year": "",
+            "journal": "",
+            "abstract_snippet": "",
+            "doi": "",
+            "pmid": "",
+            "pmcid": "",
+            "source_url": "",
+        },
+    ],
+    "errors": [{"query": "broken query", "error": "TimeoutError: timed out"}],
+}
+
+LITERATURE_SYNTHESIS = {
+    "schema_version": 1,
+    "synthesized_at": "2026-10-23T00:05:00Z",
+    "queries": ["PBMC interferon T cells"],
+    "sources": ["https://doi.org/10.1000/test.1"],
+    "dataset_findings": ["T cell markers are present."],
+    "analysis_proposals": [
+        {
+            "question": "Does interferon signalling differ between the groups?",
+            "rationale": "The external source reports an association in PBMC T cells.",
+            "agent": "differential_agent",
+            "request": "Compare the groups with run_de.",
+            "requires_user_confirmation": True,
+        }
+    ],
+    "limitations": ["External evidence is associative, not causal."],
+}
+
+
+def seed_literature(root: Path) -> None:
+    literature = root / "literature"
+    literature.mkdir()
+    (literature / "literature_search.json").write_text(json.dumps(LITERATURE_SEARCH))
+    (literature / "literature_synthesis.json").write_text(
+        json.dumps(LITERATURE_SYNTHESIS)
+    )
+
 
 def seed_session(root: Path, *, full: bool = True) -> None:
     """Write the artifacts a finished session would have."""
@@ -183,6 +243,49 @@ def test_stage_summary_read_survives_corrupt_file(session_id):
     path.write_text("{not json")
 
     assert stage_summaries.read(session_id) == {}
+
+
+@pytest.mark.asyncio
+async def test_report_separates_literature_evidence(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    seed_literature(root)
+
+    result = await main.build_report(narrative=NARRATIVE, session_id=session_id)
+
+    assert result["status"] == "success"
+    sections = result["content"]["sections"]
+    assert "literature" in sections
+    assert "literature_synthesis" in sections
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert "External literature" in html
+    assert "External evidence" in html
+    assert "External evidence — not derived from this dataset." in html
+    assert "PBMC interferon T cells" in html
+    assert "Interferon signalling in PBMC T cells" in html
+    assert 'href="https://doi.org/10.1000/test.1"' in html
+    assert "Requires user confirmation" in html
+    assert "Does interferon signalling differ between the groups?" in html
+    assert "These analyses have not been run." in html
+    assert "Dataset-derived results" in html
+    # A source without a URL renders as text; a hostile title never as markup.
+    assert "<script>lit()</script>" not in html
+    assert "&lt;script&gt;lit()&lt;/script&gt;" in html
+
+
+@pytest.mark.asyncio
+async def test_no_literature_artifacts_no_literature_sections(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(narrative=NARRATIVE, session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert "External literature" not in html
+    assert "External evidence" not in html
+    assert "Requires user confirmation" not in html
+    assert "Dataset-derived results" not in html
 
 
 @pytest.mark.asyncio

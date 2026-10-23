@@ -200,6 +200,14 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   `[View analysis report](<report_url>)` — **on its own line, in every reply
   that mentions the report, even when you could not verify the file**. Do not
   assemble a report yourself.
+  - If the task returns `NEEDS_LITERATURE_CONTEXT:`, call `ask_user_question`
+    with that exact minimal question (2–4 options plus Other). Start nothing
+    else until the user answers, then re-dispatch `insights_agent` with the
+    answer in the task description.
+  - If it returns `ANALYSIS_PROPOSALS_JSON`, present the proposals as a
+    numbered list, say plainly that they have not been run, and ask which to
+    run. Dispatch the named specialist **only** after explicit user approval;
+    never auto-dispatch.
 - **Inspect results** — you may read and interpret markers/DE tables that
   already exist (returned by `AverageExpression` / `PseudobulkExpression`, or
   written by `differential_agent`). Computing differential expression, markers
