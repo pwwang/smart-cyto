@@ -12,11 +12,8 @@ SQLite calls are blocking so we delegate them to a thread pool via
 from __future__ import annotations
 
 import asyncio
-import csv
-import io
 import json
 import logging
-import mimetypes
 import os
 import sqlite3
 import uuid
@@ -24,12 +21,18 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import quote
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langgraph_sdk import get_client
+from starlette.background import BackgroundTask
 from src.auto_check_async_tasks import OPEN_STATUSES, updated_task
-from src.config import AGENT_URL, MCP_WORKDIR, WORKDIR
+from src.config import AGENT_URL
+from src.mcp_server import MCP_SERVER
+from src.mcp_server import artifacts
+from src.mcp_server import remote_base
 from src.sqlite_checkpointer import (
     _db_path,
     delete_session,
@@ -37,6 +40,16 @@ from src.sqlite_checkpointer import (
     list_sessions,
     upsert_session,
 )
+
+# The session files live on the MCP server when one is configured: the three
+# file endpoints below and `_session_has_files` forward there, and the local
+# disk is never read. The artifact logic itself is `mcp_server.artifacts`.
+REMOTE = remote_base()
+
+# Response headers a proxied reply keeps. The body framing (`content-length`,
+# `transfer-encoding`) is the agent's own, so the stream is its to measure.
+_PROXIED_HEADERS = ("content-type", "accept-ranges", "content-range",
+                    "content-disposition", "etag", "last-modified")
 
 logger = logging.getLogger(__name__)
 
@@ -588,13 +601,27 @@ def _session_has_files(session_id: str) -> bool:
     them already exists at ``/artifacts/{session_id}``.
     """
     try:
-        return next(session_directory(session_id).iterdir(), None) is not None
+        return next(artifacts.session_directory(session_id).iterdir(), None) is not None
     except OSError:
         return False  # missing, unreadable, or not a directory
-    except HTTPException:
+    except artifacts.ArtifactError:
         # An id that cannot address a session directory (a multi-part or ".."
         # one — POST /sessions accepts an explicit thread_id) is a row with
         # nothing on disk, not a reason to fail the whole listing.
+        return False
+
+
+async def _session_has_files_remote(session_id: str) -> bool:
+    """`_session_has_files` on the MCP server, via one-line listings.
+
+    Remote listings are always 200 (an unknown session is an empty list), so
+    something listed is the answer; a failed request is said to have none.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            res = await client.get(f"{REMOTE}/artifacts/{session_id}")
+        return bool(res.json()) if res.status_code == 200 else False
+    except Exception:
         return False
 
 
@@ -608,12 +635,15 @@ async def handle_list_sessions(request: Request):
         # updated_at, so its row alone can't say whether it is empty. The
         # filesystem can — and the UI needs that to tell an unused row from
         # a real session whose transcript it cannot load.
-        rows = list_sessions(limit=limit, offset=offset)
-        for row in rows:
-            row["has_files"] = _session_has_files(row["thread_id"])
-        return rows
+        return list_sessions(limit=limit, offset=offset)
 
-    return JSONResponse(await asyncio.to_thread(_list))
+    rows = await asyncio.to_thread(_list)
+    for row in rows:
+        row["has_files"] = await (
+            _session_has_files_remote(row["thread_id"]) if REMOTE
+            else asyncio.to_thread(_session_has_files, row["thread_id"])
+        )
+    return JSONResponse(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -681,303 +711,130 @@ async def handle_delete_session(thread_id: str):
 
 
 # ---------------------------------------------------------------------------
-# GET /resource/{path:path} — serve MCP resources (plots, etc.)
+# GET /resource/{path:path}, /artifacts/{session_id}[, /preview] — session files
+#
+# The logic is `mcp_server.artifacts` (the MCP server's single source of
+# truth). With SC_MCP_SERVER set it runs there and the handlers below proxy;
+# without one it runs on this host, against this host's disk.
 # ---------------------------------------------------------------------------
 
 
 def _is_allowed_resource(file_path: Path) -> bool:
-    """Plots and data live under the working directory or the MCP data dir.
-
-    Restricting to these two trees prevents the endpoint from serving
-    arbitrary files from the agent host (e.g. /resource/etc/passwd).
-    """
-    resolved = file_path.resolve()
-    return resolved.is_relative_to(Path(WORKDIR).resolve()) or resolved.is_relative_to(
-        Path(MCP_WORKDIR).resolve()
-    )
+    return artifacts.is_allowed_resource(file_path)
 
 
-@app.get("/resource/{path:path}")
-async def handle_get_resource(path: str):
-    # The URL path may not have a leading / (e.g. /resource/home/.../4.png).
-    # Restore the absolute filesystem path.
-    if not path.startswith("/"):
-        path = "/" + path
-    file_path = Path(path)
-    if not _is_allowed_resource(file_path):
-        raise HTTPException(403, "Forbidden")
-    if not file_path.is_file():
-        raise HTTPException(404, "Resource not found")
-    media_type, _ = mimetypes.guess_type(str(file_path))
-    return FileResponse(
-        file_path,
-        media_type=media_type or "application/octet-stream",
-    )
-
-
-# ---------------------------------------------------------------------------
-# GET /artifacts/{session_id} — list the files a session has generated
-# ---------------------------------------------------------------------------
-
-# How far below the session root the walk goes. Artifacts sit at the root
-# (samples.tsv, seurat_object.qs2) or one directory down (the daemon's
-# `{tag}-output/` plot directories); three leaves room for a nested run
-# without letting the walk wander.
-MAX_ARTIFACT_DEPTH = 3
-
-# Extension → kind. Anything unlisted is `internal` (the SQLite job queue and
-# its journals, qdrant stores, stray files) — what the UI tucks away.
-_ARTIFACT_KINDS = {
-    ".png": "plot",
-    ".svg": "plot",
-    ".jpg": "plot",
-    ".jpeg": "plot",
-    ".pdf": "plot",
-    ".csv": "table",
-    ".tsv": "table",
-    ".xlsx": "table",
-    ".qs2": "object",
-    ".rds": "object",
-    ".h5ad": "object",
-    ".html": "report",
-    ".json": "data",
-    ".md": "markdown",
-    ".markdown": "markdown",
-    ".log": "log",
-    ".txt": "log",
-}
-
-
-def classify_artifact(name: str) -> str:
-    """Map a filename to its artifact kind (see `_ARTIFACT_KINDS`)."""
-    return _ARTIFACT_KINDS.get(Path(name).suffix.lower(), "internal")
-
-
-def session_directory(session_id: str) -> Path:
-    """The per-session directory the MCP tools write into.
-
-    Mirrors ``mcp_server.utils.workdir`` — same root, same layout, no second
-    naming scheme. The id arrives as a path segment, so anything that could
-    climb out of ``.smart-cyto`` is refused before it is joined on.
-    """
-    parts = Path(session_id).parts
-    if len(parts) != 1 or parts[0] in (".", ".."):
-        raise HTTPException(404, "Session not found")
-    return Path(MCP_WORKDIR) / ".smart-cyto" / session_id
-
-
-def collect_artifacts(session_dir: Path) -> list[dict]:
-    """Walk a session directory and describe every file it holds.
-
-    Filenames are not fixed beyond `seurat_object.qs2`/`.json`: the plot
-    directory is named after the daemon tag, the QC report is written beside
-    the plots, and new tools add new files. So the listing is the walk plus a
-    classification, never a hardcoded file list.
-    """
-    root = Path(session_dir)
-    if not root.is_dir():
-        return []
-    root = root.resolve()
-    artifacts: list[dict] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        current = Path(dirpath)
-        if len(current.relative_to(root).parts) >= MAX_ARTIFACT_DEPTH:
-            dirnames[:] = []  # depth cap — do not descend further
-        for filename in filenames:
-            try:
-                path = (current / filename).resolve()
-                # Same containment rule /resource/ serves under, tightened to
-                # the session root — which is also what drops a symlink
-                # pointing outside the session.
-                if not path.is_file() or not _is_allowed_resource(path):
-                    continue
-                if not path.is_relative_to(root):
-                    continue
-                rel = path.relative_to(root)
-                if len(rel.parts) > MAX_ARTIFACT_DEPTH:
-                    continue
-                stat = path.stat()
-            except OSError:
-                continue  # raced a write or a delete — skip, never fail the listing
-            artifacts.append(
-                {
-                    "name": path.name,
-                    "rel_path": str(rel),
-                    "url": "/resource/" + str(path).lstrip("/"),
-                    "kind": classify_artifact(path.name),
-                    "ext": path.suffix.lower(),
-                    "size": stat.st_size,
-                    "mtime": datetime.fromtimestamp(
-                        stat.st_mtime, timezone.utc
-                    ).isoformat(),
-                }
-            )
-    # Newest first — the artifact just written is the interesting one. ISO-8601
-    # UTC sorts lexicographically, so the mtime string orders correctly.
-    artifacts.sort(key=lambda a: (a["mtime"], a["rel_path"]), reverse=True)
-    return artifacts
+@app.api_route("/resource/{path:path}", methods=["GET", "HEAD"])
+async def handle_get_resource(path: str, request: Request):
+    if REMOTE:
+        return await _proxy(request, f"/resource/{path}")
+    try:
+        file_path = await asyncio.to_thread(artifacts.resource_file, path)
+    except artifacts.ArtifactError as e:
+        raise HTTPException(e.status_code, e.detail)
+    return artifacts.file_response(file_path)
 
 
 @app.get("/artifacts/{session_id}")
-async def handle_list_artifacts(session_id: str):
-    session_dir = session_directory(session_id)
-    return JSONResponse(await asyncio.to_thread(collect_artifacts, session_dir))
-
-
-# ---------------------------------------------------------------------------
-# GET /artifacts/{session_id}/preview?path=<rel_path> — the head of one artifact
-# ---------------------------------------------------------------------------
-
-# Read budget. A preview is a glance, never the file: whatever its size, at
-# most this many bytes come off disk.
-PREVIEW_MAX_BYTES = 64 * 1024
-
-# Table previews carry at most this many data rows (the header is extra), so
-# the 18k-row marker table comes back as a screenshot-sized document.
-PREVIEW_MAX_ROWS = 50
-
-# Kinds whose bytes are text the browser can show. `plot` renders from its
-# `url` (the panel already does that) and `object`/`internal` are the big
-# binary files — qs2, RDS, the SQLite queue — so none of the three is read.
-_PREVIEWABLE_KINDS = {"table", "report", "data", "log", "markdown"}
-
-_TABLE_DELIMITERS = {".csv": ",", ".tsv": "\t"}
-
-
-def _preview_path(session_id: str, rel_path: str) -> Path:
-    """Resolve a listing `rel_path` against the session root, or refuse it.
-
-    The path arrives from the browser, so it is treated as hostile: absolute
-    paths, any `..` segment, and anything resolving outside the session are
-    refused before the filesystem is touched. Like the listing, containment is
-    checked on the **resolved** path — that is what drops a symlink pointing
-    out of the session.
-    """
-    parts = Path(rel_path).parts
-    if not rel_path or Path(rel_path).is_absolute() or ".." in parts:
-        raise HTTPException(400, "Invalid path")
-    session_dir = session_directory(session_id).resolve()
-    path = (session_dir / rel_path).resolve()
-    if not path.is_relative_to(session_dir):
-        raise HTTPException(400, "Invalid path")
-    return path
-
-
-def _pretty_json(text: str) -> str:
-    """Pretty-print a JSON head, or leave it raw when it does not parse.
-
-    A head cut by the byte cap never parses, which is the common case for the
-    big files — the raw text is the honest answer there.
-    """
+async def handle_list_artifacts(session_id: str, request: Request):
+    if REMOTE:
+        return await _proxy(request, f"/artifacts/{session_id}")
     try:
-        return json.dumps(json.loads(text), indent=2, ensure_ascii=False)
-    except ValueError:
-        return text
-
-
-def _parse_table(
-    text: str, suffix: str, cut: bool
-) -> tuple[list[str], list[list[str]], int]:
-    """Split a table head into (header, rows, data rows present in the head).
-
-    Parsing is `csv.reader` with the delimiter chosen by extension, so
-    RFC-4180 quoting and embedded delimiters are handled by the stdlib rather
-    than by a split on the raw text. What it is *not* is a full CSV parser
-    over the whole file: the head is what was read, so a quoted field spanning
-    the byte cap arrives unterminated — that raises, and the naive fallback
-    below keeps the rows that did parse.
-    """
-    delimiter = _TABLE_DELIMITERS.get(suffix, ",")
-    try:
-        parsed = list(csv.reader(io.StringIO(text), delimiter=delimiter))
-    except csv.Error:
-        parsed = [line.split(delimiter) for line in text.splitlines()]
-    if cut and parsed:
-        parsed.pop()  # the byte cap cut this row mid-field — show no half row
-    header = parsed[0] if parsed else []
-    body = parsed[1:]
-    return header, body, len(body)
-
-
-def preview_artifact(path: Path, rel_path: str) -> dict:
-    """Describe the head of one artifact, in the shape its kind calls for.
-
-    Never reads more than `PREVIEW_MAX_BYTES` off disk, and refuses the
-    binary-looking kinds without reading them at all — the 382 MB qs2 is the
-    case that rule exists for.
-    """
-    size = path.stat().st_size
-    kind = classify_artifact(path.name)
-    base = {
-        "previewable": False,
-        "kind": kind,
-        "rel_path": rel_path.replace(os.sep, "/"),
-        "size": size,
-        "total_size": size,
-        "mime": mimetypes.guess_type(path.name)[0],
-        "truncated": False,
-        "bytes_read": 0,
-        "lines_shown": 0,
-    }
-    if kind not in _PREVIEWABLE_KINDS:
-        return {**base, "reason": "unsupported"}
-
-    with path.open("rb") as handle:
-        head = handle.read(PREVIEW_MAX_BYTES)
-    bytes_read = len(head)
-    by_bytes = bytes_read < size
-    # A NUL byte, or a byte no UTF-8 sequence produces: not text, and not
-    # something to hand the browser as such.
-    if b"\x00" in head:
-        return {**base, "bytes_read": bytes_read, "reason": "binary"}
-    try:
-        text = head.decode("utf-8")
-    except UnicodeDecodeError:
-        return {**base, "bytes_read": bytes_read, "reason": "binary"}
-
-    result = {
-        **base,
-        "previewable": True,
-        "truncated": by_bytes,
-        "bytes_read": bytes_read,
-    }
-    if kind == "table":
-        header, body, data_lines = _parse_table(text, path.suffix.lower(), by_bytes)
-        rows = body[:PREVIEW_MAX_ROWS]
-        result.update(
-            columns=header,
-            rows=rows,
-            # A line of a table is the header plus one data row.
-            lines_shown=len(rows) + (1 if header else 0),
-            truncated=by_bytes or len(rows) < data_lines,
-        )
-        if not by_bytes:
-            result["total_lines"] = data_lines + (1 if header else 0)
-    else:
-        if kind == "data":
-            text = _pretty_json(text)
-        lines = text.splitlines()
-        result.update(text=text, lines_shown=len(lines))
-        if not by_bytes:
-            # Counted only because the whole file is already in hand — a
-            # preview never scans to the end just to report a line count.
-            result["total_lines"] = len(lines)
-    return result
+        listing = await asyncio.to_thread(artifacts.list_artifacts, session_id)
+    except artifacts.ArtifactError as e:
+        raise HTTPException(e.status_code, e.detail)
+    return JSONResponse(listing)
 
 
 @app.get("/artifacts/{session_id}/preview")
-async def handle_preview_artifact(session_id: str, path: str = ""):
-    def _read() -> dict:
+async def handle_preview_artifact(session_id: str, request: Request, path: str = ""):
+    if REMOTE:
+        return await _proxy(request, f"/artifacts/{session_id}/preview", path)
+    try:
         # Both the validation and the read go through the thread, like every
         # other filesystem call here: `langgraph dev` wraps the app in
         # blockbuster, and `Path.resolve()` is a blocking `os.readlink` the
         # moment a path component is a symlink.
-        target = _preview_path(session_id, path)
-        if not target.is_file():
-            raise HTTPException(404, "Artifact not found")
-        return preview_artifact(target, path)
+        body = await asyncio.to_thread(artifacts.read_preview, session_id, path)
+    except artifacts.ArtifactError as e:
+        raise HTTPException(e.status_code, e.detail)
+    return JSONResponse(body)
 
-    return JSONResponse(await asyncio.to_thread(_read))
+
+async def _proxy(request: Request, path: str, query_path: str | None = None) -> Response:
+    """Forward to the MCP server's copy of `path`; its status and body pass through.
+
+    The body is streamed, never buffered: a download is the 382 MB object as
+    often as a PNG. GET keeps the remote's `content-type`, range headers (a
+    206 from the remote is a 206 here) and `content-length` — the upstream
+    length is what stops a dropped stream from reading as a short file. HEAD
+    is a GET with the body dropped; the server writes `content-length: 0`, so
+    the remote's length is sent explicitly instead.
+    """
+    url = f"{REMOTE}{path}"
+    if query_path is not None:
+        url += f"?path={quote(query_path)}"
+    upstream, client = await _request_upstream(url, request.headers.get("range"))
+    passed = {k: v for k, v in upstream.headers.items() if k in _PROXIED_HEADERS}
+    try:
+        if request.method == "HEAD":
+            return Response(status_code=upstream.status_code, headers={
+                **passed, "content-length": upstream.headers.get("content-length", "0"),
+            })
+        return StreamingResponse(
+            upstream.aiter_raw(),
+            status_code=upstream.status_code,
+            headers=passed,
+            background=BackgroundTask(_close, upstream, client),
+        )
+    except BaseException:
+        await upstream.aclose()
+        await client.aclose()
+        raise
+
+
+async def _request_upstream(
+    url: str, range_header: str | None
+) -> tuple[httpx.Response, httpx.AsyncClient]:
+    """GET `url` from the MCP server, still streaming; a 502 when it cannot.
+
+    An explicit `follow_redirects=False` matters: left to the client's default
+    it re-reads every response into memory before returning it, which buffers
+    the whole file.
+    """
+    client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=300.0))
+    headers = {"range": range_header} if range_header else {}
+    try:
+        # Send an absolute URL to the base as-is; a relative one is joined on.
+        upstream = await client.send(
+            client.build_request("GET", url, headers=headers),
+            stream=True, follow_redirects=False,
+        )
+    except httpx.HTTPError as e:
+        await client.aclose()
+        raise HTTPException(502, f"MCP server file access failed: {e}")
+    if upstream.has_redirect_location:
+        # Refused, never followed: the reply the remote gave is the reply.
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(502, f"MCP server file access redirected ({upstream.status_code})")
+    return upstream, client
+
+
+async def _close(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
+    await upstream.aclose()
+    await client.aclose()
+
+
+# The artifact logic is `mcp_server.artifacts`; these names keep it reachable
+# from here, under the ones it has always had.
+session_directory = artifacts.session_directory
+collect_artifacts = artifacts.collect_artifacts
+classify_artifact = artifacts.classify_artifact
+preview_artifact = artifacts._preview
+_preview_path = artifacts._preview_path
+MAX_ARTIFACT_DEPTH = artifacts.MAX_ARTIFACT_DEPTH
+PREVIEW_MAX_BYTES = artifacts.PREVIEW_MAX_BYTES
+PREVIEW_MAX_ROWS = artifacts.PREVIEW_MAX_ROWS
 
 
 # ---------------------------------------------------------------------------

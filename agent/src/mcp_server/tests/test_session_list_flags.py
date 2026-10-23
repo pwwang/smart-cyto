@@ -14,12 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src import session_server
+from src.mcp_server import artifacts
 
 
 @pytest.fixture(autouse=True)
 def data_dir(monkeypatch, tmp_path):
     """Point the server's data dir at a temp tree, as the sibling tests do."""
-    monkeypatch.setattr(session_server, "MCP_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(artifacts.utils, "MCP_WORKDIR", str(tmp_path))
     return tmp_path
 
 

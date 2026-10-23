@@ -19,7 +19,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import stage_summaries
+from src.mcp_server import artifacts, http, stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
@@ -44,6 +44,10 @@ def _get_scplotter_functions() -> dict:
         return json.load(f)
 
 mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
+
+# Session files live with the MCP server: their listing, preview and
+# /resource routes ship with it, and the agent app proxies here.
+artifacts.register(mcp)
 
 
 @mcp.tool()
@@ -1548,4 +1552,4 @@ async def build_report(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)
