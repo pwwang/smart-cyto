@@ -29,12 +29,14 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (82 pytest tests across
-nine files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
-guards, missing-feature warnings, undocumented-argument guards on the
+Agent tests live in `agent/src/mcp_server/tests/` (200 pytest tests across
+18 files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
+guards (including the differential-expression delegation guard),
+missing-feature warnings, undocumented-argument guards on the
 R-forwarding tools, cell-type annotation (prompt builder,
 assignment validation, markers → cell types round trip), the prep
-pipeline's UMAP step, and the session artifact listing; run with
+pipeline's UMAP step, and the session artifact listing/preview with their
+agent⇄MCP proxy tests; run with
 `SC_TESTING=true` from `agent/`; skipped when
 `Rscript`, `RSQLite`, `DBI` or `jsonlite` is missing).
 No linting is configured.
@@ -170,11 +172,11 @@ The agent uses five **FastMCP** servers, each with its own `mount_path`, that ca
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `run_r_code`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function` |
+| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `run_r_code`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function`, `mutate_meta`, `build_report`, `list_artifacts`, `preview_artifact` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
-| `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc_report` |
-| `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep`, `get_cluster_markers`, `set_cell_types` |
+| `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc`, `run_qc_report`, `get_contam_args`, `run_contam_correction`, `get_doublet_args`, `run_doublet_detection`, `get_qc_args` |
+| `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep`, `run_seurat_clustering`, `get_cluster_markers`, `set_cell_types`, `get_de_args`, `run_de`, `list_enrichment_gene_sets`, `get_enrichment_args`, `run_enrichment` |
 
 The Seurat loading / QC / report tools live **only** on the `seurat_qc` server —
 the main agent physically cannot call them and must delegate the whole
@@ -197,6 +199,16 @@ The `_connection()` function selects transport at runtime based on `SC_MCP_SERVE
 - **`SC_MCP_SERVER` NOT SET → STDIO**: Each MCP server is spawned as a Python
   subprocess (`python -m src.mcp_server.{module}`). `SC_*` env vars are explicitly
   forwarded. The subprocess detects `__MCP_SERVER=1` to skip client-side imports.
+
+- **The session-file paths follow the same switch.** The artifact listing
+  (`/artifacts/{session_id}`), its preview and `/resource/{path}` live in
+  `mcp_server/artifacts.py` (tools `list_artifacts` / `preview_artifact` plus the
+  three HTTP routes). With `SC_MCP_SERVER` set, `session_server.py` proxies them
+  to the MCP host, so a split deployment keeps every session file on the MCP
+  side and the agent host never reads one — `MCP_WORKDIR` there is only the
+  fallback root. `python -m src.mcp_server.<name> --http` (or
+  `SC_MCP_TRANSPORT=http`, `SC_MCP_HOST` / `SC_MCP_PORT`) runs any server
+  standalone.
 
 This dual design means the **same tool code runs in both local dev and cloud
 production** — only the transport layer changes.
@@ -267,8 +279,10 @@ Plot results from the R daemon are saved as PNG files on disk. The flow:
 3. **Next.js** proxies `/resource/{path}` to the agent server at request time
    (`src/app/resource/[[...path]]/route.ts`, resolving the agent URL via
    `src/lib/agent-url.ts`)
-4. **`session_server.py`** (`GET /resource/{path}`) serves the file directly from the
-   filesystem via `FileResponse` — restricted to paths under the working directory
+4. **`session_server.py`** (`GET /resource/{path}`) serves the file from the local
+   filesystem via `FileResponse` — restricted to paths under the working directory —
+   or proxies to the MCP host when `SC_MCP_SERVER` is set (see the dual transport
+   section)
 
 ---
 
@@ -550,7 +564,7 @@ This pattern is specifically designed for **long-running tasks**:
 - Uses a **discovery-then-execute** pattern: `read_sampletable` (inspect columns) → `list_plot_functions` (search catalog) → `call_plot_function` (render plot)
 - `call_plot_function` bridges to the R daemon via `call_rfunction()`
 - The plotthis function catalog (`agent/src/mcp_server/plotthis/functions.json`) has 31 functions with parameter metadata in JSON
-- Plot results are returned as `/resource/` URL paths that Next.js proxies to the agent server for filesystem serving
+- Plot results are returned as `/resource/` URL paths that Next.js proxies to the agent server, which serves them from its own filesystem or from the MCP host when `SC_MCP_SERVER` is set
 - Uses the `viz_sampletable` R daemon — a separate daemon from `seurat_analysis`,
   so sample-table plots run concurrently with Seurat loading/QC
 
@@ -802,7 +816,7 @@ Dockerfile.app), and `tests` (Playwright smoke tests, mounting
 | `SC_TESTING` | Set to `true` to use `MockModel` |
 | `SC_WORKING_DIRECTORY` | Agent working directory (default: `~/.smart-cyto`) |
 | `SC_MCP_WORKING_DIRECTORY` | Data directory for MCP tools; scanned for scRNA-seq datasets (default: `./workdir`) |
-| `SC_MCP_SERVER` | External MCP server URL; when set, uses streamable HTTP instead of STDIO |
+| `SC_MCP_SERVER` | External MCP server URL; when set, uses streamable HTTP instead of STDIO **and** the session-file paths (artifact listing, preview, `/resource`) are served from the MCP host instead of the agent's disk |
 | `SC_ALLOW_R_CODE` | Enabled by default; set to `false` to disable the `run_r_code` tool (it returns a `disabled` result without touching the daemon) |
 | `SC_AGENT_URL` | Agent server URL for both middleware and config (default: `http://localhost:8123`) |
 | `AGENT_URL` | Agent server URL for frontend API proxies (default: `http://localhost:8123`) |
