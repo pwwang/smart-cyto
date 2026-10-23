@@ -116,11 +116,12 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 200 pytest tests across 18 files (R-daemon IPC, the discovery
+The agent has 214 pytest tests across 20 files (R-daemon IPC, the discovery
 merge, autosave/stage, the `run_r_code` guards — including the
 differential-expression delegation guard — the missing-feature warnings,
 cell-type annotation, the prep pipeline's UMAP step, the documented-argument
-guard, and the artifact listing/preview with their agent⇄MCP proxy tests).
+guard, the artifact listing/preview with their agent⇄MCP proxy tests, and the
+literature search/synthesis plus report evidence lanes).
 From `agent/`:
 
 ```bash

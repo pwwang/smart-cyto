@@ -29,8 +29,8 @@ docker build -t smart-cyto .
 docker compose -f docker-compose.test.yml up
 ```
 
-Agent tests live in `agent/src/mcp_server/tests/` (200 pytest tests across
-18 files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
+Agent tests live in `agent/src/mcp_server/tests/` (214 pytest tests across
+20 files — R-daemon IPC, discovery merge, autosave/stage, `run_r_code`
 guards (including the differential-expression delegation guard),
 missing-feature warnings, undocumented-argument guards on the
 R-forwarding tools, cell-type annotation (prompt builder,
@@ -172,11 +172,16 @@ The agent uses five **FastMCP** servers, each with its own `mount_path`, that ca
 
 | Server | Mount path | Tools |
 |--------|-----------|-------|
-| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `run_r_code`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function`, `mutate_meta`, `build_report`, `list_artifacts`, `preview_artifact` |
+| `main` | `/main` | `get_current_time`, `get_seurat_object_status`, `edit_sampletable`, `list_seurat_functions`, `validate_seurat_function`, `get_seurat_function_args`, `call_seurat_function`, `run_r_code`, `list_scplotter_functions`, `validate_scplotter_function`, `get_scplotter_function_args`, `call_scplotter_function`, `mutate_meta`, `build_report`, `list_artifacts`, `preview_artifact`, `get_insight_context`, `search_literature`, `write_literature_synthesis` |
 | `discover_dataset` | `/discover_dataset` | `discover_dataset` |
 | `visualize_sampletable` | `/visualize_sampletable` | `read_sampletable`, `list_plot_functions`, `validate_selected_plot_function`, `get_plot_function_args`, `call_plot_function` |
 | `seurat_qc` | `/seurat_qc` | `get_load_seurat_args`, `load_seurat`, `run_qc`, `run_qc_report`, `get_contam_args`, `run_contam_correction`, `get_doublet_args`, `run_doublet_detection`, `get_qc_args` |
 | `seurat_prep` | `/seurat_prep` | `get_seurat_prep_args`, `run_seurat_prep`, `run_seurat_clustering`, `get_cluster_markers`, `set_cell_types`, `get_de_args`, `run_de`, `list_enrichment_gene_sets`, `get_enrichment_args`, `run_enrichment` |
+
+`get_insight_context`, `search_literature` (Europe PMC) and
+`write_literature_synthesis` are **insights-only**: `agent/main.py` filters them out of the
+main agent, which must delegate research to `insights_agent`. External literature is
+rendered in its own report lanes, never mixed into dataset-derived results.
 
 The Seurat loading / QC / report tools live **only** on the `seurat_qc` server —
 the main agent physically cannot call them and must delegate the whole

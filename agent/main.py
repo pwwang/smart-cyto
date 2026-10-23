@@ -33,10 +33,17 @@ agent = create_deep_agent(
         *[
             t
             for t in get_mcp_tools("smart-cyto-main")
-            # insights_agent owns the report (stage 14). The main agent must
-            # delegate, not assemble it itself — the same leak that let it run
-            # DE with run_r_code instead of delegating to differential_agent.
-            if t.name.split("__")[-1] != "build_report"
+            # insights_agent owns the report and the evidence lanes (stages
+            # 13-14). The main agent must delegate, not assemble them itself —
+            # the same leak that let it run DE with run_r_code instead of
+            # delegating to differential_agent.
+            if t.name.split("__")[-1]
+            not in {
+                "build_report",
+                "get_insight_context",
+                "search_literature",
+                "write_literature_synthesis",
+            }
         ],
     ],
     middleware=[

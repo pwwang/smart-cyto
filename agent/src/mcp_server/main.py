@@ -19,7 +19,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import artifacts, http, stage_summaries
+from src.mcp_server import artifacts, http, literature, stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
@@ -48,6 +48,7 @@ mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
 # Session files live with the MCP server: their listing, preview and
 # /resource routes ship with it, and the agent app proxies here.
 artifacts.register(mcp)
+literature.register(mcp)
 
 
 @mcp.tool()
@@ -1477,7 +1478,100 @@ async def build_report(
     else:
         missing.append("seurat_analysis-output/qc_report.html")
 
+    # -- External evidence and research-grounded proposals ------------------
+    literature_present = False
+    search_path = wdir / "literature" / "literature_search.json"
+    if search_path.exists():
+        try:
+            search = json.loads(search_path.read_text())
+            body.append("<h2>External literature</h2>")
+            body.append(
+                '<p class="evidence-scope">External evidence — '
+                "not derived from this dataset.</p>"
+            )
+            queries = [str(query) for query in (search.get("queries") or [])]
+            if queries:
+                body.append(
+                    "<p>Search queries:</p><ul>"
+                    + "".join(f"<li>{html_lib.escape(query)}</li>" for query in queries)
+                    + "</ul>"
+                )
+            for number, record in enumerate(search.get("records") or [], 1):
+                title = html_lib.escape(str(record.get("title") or "Untitled"))
+                url = str(record.get("source_url") or "")
+                if url.lower().startswith(("http://", "https://")):
+                    title = f'<a href="{html_lib.escape(url)}">{title}</a>'
+                citation = " ".join(
+                    part
+                    for part in (
+                        str(record.get("authors") or ""),
+                        f"({record['year']})" if record.get("year") else "",
+                    )
+                    if part
+                )
+                journal = str(record.get("journal") or "")
+                if journal:
+                    citation = f"{citation}, {journal}" if citation else journal
+                body.append(
+                    f"<p>[{number}] {title}"
+                    + (f" — {html_lib.escape(citation)}" if citation else "")
+                    + "</p>"
+                )
+                abstract = str(record.get("abstract_snippet") or "")[:600]
+                if abstract:
+                    body.append(f"<p>{html_lib.escape(abstract)}</p>")
+            errors = search.get("errors") or []
+            if errors:
+                body.append("<h3>Search errors</h3><ul>")
+                body.extend(
+                    f"<li>{html_lib.escape(str(e.get('query') or ''))}: "
+                    f"{html_lib.escape(str(e.get('error') or ''))}</li>"
+                    for e in errors
+                )
+                body.append("</ul>")
+            body.append(_report_source(search_path))
+            sections.append("literature")
+            literature_present = True
+        except Exception as e:
+            problems.append(f"literature/literature_search.json unreadable: {e}")
+
+    synthesis_path = wdir / "literature" / "literature_synthesis.json"
+    if synthesis_path.exists():
+        try:
+            synthesis = json.loads(synthesis_path.read_text())
+            body.append("<h2>Research-grounded next analyses</h2>")
+            body.append("<p>These analyses have not been run.</p>")
+            proposals = [
+                proposal
+                for proposal in (synthesis.get("analysis_proposals") or [])
+                if isinstance(proposal, dict)
+            ]
+            for number, proposal in enumerate(proposals, 1):
+                body.append(
+                    f"<h3>{number}. "
+                    f"{html_lib.escape(str(proposal.get('question') or ''))}</h3>"
+                )
+                body.append(
+                    f"<p>{html_lib.escape(str(proposal.get('rationale') or ''))}</p>"
+                )
+                body.append(
+                    "<p>Agent: <code>"
+                    + html_lib.escape(str(proposal.get("agent") or ""))
+                    + "</code></p>"
+                )
+                body.append('<p class="badge">Requires user confirmation</p>')
+            body.append(_report_source(synthesis_path))
+            sections.append("literature_synthesis")
+            literature_present = True
+        except Exception as e:
+            problems.append(f"literature/literature_synthesis.json unreadable: {e}")
+
     # -- The agent's narrative ----------------------------------------------
+    if literature_present:
+        body.append(
+            '<p class="evidence-scope">Dataset-derived results — '
+            "from this session's artifacts.</p>"
+        )
     if narrative.strip():
         body.append("<h2>Biological insights</h2>")
         body.append(_report_markdown(narrative))
