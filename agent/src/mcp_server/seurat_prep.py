@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import http
 
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
@@ -1098,4 +1099,4 @@ async def run_enrichment(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)

@@ -12,6 +12,7 @@ from typing import Literal
 from functools import lru_cache
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import http
 
 from src.mcp_server.utils import call_rfunction, samples_table_path
 
@@ -281,4 +282,4 @@ async def call_plot_function(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)

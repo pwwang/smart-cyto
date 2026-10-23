@@ -15,10 +15,10 @@ import json
 import os
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from src import session_server
+from src.mcp_server import artifacts
 
 MARKERS = "cluster,gene,avg\n0,CD3D,1.85\n1,IL7R,1.42\n"
 LOG = "load ok\nqc ok\n"
@@ -27,7 +27,7 @@ LOG = "load ok\nqc ok\n"
 @pytest.fixture(autouse=True)
 def data_dir(monkeypatch, tmp_path):
     """Point the server's data dir at a temp tree, as conftest does for the tools."""
-    monkeypatch.setattr(session_server, "MCP_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(artifacts.utils, "MCP_WORKDIR", str(tmp_path))
     return tmp_path
 
 
@@ -302,7 +302,7 @@ def test_a_symlink_inside_the_session_is_fine(client, session):
 def test_the_validator_refuses_without_touching_the_filesystem(session):
     """`_preview_path` is the guard; assert it directly, not only via HTTP."""
     for hostile in ("", "..", "/etc/passwd", "a/../../b"):
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(artifacts.ArtifactError) as exc:
             session_server._preview_path("sess-1", hostile)
         assert exc.value.status_code == 400
 
@@ -335,4 +335,4 @@ def test_the_handler_keeps_filesystem_work_off_the_event_loop(
     res = client.get("/artifacts/sess-1/preview", params={"path": "samples.tsv"})
 
     assert res.status_code == 200
-    assert calls == ["_read"]
+    assert calls == ["read_preview"]
