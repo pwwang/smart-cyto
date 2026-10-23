@@ -24,10 +24,11 @@ Requests flow: **browser → `/api/copilotkit` → LangGraph agent → MCP tools
 
 Key components:
 
-- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 11 MCP tools
-  (sample table editing, Seurat function calls, scplotter visualizations) plus
-  four subagents: dataset discovery, sample-table plotting, Seurat loading +
-  QC, and clustering.
+- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 16 MCP tools
+  (sample table editing, Seurat function calls, scplotter visualizations,
+  artifact listing and preview) plus seven grouped subagents: sample table,
+  preprocessing, clustering, cell-type annotation, differential expression,
+  metadata mutation, and insights/report.
 - **Ask-the-user (HITL)** — an `ask_user_question` frontend tool registered by
   `useHumanInTheLoop` (`src/hooks/use-ask-user-question.tsx`). The agent pops
   up an inline card with 2–4 options (+ Other free text + Skip) when a choice
@@ -115,16 +116,18 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 82 pytest tests across nine files (R-daemon IPC, the discovery
-merge, autosave/stage, the `run_r_code` guards, the missing-feature warnings,
+The agent has 200 pytest tests across 18 files (R-daemon IPC, the discovery
+merge, autosave/stage, the `run_r_code` guards — including the
+differential-expression delegation guard — the missing-feature warnings,
 cell-type annotation, the prep pipeline's UMAP step, the documented-argument
-guard, and the artifact listing). From `agent/`:
+guard, and the artifact listing/preview with their agent⇄MCP proxy tests).
+From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
 ```
 
-The frontend has a vitest suite (7 files, 47 tests) covering session state,
+The frontend has a vitest suite (16 files, 139 tests) covering session state,
 the subagent monitor, the chat layout (report popup), the AskUserQuestion
 card, the artifact panel and its hook, and the artifact proxy route:
 

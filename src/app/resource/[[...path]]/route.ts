@@ -2,7 +2,8 @@ import { NextRequest } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
 
 /**
- * Proxy /resource/* to the agent server's filesystem-backed plot endpoint.
+ * Proxy /resource/* to the agent server's plot endpoint — filesystem-backed
+ * locally, or served from the MCP host when SC_MCP_SERVER is set.
  *
  * Previously this was a build-time Next.js rewrite — which baked the
  * destination URL into the routes manifest at `next build` time and broke
