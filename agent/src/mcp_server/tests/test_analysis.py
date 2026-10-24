@@ -189,8 +189,10 @@ async def test_run_de_markers_and_contrast(session_id):
     )
     assert contrast["status"] == "success", contrast
     content = contrast["content"]
+    # Each contrast keeps its own file; de.csv is the latest copy.
     out = Path(content["output_path"])
-    assert out == wdir / "differential-output" / "de.csv"
+    assert out == wdir / "differential-output" / "de.A_vs_B.csv"
+    assert (wdir / "differential-output" / "de.csv").read_text() == out.read_text()
     assert _as_list(content["groups"]) == ["A:B"]
     rows = _de_table(out)
     # The contrast table names both groups; a marker-mode fallback would

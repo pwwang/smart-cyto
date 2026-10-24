@@ -93,6 +93,11 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   `ask_user_question` tool with 2-4 short, distinct options instead of
   guessing. The user picks one in the chat UI; the choice comes back to you
   as the tool result, and you proceed with it.
+- **Never silently substitute an explicit value.** If a requested parameter
+  conflicts with the object's current state — e.g. the user asks for a
+  resolution the object is already at, or their stated reason contradicts the
+  value — ask which they mean before running.
+  Never silently substitute a different value for an explicit number.
 
 ### scRNA-seq Analysis
 
