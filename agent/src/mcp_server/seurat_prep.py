@@ -27,6 +27,8 @@ the latest object on its next call.
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -835,6 +837,21 @@ def get_enrichment_args() -> str:
     return docfile.read_text()
 
 
+def _de_output_path(wdir: Path, r_args: dict) -> Path:
+    """Per-contrast DE filename so runs cannot overwrite each other."""
+
+    def _safe(value) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("_") or "NA"
+
+    parts = [
+        _safe(x)
+        for x in (r_args.get("ident_1"), r_args.get("ident_2"))
+        if x not in (None, "")
+    ]
+    name = f"de.{'_vs_'.join(parts)}.csv" if parts else "de.csv"
+    return wdir / "differential-output" / name
+
+
 @mcp.tool()
 async def run_de(
     session_id: str = "",
@@ -845,11 +862,15 @@ async def run_de(
 
     Runs ``biopipen.utils::RunSeuratDEAnalysis`` on the session's Seurat
     object — marker mode (``group_by`` only), or contrast mode (``ident_1``
-    vs ``ident_2``). The table is written to the session's
-    ``differential-output/de.csv`` (or ``enrichment-input/<geneset>.csv``
-    when ``geneset`` is given: the marker table of *that* group, the gene
-    list to enrich, one gene per row). The object is untouched on disk; the
-    run is appended to ``commands``.
+    vs ``ident_2``). Each contrast keeps its own file:
+    ``differential-output/de.<ident_1>_vs_<ident_2>.csv`` (or
+    ``de.<ident>.csv`` when only one identifier is given), and
+    ``differential-output/de.csv`` is refreshed as the latest copy so
+    existing consumers keep working. Marker mode writes ``de.csv`` directly.
+    With ``geneset``, the table instead goes to
+    ``enrichment-input/<geneset>.csv``: the marker table of *that* group, the
+    gene list to enrich, one gene per row. The object is untouched on disk;
+    the run is appended to ``commands``.
 
     **IMPORTANT:** Call ``get_de_args`` FIRST for the two modes.
 
@@ -862,8 +883,8 @@ async def run_de(
             in quotes: ``{"min.pct": 0.25}``). Values that are R code go as
             strings, e.g. ``"subset": "group == 'disease'"``.
         geneset: The group (e.g. a cell type) to write to
-            ``enrichment-input/<geneset>.csv`` instead of
-            ``differential-output/de.csv``. Empty: the DE output path.
+            ``enrichment-input/<geneset>.csv`` instead of the DE output
+            path. Empty: the DE output path.
 
     Returns:
         Dict with status and content keys. ``content`` carries ``groups``,
@@ -918,7 +939,7 @@ async def run_de(
             }
         out_csv = wdir / "enrichment-input" / f"{parts.name}.csv"
     else:
-        out_csv = wdir / "differential-output" / "de.csv"
+        out_csv = _de_output_path(wdir, r_args)
 
     # One argument per line: `.setup` runs the code verbatim, so no `;`.
     call = ",\n    ".join(
@@ -956,9 +977,16 @@ async def run_de(
             "object_modified": False,
         }
 
+    # Existing consumers (build_report, insights context) read de.csv;
+    # keep it as the latest table while the contrast keeps its own copy.
+    if out_csv.name != "de.csv":
+        latest_csv = wdir / "differential-output" / "de.csv"
+        latest_csv.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(out_csv, latest_csv)
+
     return {
         "status": "success",
-        "content": result,
+        "content": {**result, "output_path": str(out_csv)},
         "object_modified": False,
     }
 

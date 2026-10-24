@@ -46,6 +46,11 @@ def test_main_prompt_relays_contract():
         assert needle in text
 
 
+def test_main_prompt_never_silently_substitutes_a_parameter():
+    text = (PROMPTS / "main_sys.md").read_text()
+    assert "Never silently substitute a different value" in text
+
+
 def _main_tool_exclusions() -> set[str]:
     """The string names filtered out of the main agent's MCP tool list."""
     tree = ast.parse((AGENT_ROOT / "main.py").read_text())
