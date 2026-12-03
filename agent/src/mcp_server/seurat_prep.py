@@ -848,28 +848,33 @@ def get_enrichment_args() -> str:
 def _de_output_path(wdir: Path, r_args: dict, prefix: str = "") -> Path:
     """Per-contrast DE filename so runs cannot overwrite each other.
 
-    With ``prefix``, the name is ``de.<prefix>.<ident parts>.csv`` (or
+    With ``prefix``, the name is ``de.<prefix>@<ident parts>.csv`` (or
     ``de.<prefix>.csv`` in marker mode) — one file per celltype when a loop
-    over groups runs one contrast at a time.
+    over groups runs one contrast at a time. ``@`` separates the prefix from
+    the identifiers because neither a sanitised prefix nor a sanitised
+    identifier can contain it, so identifiers that keep a dot stay
+    parseable.
     """
 
     def _safe(value) -> str:
         return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("_") or "NA"
 
     def _safe_prefix(value) -> str:
-        # No dot: the report label splits the prefix from ident_1 at the
-        # first dot, so a dotted prefix would not round-trip.
+        # No dot, and (together with _safe) no '@': the report label splits
+        # the prefix from ident_1 at the '@' only, so a dotted prefix cannot
+        # swallow an identifier and a dotted identifier cannot become one.
         return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_") or "NA"
 
     bits = ["de"]
-    if prefix:
-        bits.append(_safe_prefix(prefix))
     parts = [
         _safe(x)
         for x in (r_args.get("ident_1"), r_args.get("ident_2"))
         if x not in (None, "")
     ]
-    if parts:
+    if prefix:
+        head = _safe_prefix(prefix)
+        bits.append(f"{head}@{'_vs_'.join(parts)}" if parts else head)
+    elif parts:
         bits.append("_vs_".join(parts))
     return wdir / "differential-output" / (".".join(bits) + ".csv")
 
@@ -890,7 +895,7 @@ async def run_de(
     ``de.<ident>.csv`` when only one identifier is given), and
     ``differential-output/de.csv`` is refreshed as the latest copy so
     existing consumers keep working. Marker mode writes ``de.csv`` directly.
-    With ``prefix``, the per-run file is ``de.<prefix>...csv`` — use it when
+    With ``prefix``, the per-run file is ``de.<prefix>@...csv`` — use it when
     looping (e.g. one contrast per celltype) so the runs cannot overwrite
     each other. With ``geneset``, the table instead goes to
     ``enrichment-input/<geneset>.csv``: the marker table of *that* group, the
@@ -912,7 +917,7 @@ async def run_de(
             ``enrichment-input/<geneset>.csv`` instead of the DE output
             path. Empty: the DE output path.
         prefix: Optional plain name inserted into the DE output filename
-            (``de.<prefix>.<ident parts>.csv``). Empty: the existing name.
+            (``de.<prefix>@<ident parts>.csv``). Empty: the existing name.
 
     Returns:
         Dict with status and content keys. ``content`` carries ``groups``,

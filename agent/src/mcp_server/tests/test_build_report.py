@@ -294,11 +294,17 @@ async def test_no_literature_artifacts_no_literature_sections(session_id):
         ("de.csv", "latest run"),
         ("de.CT_vs_C.csv", "CT vs C"),
         ("de.responder_vs_control.csv", "responder vs control"),
-        ("de.CD8_GZMK.responder_vs_control.csv", "responder vs control (CD8_GZMK)"),
+        ("de.CD4.Tfh_vs_C.csv", "CD4.Tfh vs C"),
+        ("de.CD8_GZMK@responder_vs_control.csv", "responder vs control (CD8_GZMK)"),
         (
-            "de.Tregs.non-responder_vs_control.csv",
+            "de.Tregs@non-responder_vs_control.csv",
             "non-responder vs control (Tregs)",
         ),
+        (
+            "de.Tregs@CD4.Tfh_vs_C.csv",
+            "CD4.Tfh vs C (Tregs)",
+        ),
+        ("de.exhausted.csv", "exhausted"),
     ],
 )
 def test_de_label_parses_prefix_and_identifiers(name, label):

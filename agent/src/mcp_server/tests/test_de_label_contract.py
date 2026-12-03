@@ -59,11 +59,30 @@ def test_a_prefixed_contrast_keeps_both_sides_and_names_the_celltype(
     assert label.startswith("responder vs control")
 
 
-def test_a_prefixed_marker_run_is_not_labelled_latest_run(tmp_path):
+def test_a_prefixed_marker_run_is_labelled_by_its_prefix(tmp_path):
     # de.<prefix>.csv is one celltype's markers, not the shared latest copy.
     label = label_for(tmp_path, {"group_by": "celltype"}, "exhausted")
-    assert label != "latest run"
-    assert "exhausted" in label
+    assert label == "exhausted"
+
+
+def test_a_dotted_identifier_keeps_its_dot_without_a_prefix(tmp_path):
+    label = label_for(
+        tmp_path, {"group_by": "group", "ident_1": "CD4.Tfh", "ident_2": "C"}
+    )
+    assert label == "CD4.Tfh vs C"
+
+
+def test_a_dotted_identifier_keeps_its_dot_with_a_prefix(tmp_path):
+    label = label_for(
+        tmp_path,
+        {"group_by": "group", "ident_1": "CD4.Tfh", "ident_2": "C"},
+        "Tregs",
+    )
+    assert label == "CD4.Tfh vs C (Tregs)"
+
+
+def test_the_latest_copy_is_still_labelled_latest_run(tmp_path):
+    assert label_for(tmp_path, {"group_by": "celltype"}) == "latest run"
 
 
 def test_the_prefix_never_becomes_part_of_the_first_identifier(tmp_path):

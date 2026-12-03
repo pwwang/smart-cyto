@@ -49,7 +49,7 @@ recorded as `RunSeuratDEAnalysis` in `commands`.
   `{"features": ["PDCD1", "HAVCR2", "LAG3"]}` tests only those genes.
 
 - **prefix** (default: `""`) — Optional plain name inserted into the DE
-  output filename: `de.<prefix>.<ident_1>_vs_<ident_2>.csv`, or
+  output filename: `de.<prefix>@<ident_1>_vs_<ident_2>.csv`, or
   `de.<prefix>.csv` in marker mode. Use it when looping over groups (e.g.
   one contrast per celltype) so the runs cannot overwrite each other. It is
   sanitised like the identifiers; a path (`a/b`, `..`) is rejected.

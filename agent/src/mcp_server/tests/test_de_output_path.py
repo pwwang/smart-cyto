@@ -54,7 +54,7 @@ def test_prefix_names_a_contrast_run(tmp_path):
         tmp_path,
         {"group_by": "group", "ident_1": "C", "ident_2": "NC"},
         "exhausted",
-    ) == tmp_path / "differential-output" / "de.exhausted.C_vs_NC.csv"
+    ) == tmp_path / "differential-output" / "de.exhausted@C_vs_NC.csv"
 
 
 def test_prefix_is_sanitized_like_the_identifiers(tmp_path):
@@ -62,13 +62,13 @@ def test_prefix_is_sanitized_like_the_identifiers(tmp_path):
         tmp_path, {"ident_1": "C", "ident_2": "NC"}, "cell type?!"
     )
     assert path.parent == tmp_path / "differential-output"
-    assert path.name == "de.cell_type.C_vs_NC.csv"
+    assert path.name == "de.cell_type@C_vs_NC.csv"
 
 
 def test_prefix_dots_are_sanitized(tmp_path):
     assert _de_output_path(
         tmp_path, {"ident_1": "C", "ident_2": "NC"}, "CD8.GZMK"
-    ) == tmp_path / "differential-output" / "de.CD8_GZMK.C_vs_NC.csv"
+    ) == tmp_path / "differential-output" / "de.CD8_GZMK@C_vs_NC.csv"
 
 
 @pytest.mark.asyncio
@@ -149,9 +149,9 @@ async def test_a_celltype_loop_leaves_every_table_and_a_full_de_csv(
         # The caller's out_csv tells the fake R which file this run writes.
         code = args.get("code", "")
         for celltype, n in rows.items():
-            if f"de.{celltype}.responder_vs_control.csv" in code:
+            if f"de.{celltype}@responder_vs_control.csv" in code:
                 out = tmp_path / "differential-output" / (
-                    f"de.{celltype}.responder_vs_control.csv"
+                    f"de.{celltype}@responder_vs_control.csv"
                 )
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text("gene,avg_log2FC\n" + "".join(
@@ -176,14 +176,14 @@ async def test_a_celltype_loop_leaves_every_table_and_a_full_de_csv(
     de_dir = tmp_path / "differential-output"
     # Each celltype kept its own complete table.
     for celltype, n in rows.items():
-        path = de_dir / f"de.{celltype}.responder_vs_control.csv"
+        path = de_dir / f"de.{celltype}@responder_vs_control.csv"
         assert path.exists(), path
         assert len(path.read_text().splitlines()) - 1 == n, path
     # de.csv copies the LAST run in full — not a fragment, not a merge.
     last_celltype, last_n = list(rows.items())[-1]
     latest = (de_dir / "de.csv").read_text()
     assert len(latest.splitlines()) - 1 == last_n
-    assert latest == (de_dir / f"de.{last_celltype}.responder_vs_control.csv").read_text()
+    assert latest == (de_dir / f"de.{last_celltype}@responder_vs_control.csv").read_text()
 
 
 @pytest.mark.asyncio

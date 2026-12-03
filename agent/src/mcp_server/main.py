@@ -1211,11 +1211,12 @@ def _report_source(path: Path | str) -> str:
 def _report_de_label(name: str) -> str:
     """Human label for a DE result filename (the filename only, never the CSV).
 
-    The filename is ``de.<prefix>.<ident_1>_vs_<ident_2>.csv``; the prefix
-    names the celltype a per-celltype run looped over. Parse from the left:
-    the last ``_vs_`` separates the two identifiers, and the first ``.`` in
-    what precedes it separates the optional prefix from ``ident_1`` (a prefix
-    cannot contain a dot; an identifier may).
+    The filename is ``de.<prefix>@<ident_1>_vs_<ident_2>.csv`` (or, in
+    marker mode, ``de.<prefix>.csv``); the prefix names the celltype a
+    per-celltype run looped over. The last ``_vs_`` separates the two
+    identifiers and ``@`` separates the optional prefix from ``ident_1``.
+    ``@`` cannot appear in a sanitised prefix or identifier, so an identifier
+    that keeps a dot stays whole (``CD4.Tfh``).
     """
     if name == "de.csv":
         return "latest run"
@@ -1223,10 +1224,11 @@ def _report_de_label(name: str) -> str:
         stem = name[len("de."):-len(".csv")]
         head, sep, ident_2 = stem.rpartition("_vs_")
         if sep:
-            prefix, dot, ident_1 = head.partition(".")
-            if dot:
+            prefix, at, ident_1 = head.partition("@")
+            if at:
                 return f"{ident_1} vs {ident_2} ({prefix})"
             return f"{head} vs {ident_2}"
+        return stem
     return Path(name).stem
 
 
