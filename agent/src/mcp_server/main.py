@@ -19,7 +19,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import artifacts, http, literature, stage_summaries
+from src.mcp_server import artifacts, http, identity, literature, stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
@@ -48,6 +48,7 @@ mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
 # Session files live with the MCP server: their listing, preview and
 # /resource routes ship with it, and the agent app proxies here.
 artifacts.register(mcp)
+identity.register_admin_routes(mcp)
 literature.register(mcp)
 
 
@@ -1207,6 +1208,16 @@ def _report_source(path: Path | str) -> str:
     return f'<p class="src">Source: <code>{html_lib.escape(str(path))}</code></p>'
 
 
+def _report_de_label(name: str) -> str:
+    """Human label for a DE result filename (the filename only, never the CSV)."""
+    if name == "de.csv":
+        return "latest run"
+    match = re.fullmatch(r"de\.(.+)_vs_(.+)\.csv", name)
+    if match:
+        return f"{match.group(1)} vs {match.group(2)}"
+    return Path(name).stem
+
+
 _SUMMARY_ROW_CAP = 20
 
 
@@ -1249,7 +1260,7 @@ async def build_report(
     Assembly only: it reads what the session already produced (the
     ``seurat_object.json`` sidecar and its ``commands`` timeline,
     ``samples.tsv``, ``cell_types.json``, ``cluster_markers.csv``,
-    ``differential-output/de.csv``, ``enrichment-output/*.csv``, the figures
+    ``differential-output/de*.csv``, ``enrichment-output/*.csv``, the figures
     in ``seurat_analysis-output/`` and its ``qc_report.html``) and writes
     ``seurat_analysis-output/report.html``. It does NOT run analysis, load a
     Seurat object or touch the R daemon.
@@ -1415,17 +1426,23 @@ async def build_report(
         missing.append("cluster_markers.csv")
 
     # -- Differential expression and enrichment: top rows only --------------
-    de_path = wdir / "differential-output" / "de.csv"
-    if de_path.exists():
-        try:
-            rows = sorted(_report_rows(de_path), key=_report_sort_key)[:10]
-            headers = list(rows[0].keys()) if rows else []
-            body.append("<h2>Differential expression</h2>")
-            body.append(_report_table(headers, rows))
-            body.append(_report_source(de_path))
-            sections.append("differential")
-        except Exception as e:
-            problems.append(f"differential-output/de.csv unreadable: {e}")
+    de_files = sorted((wdir / "differential-output").glob("de*.csv"))
+    if de_files:
+        body.append("<h2>Differential expression</h2>")
+        for path in de_files:
+            try:
+                rows = sorted(_report_rows(path), key=_report_sort_key)[:10]
+                headers = list(rows[0].keys()) if rows else []
+                if len(de_files) > 1:
+                    body.append(
+                        f"<h3>{html_lib.escape(_report_de_label(path.name))} "
+                        f"({html_lib.escape(path.name)})</h3>"
+                    )
+                body.append(_report_table(headers, rows))
+                body.append(_report_source(path))
+            except Exception as e:
+                problems.append(f"differential-output/{path.name} unreadable: {e}")
+        sections.append("differential")
     else:
         missing.append("differential-output/de.csv")
 

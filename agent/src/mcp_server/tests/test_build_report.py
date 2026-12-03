@@ -289,6 +289,43 @@ async def test_no_literature_artifacts_no_literature_sections(session_id):
 
 
 @pytest.mark.asyncio
+async def test_report_labels_each_differential_contrast(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    de_dir = root / "differential-output"
+    (de_dir / "de.CT_vs_C.csv").write_text(DE)
+    (de_dir / "de.NC_vs_C.csv").write_text(DE)
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    _, rest = html.split("<h2>Differential expression</h2>", 1)
+    section = rest.split("<h2>", 1)[0]
+    for label in ("CT vs C", "NC vs C", "latest run"):
+        assert label in section
+    for name in ("de.CT_vs_C.csv", "de.NC_vs_C.csv", "de.csv"):
+        assert name in section
+    assert section.count("<table>") == 3
+
+
+@pytest.mark.asyncio
+async def test_report_single_differential_file_keeps_plain_heading(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    _, rest = html.split("<h2>Differential expression</h2>", 1)
+    section = rest.split("<h2>", 1)[0]
+    assert "<h3>" not in section
+    assert "latest run" not in section
+    assert section.count("<table>") == 1
+
+
+@pytest.mark.asyncio
 async def test_missing_artifacts_are_reported_not_fatal(session_id):
     root = await workdir(session_id)
     seed_session(root, full=False)
