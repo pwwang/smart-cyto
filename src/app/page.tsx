@@ -8,6 +8,8 @@ import { ArtifactPanel } from "@/components/artifact-panel";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
+import { useProposePlan } from "@/hooks/use-propose-plan";
+import { useAgentMode } from "@/hooks/use-agent-mode";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
@@ -95,6 +97,7 @@ export default function HomePage() {
   useGenerativeUIExamples();
   useSuggestions();
   useAskUserQuestion();
+  useProposePlan();
 
   const {
     currentSessionId,
@@ -105,14 +108,20 @@ export default function HomePage() {
 
   // Get the agent for the current thread so we can restore message history
   // from the LangGraph checkpointer when switching sessions.
-  // useAgent shares clones via a global cache, so this is the same agent
-  // instance that CopilotChat uses internally.
+  //
+  // CopilotKit 1.71 narrowed useAgent's contract: a bare `threadId` is no
+  // longer accepted. Thread-scoping now means `agentId` + `runtimeAgentId` +
+  // `threadId`, which registers a PRIVATE agent instance — not the one the
+  // chat renders from, so setMessages() below would write somewhere the UI
+  // never reads. We therefore bind to the shared registry instance, whose
+  // thread comes from CopilotChat's own threadId prop.
   // OnStateChanged subscription ensures agent.state triggers re-renders
   // so we can detect the first exchange for sidebar title refresh.
   const { agent } = useAgent({
-    threadId: currentSessionId ?? undefined,
     updates: [UseAgentUpdate.OnStateChanged],
   });
+
+  const { mode, setMode } = useAgentMode(agent);
 
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
@@ -261,7 +270,7 @@ export default function HomePage() {
             // attachment queue to custom layouts.
             input={{ disclaimer: () => null, className: "pb-6" }}
           >
-            {(props) => <ChatLayout {...props} />}
+            {(props) => <ChatLayout {...props} mode={mode} onModeChange={setMode} />}
           </CopilotChat>
         ) : !isLoading && !currentSessionId ? (
           <div className="flex items-center justify-center h-full text-stone-400 text-sm">

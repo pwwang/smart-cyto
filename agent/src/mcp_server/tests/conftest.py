@@ -1,13 +1,64 @@
 """Test fixtures for the MCP server R daemon tests."""
 
+import json
 import re
 import shutil
 import subprocess
 import uuid
+from pathlib import Path
 
 import pytest
 
 from src.config import MCP_WORKDIR
+from src.mcp_server.utils import call_rfunction, workdir
+
+PERSIST_R = Path(__file__).parent.parent / "seurat" / "seurat_persist.R"
+
+# A two-group toy object: block A is marked by g1-g5, block B by g21-g25.
+TOY_OBJECT_R = """
+set.seed(1)
+counts <- matrix(
+  rpois(30 * 40, 1), nrow = 30, ncol = 40,
+  dimnames = list(paste0('g', 1:30), paste0('c', 1:40))
+)
+grp <- rep(c('A', 'B'), each = 20)
+for (k in c('A', 'B')) {
+  cells <- which(grp == k)
+  genes <- if (k == 'A') 1:5 else 21:25
+  counts[genes, cells] <- counts[genes, cells] + 30
+}
+seurat_obj <- Seurat::CreateSeuratObject(counts)
+seurat_obj <- Seurat::NormalizeData(seurat_obj, verbose = FALSE)
+seurat_obj <- Seurat::FindVariableFeatures(seurat_obj, verbose = FALSE)
+seurat_obj$group <- factor(grp)
+"""
+
+
+async def seed_toy_object(session_id, extra_r: str = "") -> Path:
+    """Persist the toy object (plus ``extra_r``) through the real save path —
+    ``smartcyto_save_seurat``, which writes the sidecar — and return qs2 path."""
+    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    setup = (
+        f"library(Seurat)\n"
+        f"source('{PERSIST_R}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"{TOY_OBJECT_R}"
+        f"{extra_r}"
+        f"smartcyto_save_seurat('{qs2_file}', stage = 'prepared')\n"
+    )
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": ""},
+        tag="seurat_analysis",
+        setup=setup,
+        force_setup=True,
+        session_id=session_id,
+    )
+    return qs2_file
+
+
+def read_sidecar(qs2_file: Path) -> dict:
+    return json.loads(qs2_file.with_suffix(".json").read_text())
 
 
 @pytest.fixture(scope="session", autouse=True)

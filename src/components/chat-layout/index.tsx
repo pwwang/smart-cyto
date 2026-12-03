@@ -2,12 +2,16 @@
 
 import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
 import { StickyRequests } from "@/components/sticky-requests";
+import { ModeSelector } from "@/components/mode-selector";
+import type { AgentMode } from "@/lib/agent-mode";
 
 interface ChatLayoutProps {
   messageView: ReactElement;
   input: ReactElement;
   suggestionView: ReactElement | null;
   messages?: Array<{ id: string; role: string }>;
+  mode: AgentMode;
+  onModeChange: (mode: AgentMode) => void;
 }
 
 /**
@@ -55,6 +59,8 @@ export function ChatLayout({
   messageView,
   input,
   suggestionView,
+  mode,
+  onModeChange,
 }: ChatLayoutProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -114,8 +120,17 @@ export function ChatLayout({
       {/* Suggestions — close above the input, always visible */}
       <div className="shrink-0 max-w-3xl mx-auto">{suggestionView}</div>
 
-      {/* Input — pinned to bottom */}
-      <div className="shrink-0">{input}</div>
+      {/* Input — pinned to bottom. The mode selector is the marker class's
+          absolutely positioned child so it can sit *inside* the composer card
+          (CopilotKit's element) — see `.composer-with-mode` in globals.css. */}
+      <div className="shrink-0">
+        <div className="mx-auto w-full max-w-3xl">
+          <div className="composer-with-mode relative">
+            {input}
+            <ModeSelector mode={mode} onChange={onModeChange} />
+          </div>
+        </div>
+      </div>
 
       {reportUrl && (
         <ReportViewer url={reportUrl} onClose={() => setReportUrl(null)} />

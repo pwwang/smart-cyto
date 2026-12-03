@@ -23,9 +23,14 @@ from src.mcp_server.utils import call_rfunction, workdir
 PERSIST_R = Path(__file__).parent.parent / "seurat" / "seurat_persist.R"
 CATALOGS = ("seurat", "scplotter")
 
-# SeuratPrep documents exactly the four knobs of the prep pipeline — the only
-# doc with fewer than five arguments. Everything else in both catalogs has 5+.
-FEW_ARG_DOCS = {("seurat", "SeuratPrep")}
+# The two docs for our own pipeline steps list only their own knobs — the
+# prep is one-shot (PCA) and the clustering is a separate call. Everything
+# else in both catalogs has 5+.
+FEW_ARG_DOCS = {
+    ("seurat", "SeuratPrep"): 2,
+    ("seurat", "SeuratCluster"): 4,
+    ("seurat", "PerformSeuratQC"): 3,
+}
 
 # What each doc must document, spot-checked against the R signatures.
 MUST_HAVE = [
@@ -33,7 +38,8 @@ MUST_HAVE = [
     ("seurat", "RunUMAP", {"dims", "reduction"}),
     ("seurat", "FindAllMarkers", {"only.pos", "min.pct", "logfc.threshold"}),
     ("seurat", "AddModuleScore", {"features"}),
-    ("seurat", "SeuratPrep", {"npcs", "resolutions", "run_umap", "seed"}),
+    ("seurat", "SeuratPrep", {"npcs", "seed"}),
+    ("seurat", "SeuratCluster", {"npcs", "resolutions", "run_umap", "seed"}),
 ]
 
 
@@ -87,7 +93,7 @@ def test_every_catalog_function_documents_arguments():
         for name in sorted(_catalog_functions(catalog)):
             args = documented_args(catalog, name)
             assert args, f"{catalog}/{name}: no arguments parsed"
-            minimum = 4 if (catalog, name) in FEW_ARG_DOCS else 5
+            minimum = FEW_ARG_DOCS.get((catalog, name), 5)
             if len(args) < minimum:
                 thin.append(f"{catalog}/{name}={len(args)}")
     assert thin == [], f"docs the parser under-read: {thin}"
@@ -149,6 +155,20 @@ def test_near_miss_is_an_error_naming_the_documented_spelling():
     assert result["warnings"] == []
     assert len(result["errors"]) == 1
     assert "'npcs'" in result["errors"][0]
+
+
+def test_prep_no_longer_documents_the_clustering_arguments():
+    """`resolutions` / `run_umap` moved to the clustering step's doc.
+
+    The prep's own doc does not list them, so they are a warning, not an
+    error — and R rejects the call anyway (the function has no `...`).
+    """
+    assert check_params(
+        "seurat", "SeuratPrep", {"resolutions": [0.5], "run_umap": False}
+    )["warnings"] != []
+    assert check_params(
+        "seurat", "SeuratCluster", {"resolutions": [0.5], "run_umap": False}
+    ) == {"errors": [], "warnings": []}
 
 
 def test_undocumented_argument_warns_with_the_documented_list():
@@ -223,8 +243,8 @@ async def test_scplotter_typo_is_rejected_without_reaching_the_daemon(
 async def test_seurat_typo_is_rejected_without_reaching_the_daemon(
     session_id, spy_daemon
 ):
-    """A near-miss on SeuratPrep's `resolutions` is caught before R sees it."""
-    result = await seurat_prep.run_seurat_prep(
+    """A near-miss on SeuratCluster's `resolutions` is caught before R sees it."""
+    result = await seurat_prep.run_seurat_clustering(
         session_id=session_id, params=json.dumps({"resolution": 0.5})
     )
 

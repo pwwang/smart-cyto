@@ -55,3 +55,6 @@ next-env.d.ts
 .codegraph/
 workdir/
 .gstack/
+agent/diagnostics/
+/.hermes/
+docs/funding/

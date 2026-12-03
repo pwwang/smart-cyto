@@ -1,9 +1,10 @@
-"""MCP tools for the discover_dataset_agent"""
+"""MCP tools for the sampletable_agent's discovery step"""
 
 from __future__ import annotations
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import http
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
@@ -18,7 +19,7 @@ PREVIEW_ROWS = 10
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 mcp = FastMCP(
-    "SmartCyto Tools for the discover_dataset_agent",
+    "SmartCyto Tools for dataset discovery",
     mount_path="/discover_dataset",
 )
 
@@ -205,4 +206,4 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)

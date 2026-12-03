@@ -146,6 +146,10 @@ export async function GET(req: NextRequest) {
 
       let sessions: Array<Record<string, unknown>> = [];
       const seenThreadIds = new Set<string>();
+      // Every thread the platform knows about, whether or not it survives the
+      // filters below. A session row missing from this set has no thread left
+      // — its transcript cannot be loaded, only its artifacts shown.
+      const threadIds = new Set<string>();
 
       if (sqliteRes.ok) {
         const sqliteSessions = await sqliteRes.json();
@@ -161,7 +165,9 @@ export async function GET(req: NextRequest) {
         const platformRes = await proxyToAgent("/threads/search", {
           method: "POST",
           body: JSON.stringify({
-            limit: Math.max(limit, 50),
+            // Wide enough that an old thread falls inside the first page —
+            // past it, a live thread would be misread as dangling.
+            limit: Math.max(limit, 200),
             offset: 0,
             sort_by: "updated_at",
             sort_order: "desc",
@@ -169,6 +175,11 @@ export async function GET(req: NextRequest) {
         });
         if (platformRes.ok) {
           const threads = await platformRes.json();
+          // Collected before any filtering: existence is a property of the
+          // thread, not of whether it belongs in this listing.
+          for (const t of Array.isArray(threads) ? threads : []) {
+            if (t.thread_id) threadIds.add(t.thread_id as string);
+          }
           const platformThreads = (Array.isArray(threads) ? threads : []).filter(
             (t: Record<string, unknown>) => {
               const metadata = (t.metadata as Record<string, unknown>) || {};
@@ -226,6 +237,18 @@ export async function GET(req: NextRequest) {
         }
       } catch {
         // Platform fallback failed — that's OK, SQLite sessions are primary
+      }
+
+      // Label rows only when the platform actually answered. With `threadIds`
+      // empty because the call failed, every row would be marked dangling and
+      // the sidebar would hide sessions it merely could not verify; leaving
+      // them unlabelled keeps the old timestamp rule in charge instead.
+      if (threadIds.size > 0) {
+        // Rows from the platform fallback are in the set by construction, so
+        // this one pass labels both sources.
+        for (const s of sessions) {
+          s.thread_exists = threadIds.has(s.thread_id as string);
+        }
       }
 
       // Sort by updated_at desc and apply limit/offset

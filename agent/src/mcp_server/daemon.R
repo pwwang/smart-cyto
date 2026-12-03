@@ -255,7 +255,7 @@ while (TRUE) {
                         parts <- strsplit(fn_name, "[:]{2,3}")[[1]]
                         get(parts[[2]], envir = asNamespace(parts[[1]]), mode = "function")
                     } else {
-                        get(fn_name, mode = "function")
+                        get(fn_name, envir = .GlobalEnv, mode = "function")
                     }
                 },
                 error = function(e) {
@@ -317,7 +317,10 @@ while (TRUE) {
                     "null"
                 } else {
                     tryCatch(
-                        jsonlite::toJSON(result, auto_unbox = TRUE, null = "null"),
+                        jsonlite::toJSON(
+                            result, auto_unbox = TRUE, null = "null",
+                            dataframe = "rows"
+                        ),
                         error = function(e) NULL
                     )
                 }

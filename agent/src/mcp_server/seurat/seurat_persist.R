@@ -29,6 +29,10 @@ smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
         n_cells = ncol(seurat_obj),
         n_features = nrow(seurat_obj),
         reductions = as.list(names(seurat_obj@reductions)),
+        # The stage history — authoritative (DESIGN.md, "Status-first
+        # planning"). Every object-returning biopipen stage writes its name
+        # here, so this is what tells a QC'd object from a clustered one.
+        commands = smartcyto_commands(),
         has_clusters = length(cluster_cols) > 0L,
         has_celltype = has_celltype,
         n_celltypes = if (has_celltype) {
@@ -136,6 +140,71 @@ smartcyto_missing_features <- function(requested) {
     setdiff(requested, rownames(seurat_obj)),
     error = function(e) character(0)
   )
+}
+
+# Merge the per-sample objects LoadSeuratSamples returns into one object.
+# LoadSeuratAndPerformQC does this inline for each sample and merge; this is
+# that merge without the QC. Samples are added one at a time and released as
+# they merge, so the peak stays near two copies of the data.
+smartcyto_merge_samples <- function(object_list) {
+  if (length(object_list) == 0L) {
+    stop("No samples were loaded.")
+  }
+  obj <- object_list[[1]]
+  for (sam in names(object_list)[-1]) {
+    obj <- merge(obj, object_list[[sam]])
+    object_list[[sam]] <- NULL
+    invisible(gc())
+  }
+  obj
+}
+
+# Load the named sample into .GlobalEnv as `seurat_obj` (merging the samples
+# if there are several) and save it — the load stage, without QC. QC is
+# smartcyto_run_qc (stage_tools.R), run on the merged object.
+# Returns FALSE when no sample produced data, so the tool can report why.
+smartcyto_load_seurat <- function(meta, qs2_file, samples, ...) {
+  object_list <- biopipen.utils::LoadSeuratSamples(
+    meta, samples = samples, ...
+  )
+  if (length(object_list) == 0L) {
+    return(list(loaded = FALSE, n_cells = 0L, n_features = 0L))
+  }
+  n_samples <- length(object_list)
+  object <- smartcyto_merge_samples(object_list)
+  # LoadSeuratSamples records no command of its own. DESIGN.md's stage table
+  # makes `LoadSeuratSamples` the prerequisite for QC, and a synthesized
+  # answer disappears as soon as the next stage writes a command — so the
+  # load wrapper records it for real. Every later save carries it forward.
+  object <- biopipen.utils::AddSeuratCommand(
+    object, "LoadSeuratSamples", params = list(impl = "smartcyto_load_seurat")
+  )
+  assign("seurat_obj", object, envir = .GlobalEnv)
+  smartcyto_save_seurat(qs2_file, stage = "loaded")
+
+  list(
+    loaded = TRUE,
+    n_samples = n_samples,
+    n_cells = ncol(object),
+    n_features = nrow(object)
+  )
+}
+
+# The stage history of the in-memory object: as.list(names(seurat_obj@commands)).
+# list() — not character(0) — when nothing is loaded, which serializes to the
+# [] a JSON consumer expects. smartcyto_load_seurat records LoadSeuratSamples
+# itself; this fallback only covers objects loaded before that marker existed,
+# where reporting "no stages done" over an object that exists would be worse
+# than naming the stage that must have run.
+smartcyto_commands <- function() {
+  if (!exists("seurat_obj", envir = .GlobalEnv)) {
+    return(list())
+  }
+  commands <- names(seurat_obj@commands)
+  if (length(commands) == 0L) {
+    return(list("LoadSeuratSamples"))
+  }
+  as.list(commands)
 }
 
 # Reload the common qs2 file into .GlobalEnv, but ONLY when it is newer

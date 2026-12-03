@@ -1,29 +1,41 @@
 """
-MCP server for the seurat_prep_agent async subagent.
+MCP server for the Seurat preparation, clustering and annotation subagents.
 
-Provides four tools:
-- ``get_seurat_prep_args`` — run_seurat_prep parameter documentation
-- ``run_seurat_prep`` — unsupervised clustering (NormalizeData → … →
-  FindClusters → RunUMAP) on the session's Seurat object
+Provides five tools:
+- ``get_seurat_prep_args`` — run_seurat_prep / run_seurat_clustering parameter
+  documentation
+- ``run_seurat_prep`` — object preparation (NormalizeData →
+  FindVariableFeatures → ScaleData → RunPCA) on the session's Seurat object
+- ``run_seurat_clustering`` — clustering (FindNeighbors → FindClusters, one
+  pass per resolution → RunUMAP) on the prepared object
 - ``get_cluster_markers`` — each cluster's positive markers, plus a
   ready-to-answer prompt for the calling agent's own LLM
 - ``set_cell_types`` — write the agent's cluster → cell-type mapping into the
   object as a ``celltype`` metadata column
 
+Preparation and clustering are separate tools because clustering is iterative
+— a resolution sweep re-runs it on the already-PCAd object — while
+normalize/scale/PCA are one-shot.
+
 The tools live on their own server so the main agent physically cannot call
-them directly — it must delegate clustering to the seurat_prep_agent async
-subagent. The prep runs on the shared ``seurat_analysis`` R daemon and
-overwrites the session's ``seurat_object.qs2`` when done, so every agent's
-R session reloads the clustered object on its next call.
+them directly — it must delegate to the async subagents that own them
+(preprocessing_agent, clustering_agent, celltype_annotation, differential_agent). Both prep and
+clustering run on the shared ``seurat_analysis`` R daemon and overwrite the
+session's ``seurat_object.qs2`` when done, so every agent's R session reloads
+the latest object on its next call.
 """
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import http
 
+from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import call_rfunction, workdir
 
@@ -73,26 +85,33 @@ def build_celltype_prompt(tissue: str, clusters: list[dict]) -> str:
     )
 
 mcp = FastMCP(
-    "SmartCyto Tools for the seurat_prep_agent",
+    "SmartCyto Tools for Seurat prep",
     mount_path="/seurat_prep",
 )
 
 
 @mcp.tool()
 def get_seurat_prep_args() -> str:
-    """Get the documentation for the Seurat prep (unsupervised clustering) arguments.
+    """Get the documentation for the Seurat prep and clustering arguments.
 
-    Always call this BEFORE ``run_seurat_prep`` to discover what clustering
-    parameters are available.
+    Covers both stages this server documents: ``run_seurat_prep``
+    (NormalizeData → FindVariableFeatures → ScaleData → RunPCA) and
+    ``run_seurat_clustering`` (FindNeighbors → FindClusters → RunUMAP).
+
+    Always call this BEFORE either tool to discover what parameters are
+    available.
 
     Returns:
         Full documentation of all arguments accepted by
-        ``smartcyto_seurat_prep()``.
+        ``smartcyto_seurat_prep()`` and ``smartcyto_seurat_cluster()``.
     """
-    docfile = Path(__file__).parent / "seurat" / "SeuratPrep.md"
-    if not docfile.exists():
-        return "Documentation for SeuratPrep not found."
-    return docfile.read_text()
+    docs = []
+    for name in ("SeuratPrep", "SeuratCluster"):
+        docfile = Path(__file__).parent / "seurat" / f"{name}.md"
+        if not docfile.exists():
+            return f"Documentation for {name} not found."
+        docs.append(docfile.read_text())
+    return "\n\n".join(docs)
 
 
 @mcp.tool()
@@ -100,18 +119,17 @@ async def run_seurat_prep(
     session_id: str = "",
     params: str = "{}",
 ) -> dict:
-    """Run unsupervised clustering on the session's Seurat object.
+    """Prepare the session's Seurat object for clustering.
 
-    Runs the standard clustering workflow (NormalizeData →
-    FindVariableFeatures → ScaleData → RunPCA → FindNeighbors →
-    FindClusters, one pass per resolution → RunUMAP) on the session's Seurat
-    object, then overwrites ``seurat_object.qs2`` with the clustered object so
-    every agent's R session reloads it automatically. The object carries the
-    ``umap`` reduction afterwards, ready for plotting.
+    Runs the one-shot preparation workflow (NormalizeData →
+    FindVariableFeatures → ScaleData → RunPCA) on the session's Seurat
+    object, then overwrites ``seurat_object.qs2`` with the prepared object so
+    every agent's R session reloads it automatically. The preparation stops at
+    PCA — clustering itself is ``run_seurat_clustering``.
 
     **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
     of available parameters. Requires a persisted Seurat object — delegate
-    the ``seurat_qc_agent`` (load_seurat) first if ``seurat_object.qs2``
+    the ``preprocessing_agent`` (load_seurat) first if ``seurat_object.qs2``
     does not exist yet.
 
     Args:
@@ -120,10 +138,11 @@ async def run_seurat_prep(
         params: JSON string of keyword arguments forwarded to
             ``smartcyto_seurat_prep()``. Use ``get_seurat_prep_args``
             to discover valid argument names and their meanings.
-            Common example: ``{"resolutions": [0.5, 1]}``
+            Common example: ``{"npcs": 30}``
 
     Returns:
-        Dict with status and content keys.
+        Dict with status and content keys. ``content`` carries ``npcs`` and
+        the object's ``reductions``.
     """
     if not session_id:
         return {
@@ -146,10 +165,10 @@ async def run_seurat_prep(
             "content": "`params` must be a JSON object (dictionary).",
         }
 
-    # `smartcyto_seurat_prep` takes `...`, so a misspelled argument would be
-    # accepted and ignored (a `resolution` instead of `resolutions` would
-    # silently cluster at the default). Check the keys against its doc before
-    # the injections below, which are the tool's own.
+    # Check the keys against the function's own doc before the injections
+    # below, which are the tool's own: a near-miss names the documented
+    # spelling, and an argument that belongs to the clustering stage
+    # (`resolutions`, `run_umap`) is reported rather than silently dropped.
     rejection, guard_warnings = check_or_reject("seurat", "SeuratPrep", r_args)
     if rejection:
         return rejection
@@ -162,7 +181,7 @@ async def run_seurat_prep(
             "status": "error",
             "content": (
                 f"No seurat_object.qs2 found for session '{session_id}'. "
-                "Run the seurat_qc_agent (load_seurat) first — prep builds "
+                "Run the preprocessing_agent (load_seurat) first — prep builds "
                 "on the QC'd, persisted Seurat object. If load_seurat "
                 "already ran successfully, its qs2 save failed (check the "
                 "loading task's note and `persisted` field) — re-run "
@@ -174,12 +193,12 @@ async def run_seurat_prep(
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
 
     # The persisted Seurat object is the primary input; qs2_file tells the
-    # function where to write the clustered object.
+    # function where to write the prepared object.
     r_args["object"] = "r:seurat_obj"
     r_args["qs2_file"] = str(qs2_file)
 
-    # Reload the persisted object before clustering (mtime-guarded), then
-    # run the prep. Same seurat_analysis daemon as load_seurat / analysis.
+    # Reload the persisted object before the prep (mtime-guarded). Same
+    # seurat_analysis daemon as load_seurat / analysis.
     setup = (
         f"source('{prep_r}')\n"
         f"source('{persist_r}')\n"
@@ -197,7 +216,7 @@ async def run_seurat_prep(
             setup=setup,
             force_setup=True,
             session_id=session_id,
-            _timeout=1800,  # 30 min — full clustering pipeline on large data
+            _timeout=1800,  # 30 min — normalize/scale/PCA on large data
         )
     except TimeoutError:
         return {
@@ -218,6 +237,142 @@ async def run_seurat_prep(
             "content": f"Unexpected error: {type(e).__name__}: {e}",
         }
 
+    await stage_summaries.record(session_id, "prep", result)
+    response = {
+        "status": "success",
+        "content": result,
+    }
+
+    # Undocumented arguments went to R as-is and may have been ignored —
+    # report which, without failing a run that did happen.
+    if guard_warnings:
+        response["warnings"] = guard_warnings
+
+    return response
+
+
+@mcp.tool()
+async def run_seurat_clustering(
+    session_id: str = "",
+    params: str = "{}",
+) -> dict:
+    """Run unsupervised clustering on the session's prepared Seurat object.
+
+    Runs FindNeighbors → FindClusters (one pass per resolution) → RunUMAP on
+    the session's Seurat object, then overwrites ``seurat_object.qs2`` with
+    the clustered object so every agent's R session reloads it automatically.
+    The object carries the ``umap`` reduction afterwards, ready for plotting.
+
+    The clustering is **re-runnable**: it uses the ``pca`` reduction the
+    preparation already computed, so calling it again at new resolutions
+    re-runs neither normalize/scale nor PCA.
+
+    **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
+    of available parameters. Requires a *prepared* persisted Seurat object —
+    delegate the ``preprocessing_agent`` (load_seurat, then
+    run_seurat_prep) first if ``seurat_object.qs2`` does not exist yet.
+
+    Args:
+        session_id: Session ID provided in your task description.
+            Required to locate the session's working directory.
+        params: JSON string of keyword arguments forwarded to
+            ``smartcyto_seurat_cluster()``. Use ``get_seurat_prep_args``
+            to discover valid argument names and their meanings.
+            Common example: ``{"resolutions": [0.5, 1]}``
+
+    Returns:
+        Dict with status and content keys. ``content`` carries one entry per
+        resolution: ``n_clusters`` and ``cells_per_cluster``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    # Parse params JSON
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+
+    # Same guard as the prep: a near-miss on `resolutions` is rejected with
+    # the documented spelling, before the injections below.
+    rejection, guard_warnings = check_or_reject("seurat", "SeuratCluster", r_args)
+    if rejection:
+        return rejection
+
+    # Clustering builds on the persisted (prepared) Seurat object
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return {
+            "status": "error",
+            "content": (
+                f"No seurat_object.qs2 found for session '{session_id}'. "
+                "Run the preprocessing_agent (load_seurat, then "
+                "run_seurat_prep) first — clustering "
+                "builds on the prepared, persisted Seurat object."
+            ),
+        }
+
+    prep_r = Path(__file__).parent / "seurat" / "prep.R"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+
+    # The persisted Seurat object is the primary input; qs2_file tells the
+    # function where to write the clustered object.
+    r_args["object"] = "r:seurat_obj"
+    r_args["qs2_file"] = str(qs2_file)
+
+    # Reload the persisted object before clustering (mtime-guarded), then
+    # cluster it. Same seurat_analysis daemon as load_seurat / analysis.
+    setup = (
+        f"source('{prep_r}')\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_seurat_cluster",
+            args=r_args,
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,  # 30 min — FindClusters + UMAP on large data
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": (
+                "Seurat clustering timed out (30 minute limit). "
+                "The dataset may be too large — a resolution sweep over many "
+                "resolutions is the usual cause; retry with fewer resolutions."
+            ),
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error running Seurat clustering: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    await stage_summaries.record(session_id, "clustering", result)
     response = {
         "status": "success",
         "content": result,
@@ -254,8 +409,9 @@ def _no_seurat_object(session_id: str, tool: str) -> dict:
         "content": (
             f"No seurat_object.qs2 found for session '{session_id}'. "
             f"{tool} needs a persisted Seurat object — delegate the "
-            "seurat_qc_agent (load_seurat) first, then run the clustering "
-            "step (run_seurat_prep) so the object has clusters to annotate."
+            "preprocessing_agent (load_seurat, run_seurat_prep) first, then "
+            "cluster it (run_seurat_clustering) so the object has clusters to "
+            "annotate."
         ),
     }
 
@@ -279,7 +435,8 @@ async def get_cluster_markers(
     other tool to "run" the prompt: answering it is your job.
 
     FindAllMarkers on a large object is slow — this call can take many
-    minutes. Requires a clustered object (run ``run_seurat_prep`` first).
+    minutes. Requires a clustered object (run ``run_seurat_clustering``
+    first).
 
     Args:
         session_id: Session ID provided in your task description.
@@ -546,6 +703,11 @@ async def set_cell_types(
     except OSError as e:
         summary["audit_error"] = f"could not write cell_types.json: {e}"
 
+    await stage_summaries.record(session_id, "annotation", {
+        "n_celltypes": len(set(celltypes)),
+        "tissue": tissue,
+    })
+
     return {
         "status": "success",
         "content": summary,
@@ -555,5 +717,414 @@ async def set_cell_types(
     }
 
 
+# -- differential expression and enrichment ---------------------------------
+
+
+def _r_str(text) -> str:
+    """A Python str as a single-quoted R string literal (JSON escaping is
+    valid R too: ``\\"``, ``\\n``, ``\\\\``)."""
+    return json.dumps(str(text))
+
+
+def _r_lit(value) -> str:
+    """An R literal for a JSON value: strings quoted, numbers/bools/NULL bare."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return json.dumps(str(value))
+
+
+def _analysis_setup(qs2_file: Path, code: str = "") -> str:
+    """R setup for the analysis tools: the helpers, then the call.
+
+    An R function call cannot hand over JSON keys that are not R names (``a
+    b``, ``x:ident``), so the arguments are evaluated in ``code`` and the
+    results are stored as ordinary variables of the same names — the
+    functions read them from there (or as their own arguments).
+    """
+    analysis_r = Path(__file__).parent / "seurat" / "analysis.R"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    return (
+        f"source('{analysis_r}')\n"
+        f"source('{persist_r}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+        f"{code}\n"
+    )
+
+
+def _stage_error(tool: str, e: Exception) -> dict:
+    if isinstance(e, TimeoutError):
+        return {
+            "status": "error",
+            "content": f"{tool} timed out (30 minute limit). The dataset may be too large.",
+        }
+    if isinstance(e, RuntimeError):
+        return {"status": "error", "content": f"R error running {tool}: {e}"}
+    return {
+        "status": "error",
+        "content": f"Unexpected error: {type(e).__name__}: {e}",
+    }
+
+
+_SEURAT_FUNCTIONS = Path(__file__).parent / "seurat" / "functions.json"
+
+
+@mcp.tool()
+def get_de_args() -> str:
+    """Get the documentation for the ``run_de`` arguments.
+
+    ``run_de`` is one tool, two modes of ``biopipen.utils::RunSeuratDEAnalysis``:
+
+    - **markers** (step 9): ``params = {"group_by": "celltype"}`` — every
+      group's markers against the rest, one gene set per group.
+    - **contrast** (step 11): ``params = {"group_by": "group", "ident_1":
+      "disease", "ident_2": "control"}`` — disease vs control.
+
+    The other arguments (``assay``, ``subset``, ``error``) and the ones
+    forwarded to ``Seurat::FindMarkers`` are documented by
+    ``get_seurat_function_args("FindMarkers")`` on the main server.
+
+    Returns:
+        The argument documentation for ``run_de``.
+    """
+    docfile = Path(__file__).parent / "seurat" / "RunSeuratDEAnalysis.md"
+    if not docfile.exists():
+        return "Documentation for RunSeuratDEAnalysis not found."
+    return docfile.read_text()
+
+
+@mcp.tool()
+def list_enrichment_gene_sets() -> list[str]:
+    """List the gene-set collections this server can use for ``run_enrichment``.
+
+    Each is a ``biopipen.utils`` function that returns a gene set on the
+    session's object. The result of the listed function (obtained with
+    ``call_seurat_function`` on the main server) is passed to
+    ``run_enrichment``'s ``dbs``. biopipen ships no gene sets of its own, so
+    a gene-set file (e.g. a `.gmt`: term TAB gene TAB gene ...) can be used
+    instead — see ``get_enrichment_args``.
+
+    Returns:
+        The function names available as gene-set sources.
+    """
+    if not _SEURAT_FUNCTIONS.exists():
+        return []
+    with _SEURAT_FUNCTIONS.open() as fh:
+        return sorted(
+            name for name in json.load(fh)
+            if "geneset" in name.lower() or "msig" in name.lower()
+        )
+
+
+@mcp.tool()
+def get_enrichment_args() -> str:
+    """Get the documentation for the ``run_enrichment`` arguments.
+
+    Wraps ``biopipen.utils::RunEnrichment`` (enrichit's ``EnrichIt``): a
+    hypergeometric/Fisher over-representation test of a gene list against
+    named gene sets.
+
+    Returns:
+        The argument documentation for ``run_enrichment``.
+    """
+    docfile = Path(__file__).parent / "seurat" / "RunEnrichment.md"
+    if not docfile.exists():
+        return "Documentation for RunEnrichment not found."
+    return docfile.read_text()
+
+
+def _de_output_path(wdir: Path, r_args: dict) -> Path:
+    """Per-contrast DE filename so runs cannot overwrite each other."""
+
+    def _safe(value) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("_") or "NA"
+
+    parts = [
+        _safe(x)
+        for x in (r_args.get("ident_1"), r_args.get("ident_2"))
+        if x not in (None, "")
+    ]
+    name = f"de.{'_vs_'.join(parts)}.csv" if parts else "de.csv"
+    return wdir / "differential-output" / name
+
+
+@mcp.tool()
+async def run_de(
+    session_id: str = "",
+    params: str = "{}",
+    geneset: str = "",
+) -> dict:
+    """Differential expression: markers per group, or a two-group contrast.
+
+    Runs ``biopipen.utils::RunSeuratDEAnalysis`` on the session's Seurat
+    object — marker mode (``group_by`` only), or contrast mode (``ident_1``
+    vs ``ident_2``). Each contrast keeps its own file:
+    ``differential-output/de.<ident_1>_vs_<ident_2>.csv`` (or
+    ``de.<ident>.csv`` when only one identifier is given), and
+    ``differential-output/de.csv`` is refreshed as the latest copy so
+    existing consumers keep working. Marker mode writes ``de.csv`` directly.
+    With ``geneset``, the table instead goes to
+    ``enrichment-input/<geneset>.csv``: the marker table of *that* group, the
+    gene list to enrich, one gene per row. The object is untouched on disk;
+    the run is appended to ``commands``.
+
+    **IMPORTANT:** Call ``get_de_args`` FIRST for the two modes.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        params: JSON string of the DE arguments — ``group_by`` (required),
+            ``ident_1`` / ``ident_2`` for contrast mode, and optionally
+            ``assay``, ``subset``, ``error``, or ``FindMarkers`` arguments
+            such as ``min.pct`` and ``logfc.threshold`` (the JSON key goes
+            in quotes: ``{"min.pct": 0.25}``). Values that are R code go as
+            strings, e.g. ``"subset": "group == 'disease'"``.
+        geneset: The group (e.g. a cell type) to write to
+            ``enrichment-input/<geneset>.csv`` instead of the DE output
+            path. Empty: the DE output path.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries ``groups``,
+        ``n_rows``, ``top_genes`` (up to 10 per group by adjusted p-value)
+        and ``output_path``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+    if not r_args.get("group_by"):
+        return {
+            "status": "error",
+            "content": (
+                "`group_by` (a metadata column, e.g. \"celltype\" or "
+                "\"seurat_clusters\") is required. See `get_de_args`."
+            ),
+        }
+
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "run_de")
+
+    if geneset:
+        parts = Path(geneset.replace("\\", "/"))
+        if parts.name in ("", ".", "..") or len(parts.parts) != 1:
+            return {
+                "status": "error",
+                "content": "`geneset` must be a plain name (it names a file).",
+            }
+        if "ident_1" in r_args:
+            return {
+                "status": "error",
+                "content": (
+                    "`geneset` is a marker-mode output (one group's markers); "
+                    "it cannot be combined with the contrast mode's `ident_1`."
+                ),
+            }
+        out_csv = wdir / "enrichment-input" / f"{parts.name}.csv"
+    else:
+        out_csv = _de_output_path(wdir, r_args)
+
+    # One argument per line: `.setup` runs the code verbatim, so no `;`.
+    call = ",\n    ".join(
+        [f"group_by = {_r_lit(r_args['group_by'])}", f"out_csv = {_r_lit(str(out_csv))}"]
+        + [f"{k} = {_r_lit(v)}" for k, v in r_args.items() if k != "group_by"]
+        + ([f"selection = {_r_str(geneset)}"] if geneset else [])
+    )
+    code = f"de_result <- smartcyto_de(\n  seurat_obj, {_r_str(qs2_file)},\n    {call}\n)\n"
+
+    try:
+        # `.setup` evaluates the code and returns NULL, so the summary the
+        # code stored is read back with a second, cheap call.
+        await call_rfunction(
+            rfunction=".setup",
+            args={"code": code},
+            tag="seurat_analysis",
+            setup=_analysis_setup(qs2_file),
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,
+        )
+        result = await call_rfunction(
+            rfunction="identity",
+            args={"x": "r:de_result"},
+            tag="seurat_analysis",
+            session_id=session_id,
+        )
+    except Exception as e:
+        return _stage_error("run_de", e)
+
+    if geneset:
+        return {
+            "status": "success",
+            "content": {**result, "geneset": geneset},
+            "object_modified": False,
+        }
+
+    # Existing consumers (build_report, insights context) read de.csv;
+    # keep it as the latest table while the contrast keeps its own copy.
+    if out_csv.name != "de.csv":
+        latest_csv = wdir / "differential-output" / "de.csv"
+        latest_csv.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(out_csv, latest_csv)
+
+    return {
+        "status": "success",
+        "content": {**result, "output_path": str(out_csv)},
+        "object_modified": False,
+    }
+
+
+@mcp.tool()
+async def run_enrichment(
+    session_id: str = "",
+    params: str = "{}",
+    geneset: str = "",
+    top_n: int = 0,
+) -> dict:
+    """Over-representation enrichment of a gene list against gene sets.
+
+    Runs ``biopipen.utils::RunEnrichment`` (enrichit's ``EnrichIt``): for
+    each gene set, which terms are over-represented among ``userlist``. The
+    table is written to ``enrichment-output/enrichment.csv``. The object is
+    untouched on disk; the run is appended to ``commands``.
+
+    **IMPORTANT:** Call ``get_enrichment_args`` FIRST. A gene list comes
+    from ``run_de`` (``geneset=<group>`` writes ``enrichment-input/<group>.csv``);
+    gene sets from a ``biopipen.utils`` gene-set function (see
+    ``list_enrichment_gene_sets``, called through ``call_seurat_function``
+    on the main server), or from a local gene-set file.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        params: JSON string of the enrichment arguments:
+            - ``userlist`` (required) — the genes to test: a JSON array, or
+              ``"from:<geneset>"`` for ``enrichment-input/<geneset>.csv``
+              from ``run_de``, or ``"file:<path>"`` for a one-gene-per-line
+              file.
+            - ``dbs`` (required) — the gene sets: a JSON object of term ->
+              genes (a list of such objects = several collections), or
+              ``"file:<path>"`` for a ``.gmt``.
+            - ``style`` (``"enrichr"`` default, or ``"clusterProfiler"``),
+              ``method``, ``padjust_method``, ``background``.
+        geneset: Short name of the analysis (default ``enrichment``); names
+            ``enrichment-output/<geneset>.csv``.
+        top_n: Number of leading genes of ``userlist`` to test — useful
+            after a full marker table, e.g. the top 200. 0: all genes.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries
+        ``n_results``, ``databases``, ``top`` (up to 10 rows) and
+        ``output_path``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    try:
+        r_args = json.loads(params)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": f"`params` must be valid JSON. {e}\nReceived: {params[:200]}",
+        }
+    if not isinstance(r_args, dict):
+        return {
+            "status": "error",
+            "content": "`params` must be a JSON object (dictionary).",
+        }
+    for key in ("userlist", "dbs"):
+        if not r_args.get(key):
+            return {
+                "status": "error",
+                "content": f"`{key}` is required. See `get_enrichment_args`.",
+            }
+    name = geneset or "enrichment"
+    if Path(name.replace("\\", "/")).parts != (name,) or name in (".", ".."):
+        return {
+            "status": "error",
+            "content": "`geneset` must be a plain name (it names a file).",
+        }
+
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "run_enrichment")
+
+    def _r_value(key: str) -> str:
+        """R code producing the argument: a JSON value, or a file (from:
+        = the gene column of a run_de output; file: = one gene per line).
+
+        JSON is not R syntax (``{`` does not start an object), so the JSON
+        text is decoded by jsonlite: a JSON array becomes a character
+        vector (``userlist``) and an object of term -> genes a named list
+        (``dbs``).
+        """
+        value = r_args[key]
+        if isinstance(value, str) and value.startswith("from:"):
+            path = wdir / "enrichment-input" / f"{value[len('from:'):]}.csv"
+            return f"read.csv({_r_str(path)})$gene"
+        if isinstance(value, str) and value.startswith("file:"):
+            return f"readLines({_r_str(value[len('file:'):])})"
+        top = f", top_n = {int(top_n)}" if key == "userlist" and top_n else ""
+        return (
+            f"jsonlite::fromJSON({_r_str(json.dumps(value))}, "
+            f"simplifyVector = TRUE{top})"
+        )
+
+    out_csv = wdir / "enrichment-output" / f"{name}.csv"
+    call = ",\n    ".join(
+        [f"out_csv = {_r_str(out_csv)}"]
+        + [f"{k} = {_r_value(k)}" for k in ("userlist", "dbs")]
+        + [f"{k} = {_r_lit(v)}" for k, v in r_args.items() if k not in ("userlist", "dbs")]
+    )
+    code = (
+        f"enrichment_result <- smartcyto_enrichment(\n"
+        f"  seurat_obj, {_r_str(qs2_file)},\n    {call}\n)\n"
+    )
+
+    try:
+        await call_rfunction(
+            rfunction=".setup",
+            args={"code": code},
+            tag="seurat_analysis",
+            setup=_analysis_setup(qs2_file),
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,
+        )
+        result = await call_rfunction(
+            rfunction="identity",
+            args={"x": "r:enrichment_result"},
+            tag="seurat_analysis",
+            session_id=session_id,
+        )
+    except Exception as e:
+        return _stage_error("run_enrichment", e)
+
+    return {
+        "status": "success",
+        "content": result,
+        "object_modified": False,
+    }
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)

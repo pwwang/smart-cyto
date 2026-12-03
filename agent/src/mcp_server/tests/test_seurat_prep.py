@@ -1,7 +1,9 @@
-"""Tests for the prep pipeline's embedding step.
+"""Tests for the prep / clustering split.
 
-``run_seurat_prep`` must leave the object ready for exploration, so the UMAP
-is part of preparation — plotting tools default to ``reduction = "umap"``.
+Preparation is one-shot and stops at PCA (``run_seurat_prep``); clustering is
+a separate, re-runnable call (``run_seurat_clustering``) and it is the stage
+that adds the UMAP embedding — plotting tools default to ``reduction =
+"umap"``, so an object without one is not ready to explore.
 Needs R + Seurat, like the rest of the R-backed suite.
 """
 
@@ -12,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from src.mcp_server.seurat_prep import run_seurat_prep
+from src.mcp_server.seurat_prep import run_seurat_clustering, run_seurat_prep
 from src.mcp_server.utils import call_rfunction, workdir
 
 # Applied per-test rather than via pytestmark: the early-return tests are
@@ -97,6 +99,10 @@ async def _probe_persisted(session_id, qs2_file: Path, code: str):
     )
 
 
+def _sidecar(qs2_file: Path) -> dict:
+    return json.loads(qs2_file.with_suffix(".json").read_text())
+
+
 # ---------------------------------------------------------------------------
 # Argument handling (pure Python — fails before any daemon call)
 # ---------------------------------------------------------------------------
@@ -105,6 +111,7 @@ async def _probe_persisted(session_id, qs2_file: Path, code: str):
 @asyncio_test
 async def test_session_id_is_required():
     assert (await run_seurat_prep())["status"] == "error"
+    assert (await run_seurat_clustering())["status"] == "error"
 
 
 @asyncio_test
@@ -116,67 +123,83 @@ async def test_prep_errors_without_a_persisted_object(session_id):
 
 
 @asyncio_test
-async def test_prep_rejects_bad_params(session_id):
-    result = await run_seurat_prep(session_id=session_id, params="{not json")
+async def test_clustering_errors_without_a_persisted_object(session_id):
+    """Clustering names the whole chain it depends on: load, then prep."""
+    result = await run_seurat_clustering(session_id=session_id)
     assert result["status"] == "error"
-    assert "must be valid JSON" in result["content"]
+    assert "No seurat_object.qs2" in result["content"]
+    assert "run_seurat_prep" in result["content"]
+
+
+@asyncio_test
+async def test_bad_params_are_rejected(session_id):
+    for tool in (run_seurat_prep, run_seurat_clustering):
+        result = await tool(session_id=session_id, params="{not json")
+        assert result["status"] == "error"
+        assert "must be valid JSON" in result["content"]
 
 
 # ---------------------------------------------------------------------------
-# The embedding step, against a real (toy) object
+# The two stages, against a real (toy) object
 # ---------------------------------------------------------------------------
 
 
 @asyncio_test
-async def test_prep_produces_the_umap_reduction(session_id):
-    """The prep is the embedding step: `umap` is in the object afterwards."""
+async def test_prep_stops_at_pca_and_clustering_adds_the_umap(session_id):
+    """The split, end to end: pca after prep, pca + umap + clusters after."""
     qs2_file = await _seed_toy_object(session_id)
 
-    result = await run_seurat_prep(
-        session_id=session_id, params='{"resolutions": [0.5]}'
-    )
+    prepped = await run_seurat_prep(session_id=session_id, params='{"npcs": 30}')
+    assert prepped["status"] == "success", prepped
+    assert prepped["content"]["npcs"] == 30
+    assert prepped["content"]["reductions"] == ["pca"]
 
-    assert result["status"] == "success", result
-    # One entry per resolution, shape unchanged by the embedding step
-    assert result["content"]["0.5"]["n_clusters"] >= 2
-    assert sum(result["content"]["0.5"]["cells_per_cluster"]) == 60
+    sidecar = _sidecar(qs2_file)
+    assert sidecar["stage"] == "prepared"
+    assert sidecar["reductions"] == ["pca"]
+    # The prep really stopped before clustering: nothing to cluster on yet.
+    assert sidecar["has_clusters"] is False
+    assert await _probe_persisted(
+        session_id, qs2_file, "probe <- as.list(Seurat::Reductions(probe_obj))"
+    ) == ["pca"]
 
-    # The sidecar records the reduction, so the status tool reports it
-    sidecar = json.loads(qs2_file.with_suffix(".json").read_text())
+    clustered = await run_seurat_clustering(session_id=session_id)
+    assert clustered["status"] == "success", clustered
+    assert clustered["content"]["0.5"]["n_clusters"] >= 2
+    assert sum(clustered["content"]["0.5"]["cells_per_cluster"]) == 60
+
+    sidecar = _sidecar(qs2_file)
     assert sidecar["stage"] == "prepared"
     assert "umap" in sidecar["reductions"]
-    assert "pca" in sidecar["reductions"]
+    assert sidecar["has_clusters"] is True
 
     # ...and it is really queryable in the persisted object, not just recorded
-    reductions = await _probe_persisted(
+    assert await _probe_persisted(
         session_id, qs2_file, "probe <- as.list(Seurat::Reductions(probe_obj))"
-    )
-    assert "umap" in reductions
+    ) == ["pca", "umap"]
 
     # The embedding has one coordinate pair per cell — a reduction name with
     # nothing behind it would satisfy the checks above and still break plots.
-    n_cells = await _probe_persisted(
+    assert await _probe_persisted(
         session_id, qs2_file,
         "probe <- nrow(Seurat::Embeddings(probe_obj, 'umap'))",
-    )
-    assert n_cells == 60
+    ) == 60
 
 
 @asyncio_test
 async def test_run_umap_false_skips_the_embedding(session_id):
     """Skipping it must leave no `umap` reduction, in memory or on disk."""
     qs2_file = await _seed_toy_object(session_id)
+    await run_seurat_prep(session_id=session_id)
 
-    result = await run_seurat_prep(
+    result = await run_seurat_clustering(
         session_id=session_id, params='{"run_umap": false}'
     )
 
     assert result["status"] == "success", result
     assert result["content"]["0.5"]["n_clusters"] >= 2
 
-    sidecar = json.loads(qs2_file.with_suffix(".json").read_text())
-    assert "umap" not in sidecar["reductions"]
-
+    assert "umap" not in _sidecar(qs2_file)["reductions"]
     reductions = await _probe_persisted(
         session_id, qs2_file, "probe <- as.list(Seurat::Reductions(probe_obj))"
     )
@@ -184,18 +207,83 @@ async def test_run_umap_false_skips_the_embedding(session_id):
     assert "pca" in reductions  # the rest of the pipeline still ran
 
 
-@asyncio_test
-async def test_prep_summary_is_unchanged_per_resolution(session_id):
-    """Two resolutions → two entries, `n_clusters` + `cells_per_cluster` only."""
-    await _seed_toy_object(session_id)
+async def _seed_qc_marked_object(session_id) -> Path:
+    """The toy object with a `.QC` column marking cells c1-c10 as failing —
+    the state `run_qc` leaves behind (load keeps every cell)."""
+    qs2_file = await workdir(session_id) / "seurat_object.qs2"
+    setup = (
+        f"{TOY_OBJECT_R}"
+        "seurat_obj$.QC <- !colnames(seurat_obj) %in% paste0('c', 1:10)\n"
+        f"biopipen.utils::save_obj(seurat_obj, '{qs2_file}', type = 'qs2')\n"
+    )
+    await call_rfunction(
+        rfunction=".setup",
+        args={"code": setup},
+        tag="seurat_analysis",
+        setup=setup,
+        force_setup=True,
+        session_id=session_id,
+    )
+    return qs2_file
 
-    result = await run_seurat_prep(
+
+@asyncio_test
+async def test_prep_filters_the_cells_qc_marked_failing(session_id):
+    """PerformSeuratQC only marks `.QC`; prep must drop the failing cells and
+    the marker, so the persisted object has 50 cells and no `.QC` column."""
+    await _seed_qc_marked_object(session_id)
+
+    result = await run_seurat_prep(session_id=session_id)
+
+    assert result["status"] == "success", result
+    assert await _probe_persisted(
+        session_id, await workdir(session_id) / "seurat_object.qs2",
+        "probe <- c(ncol(probe_obj), '.QC' %in% colnames(probe_obj@meta.data))",
+    ) == [50, False]
+
+
+@asyncio_test
+async def test_clustering_records_itself_in_commands(session_id):
+    """The stage table reads `RunSeuratClustering`; the sidecar must carry it."""
+    qs2_file = await _seed_toy_object(session_id)
+    await run_seurat_prep(session_id=session_id)
+
+    result = await run_seurat_clustering(session_id=session_id)
+
+    assert result["status"] == "success", result
+    assert "RunSeuratClustering" in _sidecar(qs2_file)["commands"]
+
+
+@asyncio_test
+async def test_clustering_summary_is_per_resolution_and_re_runnable(session_id):
+    """Two resolutions → two entries; a second call re-clusters on the same
+    prepared object (no re-prep) and its clusters are the persisted ones."""
+    qs2_file = await _seed_toy_object(session_id)
+    await run_seurat_prep(session_id=session_id)
+
+    sweep = await run_seurat_clustering(
         session_id=session_id, params='{"resolutions": [0.5, 1]}'
     )
 
-    assert result["status"] == "success", result
-    assert sorted(result["content"].keys()) == ["0.5", "1"]
-    for entry in result["content"].values():
+    assert sweep["status"] == "success", sweep
+    assert sorted(sweep["content"].keys()) == ["0.5", "1"]
+    for entry in sweep["content"].values():
         assert set(entry.keys()) == {"n_clusters", "cells_per_cluster"}
         assert len(entry["cells_per_cluster"]) == entry["n_clusters"]
         assert sum(entry["cells_per_cluster"]) == 60
+
+    # Re-run at another resolution: the preparation is not repeated, and the
+    # object keeps pca + umap while `seurat_clusters` becomes the new call's.
+    again = await run_seurat_clustering(
+        session_id=session_id, params='{"resolutions": [0.2]}'
+    )
+    assert again["status"] == "success", again
+    assert sorted(again["content"].keys()) == ["0.2"]
+
+    assert await _probe_persisted(
+        session_id, qs2_file, "probe <- as.list(Seurat::Reductions(probe_obj))"
+    ) == ["pca", "umap"]
+    assert await _probe_persisted(
+        session_id, qs2_file,
+        "probe <- length(unique(as.character(probe_obj$seurat_clusters)))",
+    ) == again["content"]["0.2"]["n_clusters"]

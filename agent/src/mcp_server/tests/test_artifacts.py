@@ -11,10 +11,10 @@ from __future__ import annotations
 import os
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from src import session_server
+from src.mcp_server import artifacts
 
 SAMPLE_TABLE = "Sample\tRNAData\ns1\t/data/s1\n"
 
@@ -26,7 +26,7 @@ def data_dir(monkeypatch, tmp_path):
     The containment guard resolves against the configured data dir, so both
     the endpoint and the pure walk need it redirected.
     """
-    monkeypatch.setattr(session_server, "MCP_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(artifacts.utils, "MCP_WORKDIR", str(tmp_path))
     return tmp_path
 
 
@@ -136,7 +136,7 @@ def test_symlink_escaping_the_session_is_skipped(layout, tmp_path):
 
 def test_session_id_cannot_climb_out_of_the_smart_cyto_root(client, layout):
     for session_id in ("..", ".", "a/b", ""):
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(artifacts.ArtifactError) as exc:
             session_server.session_directory(session_id)
         assert exc.value.status_code == 404
 

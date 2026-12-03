@@ -8,13 +8,18 @@ Uses FastMCP with streamable HTTP transport. Tools are loaded by the
 agent via langchain-mcp-adapters MultiServerMCPClient.
 """
 from datetime import datetime, timezone
+import asyncio
+import csv
+import html as html_lib
 import json
+import math
 import os
 import re
 from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
+from src.mcp_server import artifacts, http, literature, stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     samples_table_path, write_samples_table, build_samples_table_preview,
@@ -39,6 +44,11 @@ def _get_scplotter_functions() -> dict:
         return json.load(f)
 
 mcp = FastMCP("SmartCyto Tools for the main agent", mount_path="/main")
+
+# Session files live with the MCP server: their listing, preview and
+# /resource routes ship with it, and the agent app proxies here.
+artifacts.register(mcp)
+literature.register(mcp)
 
 
 @mcp.tool()
@@ -82,7 +92,7 @@ async def edit_sampletable(
     if not table_path.exists():
         return {
             "error": f"No sample table found for session '{session_id}'. "
-            f"Run `discover_dataset_agent` to discover the dataset first."
+            f"Run the `sampletable_agent` (discover_dataset) first."
         }
 
     try:
@@ -188,34 +198,46 @@ def get_seurat_function_args(func: str) -> str:
 async def get_seurat_object_status(session_id: str = "") -> dict:
     """Check whether a prepared Seurat object (``seurat_object.qs2``) exists for this session.
 
-    The Seurat object produced by ``load_seurat`` (via the ``seurat_qc_agent``),
-    overwritten by ``run_seurat_prep`` (via the ``seurat_prep_agent``) and
-    re-saved by every modifying call is persisted to ``seurat_object.qs2`` in
-    the session's working directory, alongside a ``seurat_object.json``
-    sidecar written at save time.
+    The Seurat object produced by ``load_seurat`` (via the
+    ``preprocessing_agent``), overwritten by ``run_seurat_prep`` /
+    ``run_seurat_clustering`` and re-saved by every
+    modifying call is persisted to ``seurat_object.qs2`` in the session's
+    working directory, alongside a ``seurat_object.json`` sidecar written at
+    save time.
     Call this BEFORE deciding how to get the Seurat object:
 
     - ``found`` — a persisted object exists; analysis can start directly
       (``call_seurat_function`` / ``call_scplotter_function`` reload it from
       the file automatically). Do NOT delegate loading again. The content
       also carries the ``stage`` recorded at save time (``loaded`` after
-      ``load_seurat``, ``prepared`` after ``run_seurat_prep``, ``modified``
-      after a modifying analysis call) together with ``has_clusters`` and
-      ``reductions``; when the sidecar is missing or unreadable the stage is
-      reported as ``unknown``. ``has_celltype`` (with ``n_celltypes``) says
+      ``load_seurat``, ``prepared`` after ``run_seurat_prep`` /
+      ``run_seurat_clustering``, ``modified`` after a modifying analysis
+      call) together with ``has_clusters`` (whether the clustering step has
+      run — ``stage`` alone cannot say, since clustering saves ``prepared``)
+      and ``reductions``; when the sidecar is missing or unreadable the stage
+      is reported as ``unknown``. ``has_celltype`` (with ``n_celltypes``) says
       whether the object carries an LLM-derived ``celltype`` column from the
-      ``seurat_prep_agent`` — when it does, ``group.by = "celltype"`` works in
-      ``call_scplotter_function`` and analysis can be grouped by cell type.
+      ``celltype_annotation`` subagent — when it does, ``group.by =
+      "celltype"`` works in ``call_scplotter_function`` and analysis can be
+      grouped by cell type.
+
+      **``commands`` is the authoritative stage record** — the names in the
+      object's ``commands`` slot, in the order the stages ran (e.g.
+      ``LoadSeuratSamples``, ``PerformSeuratQC``, ``NormalizeData.RNA``, …,
+      ``FindClusters``, ``RunSeuratCellTypeAnnotation``,
+      ``RunSeuratDEAnalysis``). Every stage-writing step appends its own
+      name, so it says exactly which stages are done; plan from it, not from
+      ``stage``. Empty when the sidecar predates this field.
     - ``not_found`` — no persisted object yet; delegate loading + QC to the
-      ``seurat_qc_agent`` first.
+      ``preprocessing_agent`` first.
 
     Args:
         session_id: Session ID provided in your task description.
 
     Returns:
         Dict with status and content keys. On ``found``, also ``stage``,
-        ``saved_at``, ``has_clusters``, ``reductions``, ``has_celltype`` and
-        ``n_celltypes``.
+        ``saved_at``, ``commands``, ``has_clusters``, ``reductions``,
+        ``has_celltype`` and ``n_celltypes``.
     """
     if not session_id:
         return {
@@ -230,8 +252,8 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
             "status": "not_found",
             "content": (
                 "No seurat_object.qs2 for this session yet. Delegate Seurat "
-                "loading + QC to the seurat_qc_agent (start_async_task with "
-                "subagent_type=\"seurat_qc_agent\") before analysis."
+                "loading + QC to the preprocessing_agent (start_async_task with "
+                "subagent_type=\"preprocessing_agent\") before analysis."
             ),
         }
     stat = qs2_file.stat()
@@ -242,10 +264,12 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     sidecar = qs2_file.with_suffix(".json")
     stage, saved_at, has_clusters, reductions = "unknown", "", None, []
     has_celltype, n_celltypes = None, 0
+    commands: list[str] = []
     try:
         meta = json.loads(sidecar.read_text())
         stage = meta.get("stage", "unknown")
         saved_at = meta.get("saved_at", "")
+        commands = list(meta.get("commands") or [])
         has_clusters = meta.get("has_clusters")
         reductions = meta.get("reductions", [])
         has_celltype = meta.get("has_celltype")
@@ -260,6 +284,9 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         if reductions:
             stage_msg += f", reductions: {', '.join(reductions)}"
         stage_msg += ")."
+    commands_msg = ""
+    if commands:
+        commands_msg = f" Stages recorded: {', '.join(commands)}."
     celltype_msg = ""
     if has_celltype:
         celltype_msg = (
@@ -272,11 +299,12 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         "content": (
             f"seurat_object.qs2 exists ({stat.st_size / 1e6:.1f} MB, updated "
             f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()})."
-            f"{stage_msg}{celltype_msg} "
+            f"{stage_msg}{commands_msg}{celltype_msg} "
             "The Seurat object is prepared — analysis can start directly."
         ),
         "stage": stage,
         "saved_at": saved_at,
+        "commands": commands,
         "has_clusters": has_clusters,
         "reductions": reductions,
         "has_celltype": has_celltype,
@@ -352,7 +380,7 @@ async def call_seurat_function(
     tag = "seurat_analysis"
 
     # Reload the persisted Seurat object when another agent has overwritten
-    # seurat_object.qs2 (e.g. seurat_prep_agent clustering). The guard is a
+    # seurat_object.qs2 (e.g. run_seurat_clustering). The guard is a
     # no-op when the file is missing or not newer than the in-memory object.
     # Feature-taking functions silently ignore features absent from the
     # object; remember what was requested so a successful call can say so.
@@ -574,6 +602,30 @@ def _check_r_code(code: str) -> str | None:
     return None
 
 
+# DE entry points — routing, not security: these belong to
+# `differential_agent`. Kept separate from the denylist because the message
+# ("delegate it") differs from "this is not allowed".
+_DE_DELEGATION = {
+    name: rf"\b{re.escape(name)}\s*\("
+    for name in (
+        "FindAllMarkers",
+        "FindMarkers",
+        "FindConservedMarkers",
+        "RunSeuratDEAnalysis",
+        "RunEnrichment",
+        "enrichit",
+    )
+}
+
+
+def _check_delegation(code: str) -> str | None:
+    """Return the DE entry point named in the snippet, or None."""
+    for name, pattern in _DE_DELEGATION.items():
+        if re.search(pattern, code):
+            return name
+    return None
+
+
 def _r_code_enabled() -> bool:
     """SC_ALLOW_R_CODE — default enabled; "false" (any case) disables."""
     return os.environ.get("SC_ALLOW_R_CODE", "true").strip().lower() != "false"
@@ -654,6 +706,21 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
             ),
         }
 
+    de_stage = _check_delegation(code)
+    if de_stage:
+        return {
+            "status": "error",
+            "executed": False,
+            "guard": "delegation",
+            "error": (
+                f"`{de_stage}` is a differential-expression stage, not an "
+                "ad-hoc snippet. Delegate it to `differential_agent` with "
+                "`start_async_task` (subagent_type=\"differential_agent\"); "
+                "it owns markers, two-group contrasts and enrichment, and "
+                "writes the tables to the session."
+            ),
+        }
+
     # Same setup as call_seurat_function (reload guard + qs2 registration),
     # plus the run_code helper itself.
     wdir = await workdir(session_id)
@@ -715,6 +782,134 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
         "executed": True,
         "content": result,
         "object_modified": False,
+    }
+
+
+@mcp.tool()
+async def mutate_meta(mutaters: str = "{}", session_id: str = "") -> dict:
+    """Add, recode or derive metadata columns on the session's Seurat object.
+
+    The structured metadata path (``biopipen.utils::MutateSeuratMeta``): give
+    a JSON object of ``"<new column>": "<R expression>"``, each expression
+    evaluated against the metadata columns by name (dplyr ``mutate``
+    semantics), e.g. ``{"group": "'control'", "log_counts":
+    "log10(nCount_RNA)", "mito_high": "percent.mt > 10"}``. Name a mutater
+    ``"<column>:ident"`` to also make it the object's identity column
+    (``Idents``). The modified object is autosaved to
+    ``seurat_object.qs2`` and ``MutateSeuratMeta`` is appended to
+    ``commands``.
+
+    The mutation must not change the cells: an expression that changes the
+    number of metadata rows is refused and nothing is saved. For anything
+    this cannot express (multi-step work), use ``run_r_code``.
+
+    Args:
+        mutaters: JSON object mapping each column name to an R expression
+            string. Use the metadata column names as they are.
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with status and content keys, plus ``object_modified``,
+        ``persisted`` and a ``note``. ``content`` carries
+        ``columns_added``, ``columns_changed``, ``columns_removed``,
+        ``values`` (the value counts of each mutated column), the object's
+        ``active_idents`` and the resulting ``commands``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    try:
+        parsed = json.loads(mutaters)
+    except json.JSONDecodeError as e:
+        return {
+            "status": "error",
+            "content": (
+                f"`mutaters` must be valid JSON. {e}\n"
+                f"Received: {mutaters[:200]}"
+            ),
+        }
+    if not isinstance(parsed, dict) or not parsed:
+        return {
+            "status": "error",
+            "content": (
+                "`mutaters` must be a non-empty JSON object, e.g. "
+                '{"group": "\'control\'", "log_counts": "log10(nCount_RNA)"}.'
+            ),
+        }
+    bad = [
+        k for k, v in parsed.items()
+        if not isinstance(k, str) or not isinstance(v, str) or not v.strip()
+    ]
+    if bad:
+        return {
+            "status": "error",
+            "content": (
+                "Every mutater must map a column name to a non-empty R "
+                f"expression string. Offending entries: {bad}."
+            ),
+        }
+
+    wdir = await workdir(session_id)
+    qs2_file = wdir / "seurat_object.qs2"
+    if not qs2_file.exists():
+        return {
+            "status": "error",
+            "content": (
+                f"No seurat_object.qs2 found for session '{session_id}'. "
+                "Load the object (load_seurat) before mutating its metadata."
+            ),
+        }
+
+    seurat_dir = Path(__file__).parent / "seurat"
+    setup = (
+        f"source('{seurat_dir / 'analysis.R'}')\n"
+        f"source('{seurat_dir / 'seurat_persist.R'}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_mutate_meta",
+            args={
+                "object": "r:seurat_obj",
+                "qs2_file": str(qs2_file),
+                # A JSON array of [column, expression] pairs, not an object:
+                # jsonlite's unboxing mangles a map keyed by column names.
+                "mutaters": [[k, v] for k, v in parsed.items()],
+            },
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=600,
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": "mutate_meta timed out (10 minute limit).",
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error mutating metadata (nothing was saved): {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    # The helper refuses a cell-changing mutation by raising, so a success
+    # here is a saved one (it saves before returning the summary).
+    return {
+        "status": "success",
+        "content": result,
+        "object_modified": True,
+        "persisted": True,
     }
 
 
@@ -886,10 +1081,25 @@ async def call_scplotter_function(
             ),
         }
     except RuntimeError as e:
-        return {
-            "status": "error",
-            "content": f"R error in '{function_name}': {e}",
-        }
+        content = f"R error in '{function_name}': {e}"
+        # A render failure naming a zero-sized viewport is a label-layout
+        # problem, not a data problem: the in-situ labels do not fit the device
+        # at the requested size. The bare message is vague, so say what to change
+        # instead. The failing params already name the grouping column, so this
+        # needs no extra round trip to R.
+        if "Viewport has zero dimension" in str(e):
+            col = r_args.get("group_by") or r_args.get("ident")
+            content += (
+                "\n\nThe group labels do not fit the device at this size"
+                + (f" (grouped by {col!r})" if col else "")
+                + (", with `label = TRUE`" if r_args.get("label") else "")
+                + ". Retry once with `label = FALSE` and let the legend carry"
+                " identity, or enlarge the device with `devpars`"
+                ' {"width": 16, "height": 12, "res": 100} (about 1600x1200,'
+                " enough for ~21 cell-type labels of up to ~84 characters)."
+                " Repeating the same call fails the same way."
+            )
+        return {"status": "error", "content": content}
     except Exception as e:
         return {
             "status": "error",
@@ -928,5 +1138,512 @@ async def call_scplotter_function(
     return response
 
 
+# -- Report assembly ---------------------------------------------------------
+
+
+def _report_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(number) else number
+
+
+def _report_sort_key(row: dict, p_key: str = "p_val_adj") -> tuple:
+    """Adjusted p-value first, then descending log2 fold change; NA last."""
+    p = _report_float(row.get(p_key))
+    if p is None:
+        p = _report_float(row.get("p_val"))
+    lfc = _report_float(row.get("avg_log2FC")) or 0.0
+    return (p is None, p if p is not None else 0.0, -lfc)
+
+
+def _report_rows(path: Path) -> list[dict]:
+    with path.open(newline="", encoding="utf-8", errors="replace") as f:
+        return list(csv.DictReader(f))
+
+
+def _report_table(headers: list[str], rows: list[dict]) -> str:
+    out = ["<table><thead><tr>"]
+    out += [f"<th>{html_lib.escape(h)}</th>" for h in headers]
+    out.append("</tr></thead><tbody>")
+    for row in rows:
+        out.append("<tr>")
+        out += [
+            f"<td>{html_lib.escape(str(row.get(h, '')))}</td>" for h in headers
+        ]
+        out.append("</tr>")
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def _report_markdown(text: str) -> str:
+    """Escape the narrative and give it paragraph/list/heading structure."""
+    blocks = re.split(r"\n\s*\n", text.strip())
+    out = []
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        if all(line.startswith(("- ", "* ")) for line in lines):
+            items = "".join(
+                f"<li>{html_lib.escape(line[2:])}</li>" for line in lines
+            )
+            out.append(f"<ul>{items}</ul>")
+        elif lines[0].startswith("## "):
+            out.append(f"<h3>{html_lib.escape(lines[0][3:])}</h3>")
+        elif lines[0].startswith("# "):
+            out.append(f"<h2>{html_lib.escape(lines[0][2:])}</h2>")
+        else:
+            out.append(
+                "<p>"
+                + "<br>".join(html_lib.escape(line) for line in lines)
+                + "</p>"
+            )
+    return "\n".join(out)
+
+
+def _report_source(path: Path | str) -> str:
+    return f'<p class="src">Source: <code>{html_lib.escape(str(path))}</code></p>'
+
+
+_SUMMARY_ROW_CAP = 20
+
+
+def _report_scalar(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _report_summary(stage: str, payload: dict) -> str:
+    """One stage's summary: its scalar values, then its nested entries."""
+    out = [f"<h3>{html_lib.escape(stage)}</h3>"]
+    scalars = [
+        {"metric": k, "value": _report_scalar(v)}
+        for k, v in payload.items()
+        if not isinstance(v, (dict, list))
+    ]
+    if scalars:
+        out.append(_report_table(["metric", "value"], scalars))
+    for key, value in payload.items():
+        if not isinstance(value, (dict, list)):
+            continue
+        rows = [
+            {"key": k, "value": _report_scalar(v)}
+            for k, v in (value.items() if isinstance(value, dict) else enumerate(value))
+        ]
+        out.append(f"<h4>{html_lib.escape(key)}</h4>")
+        out.append(_report_table(["key", "value"], rows[:_SUMMARY_ROW_CAP]))
+        if len(rows) > _SUMMARY_ROW_CAP:
+            out.append(f"<p>… {len(rows) - _SUMMARY_ROW_CAP} more</p>")
+    return "\n".join(out)
+
+
+@mcp.tool()
+async def build_report(
+    narrative: str = "",
+    title: str = "",
+    session_id: str = "",
+) -> dict:
+    """Assemble a self-contained HTML report from the session's artifacts.
+
+    Assembly only: it reads what the session already produced (the
+    ``seurat_object.json`` sidecar and its ``commands`` timeline,
+    ``samples.tsv``, ``cell_types.json``, ``cluster_markers.csv``,
+    ``differential-output/de.csv``, ``enrichment-output/*.csv``, the figures
+    in ``seurat_analysis-output/`` and its ``qc_report.html``) and writes
+    ``seurat_analysis-output/report.html``. It does NOT run analysis, load a
+    Seurat object or touch the R daemon.
+
+    Every section names the artifact its numbers came from. A missing or
+    unreadable artifact is reported in ``missing`` — it never fails the
+    whole report.
+
+    Args:
+        narrative: The insights text to include (plain text / light
+            markdown). It is HTML-escaped, never injected raw.
+        title: Report title. Defaults to ``Smart-Cyto analysis report``.
+        session_id: Session ID provided in your task description.
+
+    Returns:
+        Dict with status and content keys. On success, content carries
+        ``report_path``, ``report_url`` (a ``/resource/`` URL), ``sections``
+        and ``missing``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+
+    wdir = await workdir(session_id)
+    out_dir = wdir / "seurat_analysis-output"
+    sections: list[str] = []
+    missing: list[str] = []
+    problems: list[str] = []
+    body: list[str] = []
+    heading = html_lib.escape(title or "Smart-Cyto analysis report")
+
+    # -- Object overview and the commands timeline (the provenance) ----------
+    sidecar_path = wdir / "seurat_object.json"
+    sidecar: dict = {}
+    if sidecar_path.exists():
+        try:
+            sidecar = json.loads(sidecar_path.read_text())
+        except Exception as e:
+            problems.append(f"seurat_object.json unreadable: {e}")
+    else:
+        missing.append("seurat_object.json")
+
+    if sidecar:
+        sections.append("object")
+        body.append("<h2>Object</h2>")
+        body.append(_report_table(["metric", "value"], [
+            {"metric": k.replace("_", " "), "value": v}
+            for k, v in {
+                "stage": sidecar.get("stage", ""),
+                "saved at": sidecar.get("saved_at", ""),
+                "cells": sidecar.get("n_cells", ""),
+                "features": sidecar.get("n_features", ""),
+                "reductions": ", ".join(map(str, sidecar.get("reductions") or [])),
+                "clusters": "yes" if sidecar.get("has_clusters") else "no",
+                "cell types": sidecar.get("n_celltypes", 0)
+                if sidecar.get("has_celltype") else "",
+            }.items()
+        ]))
+        body.append(_report_source(sidecar_path))
+
+        commands = [str(c) for c in (sidecar.get("commands") or [])]
+        body.append('<div class="timeline"><h2>Commands timeline</h2>')
+        if commands:
+            body.append(
+                "<ol>" + "".join(f"<li>{html_lib.escape(c)}</li>" for c in commands) + "</ol>"
+            )
+        else:
+            body.append("<p>No stages recorded in the sidecar.</p>")
+        body.append(_report_source(sidecar_path) + "</div>")
+        sections.append("commands")
+
+    # -- Stage summaries (the numbers behind the timeline) ------------------
+    summaries = {
+        k: v for k, v in stage_summaries.read(session_id).items() if isinstance(v, dict)
+    }
+    if summaries:
+        summaries_path = out_dir / stage_summaries.FILENAME
+        body.append("<h2>Stage summaries</h2>")
+        ordered = [s for s in stage_summaries.STAGES if s in summaries]
+        ordered += sorted(s for s in summaries if s not in stage_summaries.STAGES)
+        for stage in ordered:
+            body.append(_report_summary(stage, summaries[stage]))
+        for stage in (s for s in stage_summaries.STAGES if s not in summaries):
+            missing.append(f"stage_summaries:{stage}")
+        body.append(_report_source(summaries_path))
+        sections.append("stage_summaries")
+
+    # -- Sample table -------------------------------------------------------
+    samples_path = wdir / "samples.tsv"
+    if samples_path.exists():
+        try:
+            rows = _report_rows(samples_path)
+            headers = list(rows[0].keys()) if rows else []
+            body.append("<h2>Sample table</h2>")
+            body.append(_report_table(headers, rows[:50]))
+            if len(rows) > 50:
+                body.append(f"<p>… {len(rows) - 50} more rows</p>")
+            body.append(
+                _report_source(samples_path) + f"<p>{len(rows)} sample(s)</p>"
+            )
+            sections.append("samples")
+        except Exception as e:
+            problems.append(f"samples.tsv unreadable: {e}")
+    else:
+        missing.append("samples.tsv")
+
+    # -- Cell types ---------------------------------------------------------
+    celltypes_path = wdir / "cell_types.json"
+    if celltypes_path.exists():
+        try:
+            audit = json.loads(celltypes_path.read_text())
+            assignments = audit.get("assignments") or {}
+            body.append("<h2>Cell types</h2>")
+            body.append(
+                "<p>tissue: "
+                + html_lib.escape(str(audit.get("tissue") or "not recorded"))
+                + " · group by: "
+                + html_lib.escape(str(audit.get("group_by") or ""))
+                + " · column: "
+                + html_lib.escape(str(audit.get("column") or ""))
+                + "</p>"
+            )
+            body.append(_report_table(
+                ["cluster", "cell type"],
+                [{"cluster": k, "cell type": v}
+                 for k, v in sorted(assignments.items(), key=lambda kv: str(kv[0]))],
+            ))
+            body.append(_report_source(celltypes_path))
+            sections.append("cell_types")
+        except Exception as e:
+            problems.append(f"cell_types.json unreadable: {e}")
+    else:
+        missing.append("cell_types.json")
+
+    # -- Cluster markers: top 5 per group, never the full table -------------
+    markers_path = wdir / "cluster_markers.csv"
+    if markers_path.exists():
+        try:
+            rows = _report_rows(markers_path)
+            grouped: dict[str, list[dict]] = {}
+            for row in rows:
+                grouped.setdefault(str(row.get("cluster", "")), []).append(row)
+            top = []
+            for cluster in sorted(grouped, key=lambda c: (len(c), c)):
+                picked = sorted(grouped[cluster], key=_report_sort_key)[:5]
+                for row in picked:
+                    top.append({**row, "cluster": cluster})
+            body.append("<h2>Cluster markers</h2>")
+            body.append(
+                f"<p>{len(rows)} marker row(s); top 5 per group by adjusted "
+                f"p-value, then log2 fold change.</p>"
+            )
+            body.append(_report_table(
+                ["cluster", "gene", "avg_log2FC", "p_val_adj"], top
+            ))
+            body.append(_report_source(markers_path))
+            sections.append("cluster_markers")
+        except Exception as e:
+            problems.append(f"cluster_markers.csv unreadable: {e}")
+    else:
+        missing.append("cluster_markers.csv")
+
+    # -- Differential expression and enrichment: top rows only --------------
+    de_path = wdir / "differential-output" / "de.csv"
+    if de_path.exists():
+        try:
+            rows = sorted(_report_rows(de_path), key=_report_sort_key)[:10]
+            headers = list(rows[0].keys()) if rows else []
+            body.append("<h2>Differential expression</h2>")
+            body.append(_report_table(headers, rows))
+            body.append(_report_source(de_path))
+            sections.append("differential")
+        except Exception as e:
+            problems.append(f"differential-output/de.csv unreadable: {e}")
+    else:
+        missing.append("differential-output/de.csv")
+
+    enrichment_files = sorted((wdir / "enrichment-output").glob("*.csv"))
+    if enrichment_files:
+        body.append("<h2>Enrichment</h2>")
+        for path in enrichment_files:
+            try:
+                all_rows = _report_rows(path)
+                rows = all_rows[:10]
+                headers = list(rows[0].keys()) if rows else []
+                body.append(f"<h3>{html_lib.escape(path.name)}</h3>")
+                body.append(_report_table(headers, rows))
+                body.append(
+                    _report_source(path)
+                    + f"<p>{len(all_rows)} row(s); top 10 shown.</p>"
+                )
+            except Exception as e:
+                problems.append(f"{path.name} unreadable: {e}")
+        sections.append("enrichment")
+    else:
+        missing.append("enrichment-output/*.csv")
+
+    # -- Figures and the QC report ------------------------------------------
+    figures = sorted(out_dir.glob("*.png"))
+    if figures:
+        body.append("<h2>Figures</h2>")
+        for path in figures:
+            url = "/resource/" + str(path).lstrip("/")
+            body.append(
+                f'<figure><img src="{html_lib.escape(url)}" '
+                f'alt="{html_lib.escape(path.name)}">'
+                f"<figcaption>{html_lib.escape(path.name)}</figcaption></figure>"
+            )
+        body.append(_report_source(out_dir / "*.png"))
+        sections.append("figures")
+    else:
+        missing.append("seurat_analysis-output/*.png")
+
+    qc_path = out_dir / "qc_report.html"
+    if qc_path.exists():
+        url = "/resource/" + str(qc_path).lstrip("/")
+        body.append(
+            '<h2>QC report</h2><p><a href="'
+            + html_lib.escape(url)
+            + '">Open the QC report</a></p>'
+        )
+        body.append(_report_source(qc_path))
+        sections.append("qc_report")
+    else:
+        missing.append("seurat_analysis-output/qc_report.html")
+
+    # -- External evidence and research-grounded proposals ------------------
+    literature_present = False
+    search_path = wdir / "literature" / "literature_search.json"
+    if search_path.exists():
+        try:
+            search = json.loads(search_path.read_text())
+            body.append("<h2>External literature</h2>")
+            body.append(
+                '<p class="evidence-scope">External evidence — '
+                "not derived from this dataset.</p>"
+            )
+            queries = [str(query) for query in (search.get("queries") or [])]
+            if queries:
+                body.append(
+                    "<p>Search queries:</p><ul>"
+                    + "".join(f"<li>{html_lib.escape(query)}</li>" for query in queries)
+                    + "</ul>"
+                )
+            for number, record in enumerate(search.get("records") or [], 1):
+                title = html_lib.escape(str(record.get("title") or "Untitled"))
+                url = str(record.get("source_url") or "")
+                if url.lower().startswith(("http://", "https://")):
+                    title = f'<a href="{html_lib.escape(url)}">{title}</a>'
+                citation = " ".join(
+                    part
+                    for part in (
+                        str(record.get("authors") or ""),
+                        f"({record['year']})" if record.get("year") else "",
+                    )
+                    if part
+                )
+                journal = str(record.get("journal") or "")
+                if journal:
+                    citation = f"{citation}, {journal}" if citation else journal
+                body.append(
+                    f"<p>[{number}] {title}"
+                    + (f" — {html_lib.escape(citation)}" if citation else "")
+                    + "</p>"
+                )
+                abstract = str(record.get("abstract_snippet") or "")[:600]
+                if abstract:
+                    body.append(f"<p>{html_lib.escape(abstract)}</p>")
+            errors = search.get("errors") or []
+            if errors:
+                body.append("<h3>Search errors</h3><ul>")
+                body.extend(
+                    f"<li>{html_lib.escape(str(e.get('query') or ''))}: "
+                    f"{html_lib.escape(str(e.get('error') or ''))}</li>"
+                    for e in errors
+                )
+                body.append("</ul>")
+            body.append(_report_source(search_path))
+            sections.append("literature")
+            literature_present = True
+        except Exception as e:
+            problems.append(f"literature/literature_search.json unreadable: {e}")
+
+    synthesis_path = wdir / "literature" / "literature_synthesis.json"
+    if synthesis_path.exists():
+        try:
+            synthesis = json.loads(synthesis_path.read_text())
+            body.append("<h2>Research-grounded next analyses</h2>")
+            body.append("<p>These analyses have not been run.</p>")
+            proposals = [
+                proposal
+                for proposal in (synthesis.get("analysis_proposals") or [])
+                if isinstance(proposal, dict)
+            ]
+            for number, proposal in enumerate(proposals, 1):
+                body.append(
+                    f"<h3>{number}. "
+                    f"{html_lib.escape(str(proposal.get('question') or ''))}</h3>"
+                )
+                body.append(
+                    f"<p>{html_lib.escape(str(proposal.get('rationale') or ''))}</p>"
+                )
+                body.append(
+                    "<p>Agent: <code>"
+                    + html_lib.escape(str(proposal.get("agent") or ""))
+                    + "</code></p>"
+                )
+                body.append('<p class="badge">Requires user confirmation</p>')
+            body.append(_report_source(synthesis_path))
+            sections.append("literature_synthesis")
+            literature_present = True
+        except Exception as e:
+            problems.append(f"literature/literature_synthesis.json unreadable: {e}")
+
+    # -- The agent's narrative ----------------------------------------------
+    if literature_present:
+        body.append(
+            '<p class="evidence-scope">Dataset-derived results — '
+            "from this session's artifacts.</p>"
+        )
+    if narrative.strip():
+        body.append("<h2>Biological insights</h2>")
+        body.append(_report_markdown(narrative))
+        sections.append("narrative")
+
+    if missing:
+        body.append('<p class="note">Missing artifacts: '
+                    + html_lib.escape(", ".join(missing)) + "</p>")
+    if problems:
+        body.append('<p class="note">Unreadable artifacts: '
+                    + html_lib.escape("; ".join(problems)) + "</p>")
+
+    html_text = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{heading}</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 72rem;
+         padding: 0 1.5rem; color: #1c1917; line-height: 1.5; }}
+  h1 {{ font-size: 1.6rem; margin-bottom: .25rem; }}
+  h2 {{ font-size: 1.2rem; margin-top: 2rem; border-bottom: 1px solid #e7e5e4;
+       padding-bottom: .25rem; }}
+  h3 {{ font-size: 1rem; margin-top: 1.25rem; }}
+  table {{ border-collapse: collapse; font-size: .85rem; margin-bottom: 1rem; }}
+  th, td {{ border: 1px solid #d6d3d1; padding: .35rem .6rem; text-align: left; }}
+  th {{ background: #f5f5f4; }}
+  .src {{ color: #57534e; font-size: .8rem; }}
+  .timeline {{ background: #fafaf9; border: 1px solid #e7e5e4;
+              border-radius: .5rem; padding: .25rem 1rem 1rem; margin: 1.5rem 0; }}
+  .note {{ color: #b45309; }}
+  img {{ max-width: 100%; border: 1px solid #e7e5e4; border-radius: .5rem; }}
+  figure {{ margin: 0 0 1rem; }}
+  figcaption {{ color: #57534e; font-size: .8rem; }}
+</style>
+</head>
+<body>
+<h1>{heading}</h1>
+<p class="src">Session: {html_lib.escape(session_id)}</p>
+{chr(10).join(body)}
+</body>
+</html>
+"""
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        report_path = out_dir / "report.html"
+        await asyncio.to_thread(report_path.write_text, html_text)
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Could not write the report: {type(e).__name__}: {e}",
+        }
+
+    report_url = "/resource/" + str(report_path).lstrip("/")
+    note_parts = []
+    if missing:
+        note_parts.append("missing: " + ", ".join(missing))
+    if problems:
+        note_parts.append("; ".join(problems))
+    return {
+        "status": "success",
+        "content": {
+            "report_path": str(report_path),
+            "report_url": report_url,
+            "report_link": f"[View the full report]({report_url})",
+            "sections": sections,
+            "missing": missing,
+        },
+        "note": "; ".join(note_parts),
+    }
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    http.run(mcp)

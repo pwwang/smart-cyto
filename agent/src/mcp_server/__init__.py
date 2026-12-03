@@ -93,6 +93,15 @@ def _mount_path_to_slug(mount_path: str):
     return mount_path.lstrip('/')
 
 
+def remote_base(mount_path: str = "/main") -> str | None:
+    """Where a server's HTTP app lives when SC_MCP_SERVER is set, else None.
+
+    The single place the ``{SC_MCP_SERVER}{mount_path}`` URL is built — the
+    tools (``_connection``) and the agent's session-file proxy both use it.
+    """
+    return f"{MCP_SERVER}{mount_path}" if MCP_SERVER else None
+
+
 def _connection() -> dict:
     """Build the MCP connection config based on SC_MCP_SERVER env var.
 
@@ -101,13 +110,12 @@ def _connection() -> dict:
     Otherwise, use STDIO transport — the agent spawns the MCP
     server as a subprocess.
     """
-    url = MCP_SERVER
-    if url:
-        _log.info(f"[MCP] Using streamable HTTP transport: {url}")
+    if MCP_SERVER:
+        _log.info(f"[MCP] Using streamable HTTP transport: {MCP_SERVER}")
         return {
             f"smart-cyto-{_mount_path_to_slug(mcp.settings.mount_path)}": {
                 "transport": "streamable-http",
-                "url": f"{url}{mcp.settings.mount_path}",
+                "url": remote_base(mcp.settings.mount_path),
             }
             for mcp in mcp_servers
         }

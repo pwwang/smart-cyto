@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { ChatLayout } from "./index";
+import type { AgentMode } from "@/lib/agent-mode";
 
 beforeAll(() => {
   // jsdom doesn't implement scrollIntoView; the layout's auto-scroll effect
@@ -10,7 +11,7 @@ beforeAll(() => {
 
 afterEach(cleanup);
 
-function renderLayout(href: string) {
+function renderLayout(href: string, mode: AgentMode = "agent") {
   render(
     <ChatLayout
       messageView={
@@ -20,6 +21,8 @@ function renderLayout(href: string) {
       }
       input={<div>input</div>}
       suggestionView={null}
+      mode={mode}
+      onModeChange={() => {}}
     />
   );
 }
@@ -96,5 +99,18 @@ describe("ChatLayout report popup", () => {
 
     expect(screen.queryByText("Report")).toBeNull();
     expect(document.querySelector("iframe")).toBeNull();
+  });
+
+  it("renders the mode selector next to the input", () => {
+    render(
+      <ChatLayout
+        messageView={<div />}
+        input={<input aria-label="composer" />}
+        suggestionView={null}
+        mode="agent"
+        onModeChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Agent mode: Agent" })).toBeTruthy();
   });
 });
