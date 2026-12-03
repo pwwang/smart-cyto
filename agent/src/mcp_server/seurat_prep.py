@@ -856,9 +856,14 @@ def _de_output_path(wdir: Path, r_args: dict, prefix: str = "") -> Path:
     def _safe(value) -> str:
         return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("_") or "NA"
 
+    def _safe_prefix(value) -> str:
+        # No dot: the report label splits the prefix from ident_1 at the
+        # first dot, so a dotted prefix would not round-trip.
+        return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_") or "NA"
+
     bits = ["de"]
     if prefix:
-        bits.append(_safe(prefix))
+        bits.append(_safe_prefix(prefix))
     parts = [
         _safe(x)
         for x in (r_args.get("ident_1"), r_args.get("ident_2"))

@@ -1209,12 +1209,24 @@ def _report_source(path: Path | str) -> str:
 
 
 def _report_de_label(name: str) -> str:
-    """Human label for a DE result filename (the filename only, never the CSV)."""
+    """Human label for a DE result filename (the filename only, never the CSV).
+
+    The filename is ``de.<prefix>.<ident_1>_vs_<ident_2>.csv``; the prefix
+    names the celltype a per-celltype run looped over. Parse from the left:
+    the last ``_vs_`` separates the two identifiers, and the first ``.`` in
+    what precedes it separates the optional prefix from ``ident_1`` (a prefix
+    cannot contain a dot; an identifier may).
+    """
     if name == "de.csv":
         return "latest run"
-    match = re.fullmatch(r"de\.(.+)_vs_(.+)\.csv", name)
-    if match:
-        return f"{match.group(1)} vs {match.group(2)}"
+    if name.startswith("de.") and name.endswith(".csv"):
+        stem = name[len("de."):-len(".csv")]
+        head, sep, ident_2 = stem.rpartition("_vs_")
+        if sep:
+            prefix, dot, ident_1 = head.partition(".")
+            if dot:
+                return f"{ident_1} vs {ident_2} ({prefix})"
+            return f"{head} vs {ident_2}"
     return Path(name).stem
 
 
@@ -1426,7 +1438,19 @@ async def build_report(
         missing.append("cluster_markers.csv")
 
     # -- Differential expression and enrichment: top rows only --------------
-    de_files = sorted((wdir / "differential-output").glob("de*.csv"))
+    de_dir = wdir / "differential-output"
+    de_files = sorted(
+        (
+            path
+            for path in de_dir.glob("de*.csv")
+            if not path.name.startswith(("backup_", "backup."))
+            and path.name != "de.csv"
+        ),
+        key=lambda path: path.name,
+    )
+    # The shared "latest run" copy goes last so it does not lead the section.
+    if (de_dir / "de.csv").exists():
+        de_files.append(de_dir / "de.csv")
     if de_files:
         body.append("<h2>Differential expression</h2>")
         for path in de_files:

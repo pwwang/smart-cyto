@@ -65,6 +65,12 @@ def test_prefix_is_sanitized_like_the_identifiers(tmp_path):
     assert path.name == "de.cell_type.C_vs_NC.csv"
 
 
+def test_prefix_dots_are_sanitized(tmp_path):
+    assert _de_output_path(
+        tmp_path, {"ident_1": "C", "ident_2": "NC"}, "CD8.GZMK"
+    ) == tmp_path / "differential-output" / "de.CD8_GZMK.C_vs_NC.csv"
+
+
 @pytest.mark.asyncio
 async def test_a_path_prefix_is_rejected_without_touching_the_session(tmp_path):
     # Validation runs before the session workdir is consulted, so no object

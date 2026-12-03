@@ -288,6 +288,50 @@ async def test_no_literature_artifacts_no_literature_sections(session_id):
     assert "Dataset-derived results" not in html
 
 
+@pytest.mark.parametrize(
+    "name, label",
+    [
+        ("de.csv", "latest run"),
+        ("de.CT_vs_C.csv", "CT vs C"),
+        ("de.responder_vs_control.csv", "responder vs control"),
+        ("de.CD8_GZMK.responder_vs_control.csv", "responder vs control (CD8_GZMK)"),
+        (
+            "de.Tregs.non-responder_vs_control.csv",
+            "non-responder vs control (Tregs)",
+        ),
+    ],
+)
+def test_de_label_parses_prefix_and_identifiers(name, label):
+    assert main._report_de_label(name) == label
+
+
+@pytest.mark.asyncio
+async def test_report_excludes_backup_de_files_and_puts_latest_last(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    de_dir = root / "differential-output"
+    (de_dir / "de.CT_vs_C.csv").write_text(DE)
+    (de_dir / "de.NC_vs_C.csv").write_text(DE)
+    (de_dir / "backup_de.CT_vs_C.csv").write_text(DE)
+    (de_dir / "backup_de.NC_vs_C.csv").write_text(DE)
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    _, rest = html.split("<h2>Differential expression</h2>", 1)
+    section = rest.split("<h2>", 1)[0]
+    assert "backup_de." not in section
+    assert section.count("<table>") == 3
+    # Contrasts sorted by name, the "latest run" copy last.
+    assert section.index("differential-output/de.CT_vs_C.csv") < section.index(
+        "differential-output/de.NC_vs_C.csv"
+    )
+    assert section.index("differential-output/de.NC_vs_C.csv") < section.index(
+        "differential-output/de.csv"
+    )
+
+
 @pytest.mark.asyncio
 async def test_report_labels_each_differential_contrast(session_id):
     root = await workdir(session_id)
