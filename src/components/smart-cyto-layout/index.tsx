@@ -6,6 +6,8 @@ import { PanelRightClose, PanelRightOpen } from "lucide-react";
 interface SmartCytoLayoutProps {
   chatContent: ReactNode;
   sidebarContent?: ReactNode;
+  /** Rendered at the foot of the left sidebar (the sign-out control). */
+  sidebarFooter?: ReactNode;
   artifactContent?: ReactNode;
 }
 
@@ -15,6 +17,7 @@ const COLLAPSED_KEY = "smart-cyto:artifact-panel-collapsed";
 export function SmartCytoLayout({
   chatContent,
   sidebarContent,
+  sidebarFooter,
   artifactContent,
 }: SmartCytoLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -61,6 +64,9 @@ export function SmartCytoLayout({
         <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
           {sidebarContent}
         </div>
+
+        {/* Pinned footer: the signed-in account and its sign-out control */}
+        {sidebarFooter}
       </aside>
 
       {/* Chat Content */}

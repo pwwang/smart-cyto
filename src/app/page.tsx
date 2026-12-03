@@ -6,6 +6,8 @@ import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { ArtifactPanel } from "@/components/artifact-panel";
 import { LoginGate } from "@/components/auth/login-gate";
+import { LogoutButton } from "@/components/auth/logout-button";
+import type { AuthUser } from "@/lib/auth";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
@@ -14,6 +16,7 @@ import { useAgentMode } from "@/hooks/use-agent-mode";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
+import { isStale, shouldReplace, SYNC_INTERVAL_MS } from "@/lib/session-sync";
 
 /**
  * CopilotKit renders an assistant message's toolbar — the copy button — *after*
@@ -108,6 +111,8 @@ export default function HomePage() {
   } = useSessionContext();
 
   const [authRequired, setAuthRequired] = useState(false);
+  // The signed-in account, shown in the sidebar footer. Null in local mode.
+  const [user, setUser] = useState<AuthUser | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -115,7 +120,14 @@ export default function HomePage() {
       .then((res) => {
         if (!cancelled && res.status === 401) {
           setAuthRequired(true);
+          return null;
         }
+        return res.ok ? res.json() : null;
+      })
+      .then((me: AuthUser | null) => {
+        // `/auth/me` answers with the anonymous `local` user when auth is off;
+        // that is not someone who can sign out, so leave the footer empty.
+        if (!cancelled && me && me.id !== "local") setUser(me);
       })
       .catch(() => {});
     return () => {
@@ -134,7 +146,7 @@ export default function HomePage() {
   // thread comes from CopilotChat's own threadId prop.
   // OnStateChanged subscription ensures agent.state triggers re-renders
   // so we can detect the first exchange for sidebar title refresh.
-  const { agent } = useAgent({
+  const { agent, isReady } = useAgent({
     updates: [UseAgentUpdate.OnStateChanged],
   });
 
@@ -147,6 +159,27 @@ export default function HomePage() {
   // CopilotKit proxy reference (which changes on every streaming update).
   const agentRef = useRef(agent);
   agentRef.current = agent;
+
+  // A run can outlive one SSE connection, so "no update for a while" is not
+  // proof the run is alive. Track the last update the agent pushed for the
+  // stale-stream watchdog below.
+  const lastEventAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    const ag = agentRef.current;
+    if (!ag?.subscribe) return;
+    const touch = () => {
+      lastEventAtRef.current = Date.now();
+    };
+    const subscription = ag.subscribe({
+      onEvent: touch,
+      onMessagesChanged: touch,
+      onStateChanged: touch,
+      onRunInitialized: touch,
+      onRunFinalized: touch,
+    });
+    return () => subscription.unsubscribe();
+  }, [isReady]);
 
   // Track whether title-refresh timers have been scheduled for this session.
   // Use a string (session ID) rather than a boolean so the flag resets
@@ -166,21 +199,35 @@ export default function HomePage() {
   // access to the latest agent methods without triggering on every render.
   useEffect(() => {
     if (!currentSessionId) return;
-    if (lastLoadedRef.current === currentSessionId) return;
 
     const ag = agentRef.current;
     if (!ag) return;
 
     let cancelled = false;
+    let syncing = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
-    async function loadHistory() {
+    const intervals: ReturnType<typeof setInterval>[] = [];
+
+    // Fetch the checkpointer's state and reconcile the client with it.
+    // `force` replaces the client list whatever its length — used for a
+    // session switch, and by the watchdog when the stream is presumed dead.
+    // Otherwise only a longer server list wins, so a live stream is never
+    // fought.
+    async function syncFromServer({ force = false }: { force?: boolean } = {}) {
+      if (syncing || cancelled) return;
+      syncing = true;
       try {
         const res = await fetch(
           `/api/sessions/${currentSessionId}/state`
         );
         if (!res.ok || cancelled) return;
         const { messages, async_tasks } = await res.json();
-        if (!cancelled && messages.length > 0) {
+        if (cancelled) return;
+        const clientCount = ag.messages?.length ?? 0;
+        if (
+          messages.length > 0 &&
+          (force || shouldReplace(clientCount, messages.length))
+        ) {
           ag.setMessages(messages);
           // The CopilotKit runner replays compacted historic run events on
           // agent connect, which can replace the client message list with a
@@ -195,8 +242,14 @@ export default function HomePage() {
           }, 1500);
           timers.push(reassert);
         }
-        if (!cancelled && async_tasks && Object.keys(async_tasks).length > 0) {
-          ag.setState({ ...ag.state, async_tasks });
+        if (async_tasks && Object.keys(async_tasks).length > 0) {
+          // A redundant setState would fire onStateChanged and make a dead
+          // stream look alive to the watchdog — only write a real change.
+          if (
+            JSON.stringify(async_tasks) !== JSON.stringify(ag.state?.async_tasks)
+          ) {
+            ag.setState({ ...ag.state, async_tasks });
+          }
         }
         // Only mark as loaded after successful fetch — prevents React Strict
         // Mode double-invocation from skipping the real load.
@@ -205,13 +258,39 @@ export default function HomePage() {
         }
       } catch (err) {
         console.warn("Failed to load thread history:", err);
+      } finally {
+        syncing = false;
       }
     }
-    loadHistory();
+
+    // A run can outlive one SSE connection (a 61-minute run did): poll the
+    // checkpointer so a dropped stream catches up on its own.
+    lastEventAtRef.current = Date.now();
+    if (lastLoadedRef.current !== currentSessionId) {
+      syncFromServer({ force: true });
+    }
+    intervals.push(
+      setInterval(() => {
+        syncFromServer();
+      }, SYNC_INTERVAL_MS)
+    );
+
+    // If the client has gone quiet for two minutes while a run is in
+    // flight, the stream is dead — and the running flag itself may be stuck
+    // true. Force a reconcile instead of waiting for a longer server list.
+    intervals.push(
+      setInterval(() => {
+        if (isStale(lastEventAtRef.current, Date.now(), Boolean(ag.isRunning))) {
+          lastEventAtRef.current = Date.now();
+          syncFromServer({ force: true });
+        }
+      }, SYNC_INTERVAL_MS)
+    );
 
     return () => {
       cancelled = true;
       for (const t of timers) clearTimeout(t);
+      for (const t of intervals) clearInterval(t);
     };
   }, [currentSessionId]);
 
@@ -271,7 +350,8 @@ export default function HomePage() {
   if (authRequired) {
     return (
       <LoginGate
-        onAuthenticated={() => {
+        onAuthenticated={(me) => {
+          setUser(me);
           setAuthRequired(false);
           refreshSessions();
         }}
@@ -315,6 +395,12 @@ export default function HomePage() {
           <SessionList />
           <SubAgentMonitor threadId={currentSessionId} />
         </>
+      }
+      sidebarFooter={
+        // A reload, not a state reset: the session list, the CopilotKit
+        // agent binding and the artifact panel are all scoped to the account
+        // that just left, and stale per-user data must not survive the switch.
+        <LogoutButton user={user} onLoggedOut={() => window.location.reload()} />
       }
       artifactContent={<ArtifactPanel sessionId={currentSessionId} />}
     />
