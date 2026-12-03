@@ -125,6 +125,68 @@ async def test_contrast_returns_its_file_and_refreshes_de_csv(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_celltype_loop_leaves_every_table_and_a_full_de_csv(
+    tmp_path, monkeypatch
+):
+    """The 61-minute failure: each run clobbered the previous, and de.csv too.
+
+    Observed live as ``de.csv`` shrinking from 779 KB to 147 bytes, so the next
+    report would have shown a one-row "latest run". Two celltypes must end with
+    two distinct tables, each complete, and ``de.csv`` a copy of the last one —
+    never a merge and never a truncation.
+    """
+    (tmp_path / "seurat_object.qs2").write_bytes(b"")
+    rows = {"CD8_GZMK": 9313, "Tregs": 4211}
+    current = {"name": None, "n": 0}
+
+    async def fake_workdir(_session_id):
+        return tmp_path
+
+    async def fake_call(rfunction, args, **kwargs):
+        if rfunction != ".setup":
+            return {"groups": ["responder:control"], "n_rows": current["n"],
+                    "top_genes": {}, "commands": []}
+        # The caller's out_csv tells the fake R which file this run writes.
+        code = args.get("code", "")
+        for celltype, n in rows.items():
+            if f"de.{celltype}.responder_vs_control.csv" in code:
+                out = tmp_path / "differential-output" / (
+                    f"de.{celltype}.responder_vs_control.csv"
+                )
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text("gene,avg_log2FC\n" + "".join(
+                    f"g{i},1.0\n" for i in range(n)
+                ))
+                current.update(name=out, n=n)
+        return None
+
+    monkeypatch.setattr(seurat_prep, "workdir", fake_workdir)
+    monkeypatch.setattr(seurat_prep, "call_rfunction", fake_call)
+
+    for celltype in rows:
+        result = await seurat_prep.run_de(
+            session_id="s",
+            params=json.dumps(
+                {"group_by": "Response", "ident_1": "responder", "ident_2": "control"}
+            ),
+            prefix=celltype,
+        )
+        assert result["status"] == "success", result
+
+    de_dir = tmp_path / "differential-output"
+    # Each celltype kept its own complete table.
+    for celltype, n in rows.items():
+        path = de_dir / f"de.{celltype}.responder_vs_control.csv"
+        assert path.exists(), path
+        assert len(path.read_text().splitlines()) - 1 == n, path
+    # de.csv copies the LAST run in full — not a fragment, not a merge.
+    last_celltype, last_n = list(rows.items())[-1]
+    latest = (de_dir / "de.csv").read_text()
+    assert len(latest.splitlines()) - 1 == last_n
+    assert latest == (de_dir / f"de.{last_celltype}.responder_vs_control.csv").read_text()
+
+
+@pytest.mark.asyncio
 async def test_geneset_still_writes_the_enrichment_input(tmp_path, monkeypatch):
     (tmp_path / "seurat_object.qs2").write_bytes(b"")
     seen = []
