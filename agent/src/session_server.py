@@ -12,9 +12,13 @@ SQLite calls are blocking so we delegate them to a thread pool via
 from __future__ import annotations
 
 import asyncio
+import hmac
+import inspect
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
@@ -28,10 +32,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langgraph_sdk import get_client
 from starlette.background import BackgroundTask
+from src import users
 from src.auto_check_async_tasks import OPEN_STATUSES, updated_task
 from src.config import AGENT_URL
 from src.mcp_server import MCP_SERVER
 from src.mcp_server import artifacts
+from src.mcp_server import identity
 from src.mcp_server import remote_base
 from src.sqlite_checkpointer import (
     _db_path,
@@ -561,8 +567,117 @@ async def _shows(client, thread_id: str, tasks: dict) -> bool:
                for tid, t in tasks.items())
 
 
+_INTERNAL_SECRET = secrets.token_hex(16)
+_PUBLIC_PATHS = frozenset(
+    {
+        "/auth/register",
+        "/auth/login",
+        "/auth/logout",
+        "/ok",
+        "/info",
+        "/docs",
+        "/openapi.json",
+        "/redoc",
+        "/metrics",
+    }
+)
+_THREAD_PATH_RE = re.compile(r"^/threads/([^/]+)(?:/|$)")
+_RESOURCE_SESSION_RE = re.compile(r"(?:^|/)\.smart-cyto/([^/]+)(?:/|$)")
+_RESOURCE_USER_RE = re.compile(r"(?:^|/)users/([^/]+)(?:/|$)")
+
+
+_LOCAL_USER_DICT = {
+    "id": users.LOCAL_USER_ID,
+    "username": users.LOCAL_USER_ID,
+    "role": "user",
+    "created_at": None,
+    "disabled": False,
+}
+
+
+def _is_internal_request(scope: dict, headers: dict[str, str]) -> bool:
+    if scope.get("root_path") == "/noauth":
+        return True
+    provided = headers.get("x-sc-internal", "")
+    if provided and hmac.compare_digest(provided, _INTERNAL_SECRET):
+        return True
+    env_tok = os.environ.get("SC_INTERNAL_TOKEN", "").strip()
+    if env_tok and provided and hmac.compare_digest(provided, env_tok):
+        return True
+    return False
+
+
+class _AuthMiddleware:
+    """Resolve user identity per request and guard LangGraph ``/threads/{id}`` ownership."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        headers = {
+            k.decode("latin1").lower(): v.decode("latin1")
+            for k, v in (scope.get("headers") or [])
+        }
+
+        if path in _PUBLIC_PATHS or _is_internal_request(scope, headers):
+            await self.app(scope, receive, send)
+            return
+
+        mode = users.auth_mode()
+        user: dict | None = None
+
+        if mode == "off":
+            user = dict(_LOCAL_USER_DICT)
+        else:
+            bearer = identity._extract_bearer(headers.get("authorization", ""))
+            if bearer is not None:
+                user = await asyncio.to_thread(users.resolve_token, bearer)
+                if user is None:
+                    await identity._send_json(send, 401, {"detail": "Invalid token"})
+                    return
+            else:
+                cookie_tok = identity._parse_cookie(
+                    headers.get("cookie", ""), users.SESSION_COOKIE
+                )
+                if cookie_tok:
+                    user = await asyncio.to_thread(users.resolve_token, cookie_tok)
+                    if user is None and mode == "required":
+                        await identity._send_json(
+                            send, 401, {"detail": "Invalid or expired session"}
+                        )
+                        return
+                if user is None:
+                    if mode == "required":
+                        await identity._send_json(
+                            send, 401, {"detail": "Authentication required"}
+                        )
+                        return
+                    user = dict(_LOCAL_USER_DICT)
+
+        # Refuse access to any /threads/{id}... owned by a different user.
+        m = _THREAD_PATH_RE.match(path)
+        if m and m.group(1) != "search":
+            tid = m.group(1)
+            row = await asyncio.to_thread(get_session, tid)
+            if row is not None and row.get("user_id") != user["id"]:
+                await identity._send_json(send, 404, {"detail": "Session not found"})
+                return
+
+        scope.setdefault("state", {})["user"] = user
+        token = identity._CURRENT_USER.set(user["id"])
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            identity._CURRENT_USER.reset(token)
+
+
 async def _reconcile_forever() -> None:
-    client = get_client(url=AGENT_URL)
+    client = get_client(url=AGENT_URL, headers={"x-sc-internal": _INTERNAL_SECRET})
     while True:
         try:
             closed = await _reconcile_once(client)
@@ -585,6 +700,93 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Session Server", version="0.1.0", lifespan=lifespan)
+app.add_middleware(_AuthMiddleware)
+
+
+def _request_user(request: Request) -> dict:
+    user = getattr(request.state, "user", None)
+    if user is None:
+        return users.ensure_local_user()
+    return user
+
+
+def _request_user_id(request: Request) -> str:
+    return _request_user(request)["id"]
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=users.SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+async def _assert_session_owner(session_id: str, user_id: str) -> None:
+    """Raise 404 if ``session_id`` exists in the sessions table for another user."""
+    row = await asyncio.to_thread(get_session, session_id)
+    if row is not None and row.get("user_id") != user_id:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+
+# ---------------------------------------------------------------------------
+# Auth routes: /auth/register, /auth/login, /auth/logout, /auth/me
+# ---------------------------------------------------------------------------
+
+
+@app.post("/auth/register")
+async def handle_register(request: Request):
+    if not users.allow_signup():
+        raise HTTPException(status_code=403, detail="Signup is disabled")
+    body = await request.json() if await request.body() else {}
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    try:
+        user = await asyncio.to_thread(users.create_user, username, password)
+    except ValueError as e:
+        msg = str(e)
+        status = 409 if "already exists" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg)
+    token = await asyncio.to_thread(users.issue_token, user["id"], "session")
+    resp = JSONResponse({"token": token, "user": user}, status_code=201)
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/auth/login")
+async def handle_login(request: Request):
+    body = await request.json() if await request.body() else {}
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    user = await asyncio.to_thread(users.authenticate, username, password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = await asyncio.to_thread(users.issue_token, user["id"], "session")
+    resp = JSONResponse({"token": token, "user": user})
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/auth/logout")
+async def handle_logout(request: Request):
+    tok = identity._extract_bearer(request.headers.get("authorization", ""))
+    if not tok:
+        tok = request.cookies.get(users.SESSION_COOKIE)
+    if tok:
+        await asyncio.to_thread(users.revoke_token, tok)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=users.SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.get("/auth/me")
+async def handle_auth_me(request: Request):
+    user = _request_user(request)
+    if user.get("id") == users.LOCAL_USER_ID:
+        user = await asyncio.to_thread(users.ensure_local_user)
+    return JSONResponse(user)
 
 
 # ---------------------------------------------------------------------------
@@ -611,15 +813,31 @@ def _session_has_files(session_id: str) -> bool:
         return False
 
 
-async def _session_has_files_remote(session_id: str) -> bool:
+def _remote_identity_headers(request: Request | None, user_id: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if request is not None:
+        auth = request.headers.get("authorization")
+        if auth:
+            headers["authorization"] = auth
+    if user_id:
+        headers["x-smart-cyto-user"] = user_id
+    return headers
+
+
+async def _session_has_files_remote(
+    session_id: str,
+    request: Request | None = None,
+    user_id: str = users.LOCAL_USER_ID,
+) -> bool:
     """`_session_has_files` on the MCP server, via one-line listings.
 
     Remote listings are always 200 (an unknown session is an empty list), so
     something listed is the answer; a failed request is said to have none.
     """
     try:
+        headers = _remote_identity_headers(request, user_id)
         async with httpx.AsyncClient(timeout=10) as client:
-            res = await client.get(f"{REMOTE}/artifacts/{session_id}")
+            res = await client.get(f"{REMOTE}/artifacts/{session_id}", headers=headers)
         return bool(res.json()) if res.status_code == 200 else False
     except Exception:
         return False
@@ -629,18 +847,21 @@ async def _session_has_files_remote(session_id: str) -> bool:
 async def handle_list_sessions(request: Request):
     limit = int(request.query_params.get("limit", 50))
     offset = int(request.query_params.get("offset", 0))
+    user_id = _request_user_id(request)
 
     def _list() -> list[dict]:
         # A session driven straight through the platform API never bumps
         # updated_at, so its row alone can't say whether it is empty. The
         # filesystem can — and the UI needs that to tell an unused row from
         # a real session whose transcript it cannot load.
+        if "user_id" in inspect.signature(list_sessions).parameters:
+            return list_sessions(limit=limit, offset=offset, user_id=user_id)
         return list_sessions(limit=limit, offset=offset)
 
     rows = await asyncio.to_thread(_list)
     for row in rows:
         row["has_files"] = await (
-            _session_has_files_remote(row["thread_id"]) if REMOTE
+            _session_has_files_remote(row["thread_id"], request, user_id) if REMOTE
             else asyncio.to_thread(_session_has_files, row["thread_id"])
         )
     return JSONResponse(rows)
@@ -656,11 +877,15 @@ async def handle_create_session(request: Request):
     body = await request.json() if await request.body() else {}
     thread_id = body.get("thread_id") or str(uuid.uuid4())
     name = _extract_name(body)
+    user_id = _request_user_id(request)
 
     def _create():
-        return upsert_session(thread_id, name=name)
+        return upsert_session(thread_id, name=name, user_id=user_id)
 
-    session = await asyncio.to_thread(_create)
+    try:
+        session = await asyncio.to_thread(_create)
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse(session, status_code=201)
 
 
@@ -670,8 +895,9 @@ async def handle_create_session(request: Request):
 
 
 @app.get("/sessions/{thread_id}")
-async def handle_get_session(thread_id: str):
-    session = await asyncio.to_thread(get_session, thread_id)
+async def handle_get_session(thread_id: str, request: Request):
+    user_id = _request_user_id(request)
+    session = await asyncio.to_thread(get_session, thread_id, user_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse(session)
@@ -686,14 +912,17 @@ async def handle_get_session(thread_id: str):
 async def handle_update_session(thread_id: str, request: Request):
     body = await request.json() if await request.body() else {}
     name = _extract_name(body)
+    user_id = _request_user_id(request)
 
     def _update():
-        session = get_session(thread_id)
-        if session is None:
-            return upsert_session(thread_id, name=name)
-        return upsert_session(thread_id, name=name)
+        existing = get_session(thread_id, user_id=user_id)
+        if existing is None:
+            return None
+        return upsert_session(thread_id, name=name, user_id=user_id)
 
     session = await asyncio.to_thread(_update)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse(session)
 
 
@@ -703,8 +932,9 @@ async def handle_update_session(thread_id: str, request: Request):
 
 
 @app.delete("/sessions/{thread_id}")
-async def handle_delete_session(thread_id: str):
-    ok = await asyncio.to_thread(delete_session, thread_id)
+async def handle_delete_session(thread_id: str, request: Request):
+    user_id = _request_user_id(request)
+    ok = await asyncio.to_thread(delete_session, thread_id, user_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse({"ok": True})
@@ -725,19 +955,29 @@ def _is_allowed_resource(file_path: Path) -> bool:
 
 @app.api_route("/resource/{path:path}", methods=["GET", "HEAD"])
 async def handle_get_resource(path: str, request: Request):
+    user_id = _request_user_id(request)
+    # Refuse paths pointing at another user's isolated tree or session.
+    um = _RESOURCE_USER_RE.search(path)
+    if um and um.group(1) != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    sm = _RESOURCE_SESSION_RE.search(path)
+    if sm:
+        await _assert_session_owner(sm.group(1), user_id)
     if REMOTE:
-        return await _proxy(request, f"/resource/{path}")
+        return await _proxy(request, f"/resource/{path}", user_id=user_id)
     try:
         file_path = await asyncio.to_thread(artifacts.resource_file, path)
     except artifacts.ArtifactError as e:
         raise HTTPException(e.status_code, e.detail)
-    return artifacts.file_response(file_path)
+    return artifacts.file_response(file_path, head=request.method == "HEAD")
 
 
 @app.get("/artifacts/{session_id}")
 async def handle_list_artifacts(session_id: str, request: Request):
+    user_id = _request_user_id(request)
     if REMOTE:
-        return await _proxy(request, f"/artifacts/{session_id}")
+        await _assert_session_owner(session_id, user_id)
+        return await _proxy(request, f"/artifacts/{session_id}", user_id=user_id)
     try:
         listing = await asyncio.to_thread(artifacts.list_artifacts, session_id)
     except artifacts.ArtifactError as e:
@@ -747,20 +987,29 @@ async def handle_list_artifacts(session_id: str, request: Request):
 
 @app.get("/artifacts/{session_id}/preview")
 async def handle_preview_artifact(session_id: str, request: Request, path: str = ""):
+    user_id = _request_user_id(request)
     if REMOTE:
-        return await _proxy(request, f"/artifacts/{session_id}/preview", path)
+        await _assert_session_owner(session_id, user_id)
+        return await _proxy(
+            request, f"/artifacts/{session_id}/preview", path, user_id=user_id
+        )
     try:
-        # Both the validation and the read go through the thread, like every
-        # other filesystem call here: `langgraph dev` wraps the app in
-        # blockbuster, and `Path.resolve()` is a blocking `os.readlink` the
-        # moment a path component is a symlink.
+        # Both the validation (including ownership) and the read go through the
+        # thread, like every other filesystem call here: `langgraph dev` wraps
+        # the app in blockbuster, and `Path.resolve()` is a blocking
+        # `os.readlink` the moment a path component is a symlink.
         body = await asyncio.to_thread(artifacts.read_preview, session_id, path)
     except artifacts.ArtifactError as e:
         raise HTTPException(e.status_code, e.detail)
     return JSONResponse(body)
 
 
-async def _proxy(request: Request, path: str, query_path: str | None = None) -> Response:
+async def _proxy(
+    request: Request,
+    path: str,
+    query_path: str | None = None,
+    user_id: str = users.LOCAL_USER_ID,
+) -> Response:
     """Forward to the MCP server's copy of `path`; its status and body pass through.
 
     The body is streamed, never buffered: a download is the 382 MB object as
@@ -773,7 +1022,10 @@ async def _proxy(request: Request, path: str, query_path: str | None = None) -> 
     url = f"{REMOTE}{path}"
     if query_path is not None:
         url += f"?path={quote(query_path)}"
-    upstream, client = await _request_upstream(url, request.headers.get("range"))
+    extra_headers = _remote_identity_headers(request, user_id)
+    upstream, client = await _request_upstream(
+        url, request.headers.get("range"), extra_headers
+    )
     passed = {k: v for k, v in upstream.headers.items() if k in _PROXIED_HEADERS}
     try:
         if request.method == "HEAD":
@@ -793,7 +1045,9 @@ async def _proxy(request: Request, path: str, query_path: str | None = None) -> 
 
 
 async def _request_upstream(
-    url: str, range_header: str | None
+    url: str,
+    range_header: str | None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[httpx.Response, httpx.AsyncClient]:
     """GET `url` from the MCP server, still streaming; a 502 when it cannot.
 
@@ -802,7 +1056,9 @@ async def _request_upstream(
     the whole file.
     """
     client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=300.0))
-    headers = {"range": range_header} if range_header else {}
+    headers = dict(extra_headers or {})
+    if range_header:
+        headers["range"] = range_header
     try:
         # Send an absolute URL to the base as-is; a relative one is joined on.
         upstream = await client.send(

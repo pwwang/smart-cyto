@@ -18,6 +18,23 @@ from src.mcp_server.utils import call_rfunction, workdir, write_samples_table
 
 # LoadSeuratSamples reads 10X/ParseBio directories or .h5 files (not RDS),
 # so each sample is a CellRanger-style triple: matrix, barcodes, features.
+def _has_celda() -> bool:
+    """decontX needs celda; it is optional in this R environment."""
+    if shutil.which("Rscript") is None:
+        return False
+    try:
+        return subprocess.run(
+            ["Rscript", "-e",
+             'quit(status=if (requireNamespace("celda", quietly=TRUE)) 0 else 1)'],
+            capture_output=True, timeout=60,
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+needs_celda = pytest.mark.skipif(not _has_celda(), reason="celda is required by decontX")
+
+
 WRITE_SAMPLE_R = """
 set.seed({seed})
 n_genes <- 50
@@ -127,6 +144,7 @@ async def test_load_rejects_samples_in_params(session_id):
 # ---------------------------------------------------------------------------
 
 
+@needs_celda
 @pytest.mark.asyncio
 async def test_load_then_qc_then_contam(session_id, tmp_path):
     await _write_samples(session_id, tmp_path)

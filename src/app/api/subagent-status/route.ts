@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
+import { forwardAuthHeaders } from "@/lib/auth";
 
 export async function POST(req: Request) {
   try {
@@ -9,13 +10,16 @@ export async function POST(req: Request) {
 
     if (!tasks?.length) return NextResponse.json({ statuses: {} });
 
+    const authHeaders = forwardAuthHeaders(req);
     const statuses: Record<string, string> = {};
 
     await Promise.all(
       tasks.map(async ({ task_id, thread_id, run_id }) => {
         try {
           const url = `${getAgentUrl()}/threads/${thread_id}/runs/${run_id}`;
-          const res = await fetch(url);
+          const res = Object.keys(authHeaders).length
+            ? await fetch(url, { headers: authHeaders })
+            : await fetch(url);
           if (res.ok) {
             const run = await res.json();
             const s = run.status;

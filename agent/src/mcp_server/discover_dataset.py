@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import http
+from src.mcp_server import http, identity
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
@@ -22,16 +22,34 @@ mcp = FastMCP(
     "SmartCyto Tools for dataset discovery",
     mount_path="/discover_dataset",
 )
+identity.install(mcp)
+
+
+def _is_foreign_user_path(path: Path) -> bool:
+    """Return True if ``path`` resolves into another user's isolated tree."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    mcp_root = Path(MCP_WORKDIR).resolve()
+    users_dir = mcp_root / "users"
+    uid = identity.current_user()
+    if resolved == users_dir or resolved.is_relative_to(users_dir):
+        if uid == "local":
+            return True
+        own_root = (users_dir / uid).resolve()
+        return not resolved.is_relative_to(own_root)
+    if uid != "local" and resolved.is_relative_to(mcp_root / ".smart-cyto"):
+        return True
+    return False
 
 
 def _resolve_path(path: str | Path) -> tuple[str, list[str]]:
     """Resolve a caller-supplied path to the first candidate that exists.
 
     ``~`` is expanded and an absolute path is used as-is. A relative path is
-    tried against the data directory (``SC_MCP_WORKING_DIRECTORY``) first and
-    the repo root second, because the MCP server subprocess runs with a
-    different CWD than the caller and the LLM writes either form. Both
-    candidates come from configured/file locations, never from the CWD.
+    tried against ``MCP_WORKDIR/prepared-data`` (shared read-only data) when it
+    exists, then ``MCP_WORKDIR``, then the repo root.
 
     Returns ``(path_to_scan, paths_tried)`` — ``paths_tried`` is non-empty
     only when no candidate existed, so the caller can name every path it
@@ -40,6 +58,12 @@ def _resolve_path(path: str | Path) -> tuple[str, list[str]]:
     candidate = Path(path).expanduser()
     if candidate.is_absolute():
         return str(candidate), []
+
+    prepared_dir = Path(MCP_WORKDIR) / "prepared-data"
+    if prepared_dir.is_dir():
+        prepared_candidate = prepared_dir / candidate
+        if prepared_candidate.exists():
+            return str(prepared_candidate), []
 
     tried = [str(Path(MCP_WORKDIR) / candidate), str(REPO_ROOT / candidate)]
     for p in tried:
@@ -59,6 +83,8 @@ def _discover_in_dir(path: str) -> list[dict]:
     seen_paths = set()
 
     def _check(path: str):
+        if _is_foreign_user_path(Path(path)):
+            return
         result = detect_format(path)
         if result is not None:
             reader, fmt_name = result
@@ -72,7 +98,7 @@ def _discover_in_dir(path: str) -> list[dict]:
                 if not Path(child).is_dir():
                     continue
 
-                if str(child) in seen_paths:
+                if str(child) in seen_paths or _is_foreign_user_path(child):
                     continue
 
                 try:
@@ -123,7 +149,9 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     if path in (".", "None"):
         path = None
 
-    path = path or MCP_WORKDIR
+    if not path:
+        prepared = Path(MCP_WORKDIR) / "prepared-data"
+        path = str(prepared) if prepared.is_dir() else MCP_WORKDIR
 
     # The MCP server subprocess runs with a different CWD (agent/ for STDIO
     # transport), so a caller's relative path must resolve against the data
@@ -131,6 +159,9 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     # repo root is the second candidate: "./workdir/<sample>" is a path the
     # LLM writes, and the repo root is what it is relative to.
     path, tried = _resolve_path(path)
+
+    if _is_foreign_user_path(Path(path)):
+        return {"error": "Access denied: cannot scan another user's directory."}
 
     try:
         found = _discover_in_dir(path)

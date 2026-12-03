@@ -71,60 +71,93 @@ _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     thread_id TEXT PRIMARY KEY,
     name TEXT,
+    user_id TEXT NOT NULL DEFAULT 'local',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )
 """
 
 
+def _ensure_user_id_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add ``user_id`` to pre-existing ``sessions`` tables."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "user_id" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'"
+        )
+
+
 def _get_conn() -> sqlite3.Connection:
     """Get a thread-local SQLite connection (auto-created on first use)."""
+    path = _db_path()
     conn = getattr(_conn_local, "conn", None)
-    if conn is None:
-        conn = sqlite3.connect(_db_path())
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(_SCHEMA_SQL)
-        conn.commit()
-        _conn_local.conn = conn
+    cached_path = getattr(_conn_local, "path", None)
+    if conn is not None and cached_path == path:
+        return conn
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(_SCHEMA_SQL)
+    _ensure_user_id_column(conn)
+    conn.commit()
+    _conn_local.path = path
+    _conn_local.conn = conn
     return conn
 
 
-def get_session(thread_id: str) -> dict | None:
-    """Return {thread_id, name, created_at, updated_at} or None."""
-    row = (
-        _get_conn()
-        .execute("SELECT thread_id, name, created_at, updated_at FROM sessions WHERE thread_id = ?", (thread_id,))
-        .fetchone()
-    )
-    if row is None:
-        return None
+def _row_to_session(row: tuple) -> dict:
     return {
         "thread_id": row[0],
         "name": row[1],
         "created_at": row[2],
         "updated_at": row[3],
+        "user_id": row[4],
     }
 
 
-def list_sessions(limit: int = 50, offset: int = 0) -> list[dict]:
-    """List sessions ordered by updated_at desc."""
+def get_session(thread_id: str, user_id: str | None = None) -> dict | None:
+    """Return {thread_id, name, created_at, updated_at, user_id} or None.
+
+    When ``user_id`` is provided, only returns the row if owned by that user.
+    """
+    conn = _get_conn()
+    if user_id is not None:
+        row = conn.execute(
+            "SELECT thread_id, name, created_at, updated_at, user_id "
+            "FROM sessions WHERE thread_id = ? AND user_id = ?",
+            (thread_id, user_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT thread_id, name, created_at, updated_at, user_id "
+            "FROM sessions WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return _row_to_session(row) if row is not None else None
+
+
+def list_sessions(
+    limit: int = 50,
+    offset: int = 0,
+    user_id: str = "local",
+) -> list[dict]:
+    """List sessions for ``user_id`` ordered by updated_at desc."""
     rows = (
         _get_conn()
         .execute(
-            "SELECT thread_id, name, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            (limit, offset),
+            "SELECT thread_id, name, created_at, updated_at, user_id "
+            "FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            (user_id, limit, offset),
         )
         .fetchall()
     )
-    return [
-        {
-            "thread_id": r[0],
-            "name": r[1],
-            "created_at": r[2],
-            "updated_at": r[3],
-        }
-        for r in rows
-    ]
+    return [_row_to_session(r) for r in rows]
 
 
 def _utcnow() -> str:
@@ -141,10 +174,13 @@ def _thread_created_at(conn: sqlite3.Connection, thread_id: str) -> str | None:
     created_at == updated_at as "empty, never-used thread" and hides it.
     Backfill from the earliest checkpoint instead so real threads stay visible.
     """
-    row = conn.execute(
-        "SELECT checkpoint FROM checkpoints WHERE thread_id = ? ORDER BY rowid ASC LIMIT 1",
-        (thread_id,),
-    ).fetchone()
+    try:
+        row = conn.execute(
+            "SELECT checkpoint FROM checkpoints WHERE thread_id = ? ORDER BY rowid ASC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
     if row is None or not row[0]:
         return None
     try:
@@ -154,32 +190,49 @@ def _thread_created_at(conn: sqlite3.Connection, thread_id: str) -> str | None:
         return None
 
 
-def upsert_session(thread_id: str, name: str | None = None) -> dict:
-    """Insert or update a session row. Returns the session dict."""
+def upsert_session(
+    thread_id: str,
+    name: str | None = None,
+    user_id: str = "local",
+) -> dict:
+    """Insert or update a session row scoped to ``user_id``.
+
+    Raises ``PermissionError`` if ``thread_id`` already belongs to a different user.
+    """
     now = _utcnow()
     conn = _get_conn()
     existing = conn.execute(
-        "SELECT thread_id, name, created_at FROM sessions WHERE thread_id = ?",
+        "SELECT thread_id, name, created_at, user_id FROM sessions WHERE thread_id = ?",
         (thread_id,),
     ).fetchone()
     if existing:
+        if existing[3] != user_id:
+            raise PermissionError("Session belongs to another user")
         conn.execute(
-            "UPDATE sessions SET name = COALESCE(?, name), updated_at = ? WHERE thread_id = ?",
-            (name, now, thread_id),
+            "UPDATE sessions SET name = COALESCE(?, name), updated_at = ? "
+            "WHERE thread_id = ? AND user_id = ?",
+            (name, now, thread_id, user_id),
         )
     else:
         created = _thread_created_at(conn, thread_id) or now
         conn.execute(
-            "INSERT INTO sessions (thread_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (thread_id, name, created, now),
+            "INSERT INTO sessions (thread_id, name, user_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (thread_id, name, user_id, created, now),
         )
     conn.commit()
-    return get_session(thread_id)  # type: ignore[return-value]
+    return get_session(thread_id, user_id=user_id)  # type: ignore[return-value]
 
 
-def delete_session(thread_id: str) -> bool:
-    """Delete a session row. Returns True if it existed."""
+def delete_session(thread_id: str, user_id: str | None = None) -> bool:
+    """Delete a session row (optionally scoped to ``user_id``). Returns True if deleted."""
     conn = _get_conn()
-    cur = conn.execute("DELETE FROM sessions WHERE thread_id = ?", (thread_id,))
+    if user_id is not None:
+        cur = conn.execute(
+            "DELETE FROM sessions WHERE thread_id = ? AND user_id = ?",
+            (thread_id, user_id),
+        )
+    else:
+        cur = conn.execute("DELETE FROM sessions WHERE thread_id = ?", (thread_id,))
     conn.commit()
     return cur.rowcount > 0

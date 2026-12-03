@@ -11,7 +11,8 @@
     "celltype_annotation": "./src/subagents/celltype_annotation.py:graph",
     "differential_agent": "./src/subagents/differential.py:graph",
     "mutate_agent": "./src/subagents/mutate.py:graph",
-    "insights_agent": "./src/subagents/insights.py:graph"
+    "insights_agent": "./src/subagents/insights.py:graph",
+    "suggest_agent": "./src/subagents/suggest.py:graph"
   },
   "env": "../.env",
   "checkpointer": {

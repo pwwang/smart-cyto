@@ -114,8 +114,44 @@ describe("SubAgentMonitor", () => {
     expect(fetchMock.mock.calls.some(([url]) => url === "/api/subagent-result")).toBe(false);
   });
 
-  it("shows the fetch error inside the popup", async () => {
+  it("sends the task's graph id so the route can heal a lost registry entry", async () => {
+    mocks.tasks = {
+      "task-1": task({ agent_name: "insights_agent", status: "completed" }),
+    };
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ messages: [] }) });
+
+    render(<SubAgentMonitor threadId="thread-1" />);
+    fireEvent.click(screen.getByText("insights_agent"));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url]) => url === "/api/subagent-result"
+      );
+      expect(call).toBeTruthy();
+      expect(JSON.parse(call![1].body)).toEqual({
+        thread_id: "thread-1",
+        graph_id: "insights_agent",
+      });
+    });
+  });
+
+  it("omits graph_id when agent_name is not a graph key", async () => {
     mocks.tasks = { "task-1": task({ status: "completed" }) };
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ messages: [] }) });
+
+    render(<SubAgentMonitor threadId="thread-1" />);
+    fireEvent.click(screen.getByText("seurat_qc_agent"));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url]) => url === "/api/subagent-result"
+      );
+      expect(call).toBeTruthy();
+      expect(JSON.parse(call![1].body)).toEqual({ thread_id: "thread-1" });
+    });
+  });
+
+  it("shows the fetch error inside the popup", async () => {    mocks.tasks = { "task-1": task({ status: "completed" }) };
     fetchMock.mockResolvedValue({
       ok: false,
       json: async () => ({ error: "backend exploded" }),

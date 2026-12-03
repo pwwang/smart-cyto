@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
+import { forwardAuthHeaders } from "@/lib/auth";
 
 /**
  * Proxy /resource/* to the agent server's plot endpoint — filesystem-backed
@@ -19,7 +20,12 @@ export async function GET(
     .map(encodeURIComponent)
     .join("/")}`;
   try {
-    const res = await fetch(target);
+    const headers: Record<string, string> = { ...forwardAuthHeaders(req) };
+    const range = req.headers?.get("range");
+    if (range) headers.range = range;
+    const res = Object.keys(headers).length
+      ? await fetch(target, { headers })
+      : await fetch(target);
     return new Response(res.body, {
       status: res.status,
       headers: {

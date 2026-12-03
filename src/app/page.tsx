@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
 import { ArtifactPanel } from "@/components/artifact-panel";
+import { LoginGate } from "@/components/auth/login-gate";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
@@ -105,6 +106,22 @@ export default function HomePage() {
     sessions,
     refreshSessions,
   } = useSessionContext();
+
+  const [authRequired, setAuthRequired] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/auth/me", { credentials: "include" })
+      .then((res) => {
+        if (!cancelled && res.status === 401) {
+          setAuthRequired(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Get the agent for the current thread so we can restore message history
   // from the LangGraph checkpointer when switching sessions.
@@ -250,6 +267,17 @@ export default function HomePage() {
 
     titleTimerIdsRef.current = [interval, stop];
   }, [currentSessionId, sessions, refreshSessions, agent.state?.messages?.length]);
+
+  if (authRequired) {
+    return (
+      <LoginGate
+        onAuthenticated={() => {
+          setAuthRequired(false);
+          refreshSessions();
+        }}
+      />
+    );
+  }
 
   return (
     <SmartCytoLayout

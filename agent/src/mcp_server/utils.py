@@ -23,15 +23,18 @@ PREVIEW_ROWS = 10
 
 
 async def workdir(session_id: str) -> Path:
-    """Return and ensure the session working directory exists."""
-    d = Path(MCP_WORKDIR) / ".smart-cyto" / session_id
+    """Return and ensure the session working directory exists under the active user's root."""
+    d = session_dir(session_id)
     await asyncio.to_thread(d.mkdir, parents=True, exist_ok=True)
     return d
 
 
 def session_dir(session_id: str) -> Path:
     """The session working directory without creating it (sync readers)."""
-    return Path(MCP_WORKDIR) / ".smart-cyto" / session_id
+    from src.mcp_server import identity
+
+    uid = identity.effective_user(session_id)
+    return identity.user_root(uid) / ".smart-cyto" / session_id
 
 
 async def samples_table_path(session_id: str) -> Path:

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
+import { forwardAuthHeaders } from "@/lib/auth";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -57,6 +58,8 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
     const threadId = body.thread_id as string | undefined;
+    const graphId =
+      typeof body.graph_id === "string" ? body.graph_id : undefined;
 
     if (!threadId) {
       return NextResponse.json(
@@ -67,17 +70,58 @@ export async function POST(req: NextRequest) {
 
     // Fetch the subagent thread's state from the LangGraph server
     const stateUrl = `${getAgentUrl()}/threads/${encodeURIComponent(threadId)}/state`;
-    const stateRes = await fetch(stateUrl);
+    const authHeaders = forwardAuthHeaders(req);
+    const fetchState = () =>
+      Object.keys(authHeaders).length
+        ? fetch(stateUrl, { headers: authHeaders })
+        : fetch(stateUrl);
 
-    if (!stateRes.ok) {
-      return NextResponse.json(
-        { error: `Failed to fetch subagent thread state (${stateRes.status})` },
-        { status: 502 }
-      );
+    const stateRes = await fetchState();
+    let state: Record<string, unknown> | null = null;
+
+    // The LangGraph dev server's thread registry is process-local: a thread
+    // created by another server has checkpoints in the shared SQLite store but
+    // no registry entry, so /state answers 404. Re-register it with its graph
+    // binding (without one /state reads no checkpoint and returns 0 messages)
+    // and retry once. Only 404 heals — auth and server errors pass through.
+    if (!stateRes.ok && stateRes.status === 404 && graphId) {
+      const registerRes = await fetch(`${getAgentUrl()}/threads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders },
+        body: JSON.stringify({
+          thread_id: threadId,
+          metadata: { graph_id: graphId },
+        }),
+      });
+
+      if (registerRes.ok) {
+        const retryRes = await fetchState();
+        if (retryRes.ok) {
+          state = (await retryRes.json()) as Record<string, unknown>;
+          const retried = (state?.values as { messages?: unknown[] } | undefined)
+            ?.messages;
+          if (!retried || retried.length === 0) {
+            return NextResponse.json(
+              { error: "Subagent transcript unavailable" },
+              { status: 502 }
+            );
+          }
+        }
+      }
     }
 
-    const state = await stateRes.json();
-    const rawMessages = (state?.values?.messages ?? []) as Array<Record<string, unknown>>;
+    if (!state) {
+      if (!stateRes.ok) {
+        return NextResponse.json(
+          { error: `Failed to fetch subagent thread state (${stateRes.status})` },
+          { status: 502 }
+        );
+      }
+      state = (await stateRes.json()) as Record<string, unknown>;
+    }
+
+    const rawMessages = ((state?.values as { messages?: unknown } | undefined)
+      ?.messages ?? []) as Array<Record<string, unknown>>;
 
     // Filter system messages and convert to AG-UI format
     const messages = rawMessages

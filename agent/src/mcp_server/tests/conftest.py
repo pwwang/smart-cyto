@@ -131,3 +131,17 @@ def patch_workdir(monkeypatch, tmp_path):
         "src.mcp_server.utils.MCP_WORKDIR",
         str(tmp_path),
     )
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_auth(monkeypatch):
+    """Tests must not inherit the developer's `.env` auth settings.
+
+    `agent/../.env` sets SC_AUTH_MODE=required, which makes every unauthenticated
+    test client answer 401. The mode is read per request via `src.users.auth_mode`,
+    so pinning it here is enough. Tests that need a specific mode (test_isolation)
+    still override it with their own `monkeypatch.setenv`.
+    """
+    monkeypatch.setenv("SC_AUTH_MODE", "off")
+    monkeypatch.setenv("SC_TRUST_AGENT_HEADER", "false")
+    monkeypatch.setenv("SC_INTERNAL_TOKEN", "test-internal-token")

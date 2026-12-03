@@ -26,7 +26,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
 from src.config import WORKDIR
-from src.mcp_server import utils
+from src.mcp_server import identity, utils
 
 # How far below the session root the walk goes. Artifacts sit at the root
 # (samples.tsv, seurat_object.qs2) or one directory down (the daemon's
@@ -86,31 +86,51 @@ def classify_artifact(name: str) -> str:
     return _ARTIFACT_KINDS.get(Path(name).suffix.lower(), "internal")
 
 
-def is_allowed_resource(file_path: Path) -> bool:
-    """Plots and data live under the working directory or the MCP data dir.
+def is_allowed_resource(file_path: Path, uid: str | None = None) -> bool:
+    """Only files under the active user's own root may be served.
 
-    Restricting to these two trees prevents the endpoint from serving
-    arbitrary files from this host (e.g. /resource/etc/passwd).
+    Named users are confined to ``MCP_WORKDIR/users/<user_id>``; ``local`` uses
+    the legacy ``MCP_WORKDIR`` (excluding ``users/``) or ``WORKDIR``.
     """
     resolved = file_path.resolve()
-    return resolved.is_relative_to(Path(WORKDIR).resolve()) or resolved.is_relative_to(
-        Path(utils.MCP_WORKDIR).resolve()
-    )
+    uid = uid if uid is not None else identity.current_user()
+    if uid != "local":
+        return resolved.is_relative_to(identity.user_root(uid).resolve())
+    mcp_root = Path(utils.MCP_WORKDIR).resolve()
+    if resolved.is_relative_to(mcp_root):
+        return not resolved.is_relative_to(mcp_root / "users")
+    return resolved.is_relative_to(Path(WORKDIR).resolve())
+
+
+def _session_belongs_to_other_user(session_id: str, uid: str) -> bool:
+    """Return True if ``session_id`` has a row in the local sessions DB owned by another user."""
+    try:
+        from src.sqlite_checkpointer import _db_path, get_session
+
+        if not Path(_db_path()).is_file():
+            return False
+        row = get_session(session_id)
+        return row is not None and row.get("user_id") not in (None, uid)
+    except Exception:
+        return False
 
 
 def session_directory(session_id: str) -> Path:
     """The per-session directory the MCP tools write into (never created).
 
     The id arrives as a path segment, so anything that could climb out of
-    ``.smart-cyto`` is refused before it is joined on.
+    ``.smart-cyto`` or belongs to a different user is refused before joining.
     """
     parts = Path(session_id).parts
     if len(parts) != 1 or parts[0] in (".", ".."):
         raise ArtifactError(404, "Session not found")
-    return utils.session_dir(session_id)
+    uid = identity.effective_user(session_id)
+    if _session_belongs_to_other_user(session_id, uid):
+        raise ArtifactError(404, "Session not found")
+    return identity.user_root(uid) / ".smart-cyto" / session_id
 
 
-def collect_artifacts(session_dir: Path) -> list[dict]:
+def collect_artifacts(session_dir: Path, uid: str | None = None) -> list[dict]:
     """Walk a session directory and describe every file it holds.
 
     Filenames are not fixed beyond `seurat_object.qs2`/`.json`: the plot
@@ -133,7 +153,7 @@ def collect_artifacts(session_dir: Path) -> list[dict]:
                 # Same containment rule /resource/ serves under, tightened to
                 # the session root — which is also what drops a symlink
                 # pointing outside the session.
-                if not path.is_file() or not is_allowed_resource(path):
+                if not path.is_file() or not is_allowed_resource(path, uid):
                     continue
                 if not path.is_relative_to(root):
                     continue
@@ -164,7 +184,8 @@ def collect_artifacts(session_dir: Path) -> list[dict]:
 
 def list_artifacts(session_id: str) -> list[dict]:
     """The session's artifact listing; an unknown session lists nothing."""
-    return collect_artifacts(session_directory(session_id))
+    root = session_directory(session_id)
+    return collect_artifacts(root, identity.effective_user(session_id))
 
 
 def has_artifacts(session_id: str) -> bool:
@@ -311,6 +332,41 @@ def _preview(path: Path, rel_path: str) -> dict:
     return result
 
 
+def _migrated_resource(file_path: Path, uid: str) -> Path | None:
+    """The named user's copy of a legacy ``local`` resource path, if any.
+
+    Sessions created before per-user isolation carry ``/resource/.../.smart-cyto/
+    <session_id>/...`` links written under ``local``'s root. When the session
+    and its directory move into ``users/<uid>``, the transcript keeps the old
+    URL, so the relative path is looked up under the caller's own root. The
+    legacy path must address one session directory (no ``..``), and it must
+    not be a session owned by someone else; everything else is left alone.
+    """
+    if ".." in file_path.parts:
+        return None
+    legacy_root = Path(os.path.normpath(Path(utils.MCP_WORKDIR) / ".smart-cyto"))
+    try:
+        rel = Path(os.path.normpath(file_path)).relative_to(legacy_root)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if len(parts) < 2 or parts[0] in (".", ".."):
+        return None
+    session_id, rest = parts[0], parts[1:]
+    if _session_belongs_to_other_user(session_id, uid):
+        return None
+
+    sessions_root = identity.user_root(uid) / ".smart-cyto"
+    candidate = (sessions_root / session_id / Path(*rest)).resolve()
+    if (
+        is_allowed_resource(candidate)
+        and candidate.is_file()
+        and candidate.is_relative_to((sessions_root / session_id).resolve())
+    ):
+        return candidate
+    return None
+
+
 def resource_file(path: str) -> Path:
     """The file ``/resource/{path}`` names, or the refusal matching it."""
     # The URL path may not have a leading / (e.g. /resource/home/.../4.png).
@@ -319,6 +375,11 @@ def resource_file(path: str) -> Path:
         path = "/" + path
     file_path = Path(path)
     if not is_allowed_resource(file_path):
+        uid = identity.current_user()
+        if uid != "local":
+            migrated = _migrated_resource(file_path, uid)
+            if migrated is not None:
+                return migrated
         raise ArtifactError(403, "Forbidden")
     if not file_path.is_file():
         raise ArtifactError(404, "Resource not found")
@@ -423,5 +484,6 @@ def register_routes(mcp: FastMCP) -> None:
 
 
 def register(mcp: FastMCP) -> None:
+    identity.install(mcp)
     register_tools(mcp)
     register_routes(mcp)

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
+import { forwardAuthHeaders } from "@/lib/auth";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -70,16 +71,63 @@ function langChainToAGUIMessage(msg: Record<string, unknown>): Record<string, un
  *   DELETE /api/sessions/[id]             -> DELETE /sessions/[id] + DELETE /threads/[id]
  */
 
-async function proxyToAgent(path: string, options: RequestInit = {}) {
+async function proxyToAgent(
+  path: string,
+  options: RequestInit = {},
+  authHeaders: Record<string, string> = {}
+) {
   const url = `${getAgentUrl()}${path}`;
   const res = await fetch(url, {
     ...options,
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
       ...options.headers,
     },
   });
   return res;
+}
+
+/**
+ * Fetch a thread's state, repairing a missing dev-server registry entry.
+ *
+ * The LangGraph dev server's thread registry is process-local, so a thread
+ * seeded or created by another server (or before a restart) can have
+ * checkpoints in the shared SQLite store with no registry entry. Its
+ * `/threads/{id}/state` then answers 404 even though the transcript exists.
+ * `POST /threads` with the same id registers it — checkpoints are untouched —
+ * so retry the state call exactly once.
+ *
+ * A 404 alone does not mean the thread exists: `POST /threads` would happily
+ * conjure a registry entry for an id that never had a session, turning an
+ * unknown id into an empty 200 transcript. So register only after
+ * `GET /sessions/{id}` confirms a real session row. Only a 404 from the state
+ * call triggers any of this; any other failure (and a failed probe, POST or
+ * retry) is returned as-is.
+ */
+export async function fetchThreadState(
+  threadId: string,
+  authHeaders: Record<string, string> = {}
+): Promise<Response> {
+  const path = `/threads/${threadId}/state`;
+  const first = await proxyToAgent(path, {}, authHeaders);
+  if (first.status !== 404) return first;
+
+  const session = await proxyToAgent(`/sessions/${threadId}`, {}, authHeaders);
+  if (!session.ok) return first;
+
+  const registered = await proxyToAgent(
+    "/threads",
+    {
+      method: "POST",
+      body: JSON.stringify({ thread_id: threadId }),
+    },
+    authHeaders
+  );
+  if (!registered.ok) return first;
+
+  const retry = await proxyToAgent(path, {}, authHeaders);
+  return retry.ok ? retry : first;
 }
 
 /** Extract a clean session object from a LangGraph thread */
@@ -95,6 +143,7 @@ function threadToSession(thread: Record<string, unknown>) {
 
 export async function GET(req: NextRequest) {
   try {
+    const authHeaders = forwardAuthHeaders(req);
     const slug = req.nextUrl.pathname.replace("/api/sessions", "").replace(/^\//, "");
     const searchParams = req.nextUrl.searchParams;
 
@@ -102,7 +151,7 @@ export async function GET(req: NextRequest) {
       // GET /api/sessions/{id}/state -> GET /threads/{id}/state
       if (slug.endsWith("/state")) {
         const threadId = slug.replace("/state", "");
-        const stateRes = await proxyToAgent(`/threads/${threadId}/state`);
+        const stateRes = await fetchThreadState(threadId, authHeaders);
         if (!stateRes.ok) {
           return NextResponse.json(
             { error: "Failed to fetch thread state" },
@@ -119,13 +168,16 @@ export async function GET(req: NextRequest) {
       }
 
       // GET /api/sessions/{id} -> GET /sessions/{id} (SQLite)
-      const res = await proxyToAgent(`/sessions/${slug}`);
+      const res = await proxyToAgent(`/sessions/${slug}`, {}, authHeaders);
       if (res.ok) {
         const session = await res.json();
         return NextResponse.json(session);
       }
+      if (res.status === 401) {
+        return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+      }
       // Fall back to platform /threads for threads created before this fix
-      const threadRes = await proxyToAgent(`/threads/${slug}`);
+      const threadRes = await proxyToAgent(`/threads/${slug}`, {}, authHeaders);
       if (!threadRes.ok) {
         return NextResponse.json(
           { error: "Session not found" },
@@ -141,8 +193,13 @@ export async function GET(req: NextRequest) {
 
       // Primary: SQLite-backed /sessions endpoint
       const sqliteRes = await proxyToAgent(
-        `/sessions?limit=${limit}&offset=${offset}`
+        `/sessions?limit=${limit}&offset=${offset}`,
+        {},
+        authHeaders
       );
+      if (sqliteRes.status === 401) {
+        return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+      }
 
       let sessions: Array<Record<string, unknown>> = [];
       const seenThreadIds = new Set<string>();
@@ -159,8 +216,14 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      // Fallback: platform /threads/search for threads not in SQLite yet
-      // (e.g. threads created before the sessions table was added)
+      // Only backfill untitled/legacy platform threads when unauthenticated
+      // (local mode); authenticated users strictly see their own SQLite rows,
+      // while still checking thread_exists against the platform set.
+      const isAuthenticated = Boolean(
+        authHeaders.authorization || authHeaders.cookie?.includes("sc_session=")
+      );
+
+      // Fallback: platform /threads/search for thread_exists (and local backfill)
       try {
         const platformRes = await proxyToAgent("/threads/search", {
           method: "POST",
@@ -172,7 +235,7 @@ export async function GET(req: NextRequest) {
             sort_by: "updated_at",
             sort_order: "desc",
           }),
-        });
+        }, authHeaders);
         if (platformRes.ok) {
           const threads = await platformRes.json();
           // Collected before any filtering: existence is a property of the
@@ -180,59 +243,61 @@ export async function GET(req: NextRequest) {
           for (const t of Array.isArray(threads) ? threads : []) {
             if (t.thread_id) threadIds.add(t.thread_id as string);
           }
-          const platformThreads = (Array.isArray(threads) ? threads : []).filter(
-            (t: Record<string, unknown>) => {
+          if (!isAuthenticated) {
+            const platformThreads = (Array.isArray(threads) ? threads : []).filter(
+              (t: Record<string, unknown>) => {
+                const metadata = (t.metadata as Record<string, unknown>) || {};
+                const graphId = metadata.graph_id;
+                return !graphId || graphId === "main_agent";
+              }
+            );
+
+            // Filter out suggestion threads
+            const SUGGESTION_MARKER = "Suggest what the user could say next";
+            const suggestionIds = new Set<string>();
+
+            for (const t of platformThreads) {
+              const tid = t.thread_id as string;
+              if (seenThreadIds.has(tid)) continue; // already have this one
               const metadata = (t.metadata as Record<string, unknown>) || {};
-              const graphId = metadata.graph_id;
-              return !graphId || graphId === "main_agent";
-            }
-          );
-
-          // Filter out suggestion threads
-          const SUGGESTION_MARKER = "Suggest what the user could say next";
-          const suggestionIds = new Set<string>();
-
-          for (const t of platformThreads) {
-            const tid = t.thread_id as string;
-            if (seenThreadIds.has(tid)) continue; // already have this one
-            const metadata = (t.metadata as Record<string, unknown>) || {};
-            if (metadata.name) {
-              // Titled threads from platform that aren't in SQLite yet:
-              // backfill into sessions table
+              if (metadata.name) {
+                // Titled threads from platform that aren't in SQLite yet:
+                // backfill into sessions table
+                sessions.push(threadToSession(t));
+                seenThreadIds.add(tid);
+                continue;
+              }
+              // Check for suggestion threads
+              try {
+                const stateRes = await proxyToAgent(`/threads/${tid}/state`, {}, authHeaders);
+                if (stateRes.ok) {
+                  const state = await stateRes.json();
+                  const messages = (state?.values?.messages ?? []) as Array<
+                    Record<string, unknown>
+                  >;
+                  const firstHuman = messages.find(
+                    (m) =>
+                      m.type === "human" && typeof m.content === "string"
+                  );
+                  if (
+                    firstHuman &&
+                    (firstHuman.content as string).startsWith(SUGGESTION_MARKER)
+                  ) {
+                    suggestionIds.add(tid);
+                    continue;
+                  }
+                }
+              } catch {
+                // Can't check — include it
+              }
               sessions.push(threadToSession(t));
               seenThreadIds.add(tid);
-              continue;
             }
-            // Check for suggestion threads
-            try {
-              const stateRes = await proxyToAgent(`/threads/${tid}/state`);
-              if (stateRes.ok) {
-                const state = await stateRes.json();
-                const messages = (state?.values?.messages ?? []) as Array<
-                  Record<string, unknown>
-                >;
-                const firstHuman = messages.find(
-                  (m) =>
-                    m.type === "human" && typeof m.content === "string"
-                );
-                if (
-                  firstHuman &&
-                  (firstHuman.content as string).startsWith(SUGGESTION_MARKER)
-                ) {
-                  suggestionIds.add(tid);
-                  continue;
-                }
-              }
-            } catch {
-              // Can't check — include it
-            }
-            sessions.push(threadToSession(t));
-            seenThreadIds.add(tid);
-          }
 
-          // Clean up suggestion threads
-          for (const tid of suggestionIds) {
-            proxyToAgent(`/threads/${tid}`, { method: "DELETE" }).catch(() => {});
+            // Clean up suggestion threads
+            for (const tid of suggestionIds) {
+              proxyToAgent(`/threads/${tid}`, { method: "DELETE" }, authHeaders).catch(() => {});
+            }
           }
         }
       } catch {
@@ -272,6 +337,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const authHeaders = forwardAuthHeaders(req);
     const slug = req.nextUrl.pathname.replace("/api/sessions", "").replace(/^\//, "");
     const body = await req.json().catch(() => ({}));
 
@@ -284,7 +350,7 @@ export async function POST(req: NextRequest) {
         body: JSON.stringify({
           metadata: body.metadata || {},
         }),
-      });
+      }, authHeaders);
       if (!platformRes.ok) {
         return NextResponse.json(
           { error: "Failed to create session" },
@@ -293,15 +359,18 @@ export async function POST(req: NextRequest) {
       }
       const thread = await platformRes.json();
 
-      // Also create in our SQLite sessions table
+      // Stamp ownership in SQLite before returning
       const sessionBody: Record<string, unknown> = { thread_id: thread.thread_id };
       if (body.metadata?.name) {
         sessionBody.name = body.metadata.name;
       }
-      proxyToAgent("/sessions", {
+      const sessionRes = await proxyToAgent("/sessions", {
         method: "POST",
         body: JSON.stringify(sessionBody),
-      }).catch(() => {}); // fire-and-forget: best-effort
+      }, authHeaders);
+      if (sessionRes.status === 401) {
+        return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+      }
 
       return NextResponse.json(threadToSession(thread));
     }
@@ -316,6 +385,7 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const authHeaders = forwardAuthHeaders(req);
     const slug = req.nextUrl.pathname.replace("/api/sessions", "").replace(/^\//, "");
 
     if (!slug) {
@@ -333,7 +403,7 @@ export async function PATCH(req: NextRequest) {
     const res = await proxyToAgent(`/sessions/${slug}`, {
       method: "PATCH",
       body: JSON.stringify(name !== undefined ? { name } : {}),
-    });
+    }, authHeaders);
 
     if (!res.ok) {
       return NextResponse.json(
@@ -355,6 +425,7 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
+    const authHeaders = forwardAuthHeaders(req);
     const slug = req.nextUrl.pathname.replace("/api/sessions", "").replace(/^\//, "");
 
     if (!slug) {
@@ -364,13 +435,22 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
+    // Verify ownership before cancelling any runs or deleting the thread.
+    const checkRes = await proxyToAgent(`/sessions/${slug}`, {}, authHeaders);
+    if (checkRes.status === 401 || checkRes.status === 404) {
+      return NextResponse.json(
+        { error: checkRes.status === 401 ? "Authentication required" : "Session not found" },
+        { status: checkRes.status }
+      );
+    }
+
     // ── Cancel all running runs before deleting the thread ──────────────
     // Without this, async subagents (which run on their own thread_ids)
     // continue executing even after the parent session is gone.
 
     // 1. Cancel subagent runs tracked in the parent thread's state.
     try {
-      const stateRes = await proxyToAgent(`/threads/${slug}/state`);
+      const stateRes = await proxyToAgent(`/threads/${slug}/state`, {}, authHeaders);
       if (stateRes.ok) {
         const state = await stateRes.json();
         const asyncTasks: Record<string, Record<string, unknown>> =
@@ -381,7 +461,8 @@ export async function DELETE(req: NextRequest) {
             cancels.push(
               proxyToAgent(
                 `/threads/${task.thread_id}/runs/${task.run_id}/cancel`,
-                { method: "POST" }
+                { method: "POST" },
+                authHeaders
               ).catch(() => {}) // best-effort — don't block delete on failure
             );
           }
@@ -395,7 +476,7 @@ export async function DELETE(req: NextRequest) {
 
     // 2. Cancel any runs still active on the parent thread itself.
     try {
-      const runsRes = await proxyToAgent(`/threads/${slug}/runs`);
+      const runsRes = await proxyToAgent(`/threads/${slug}/runs`, {}, authHeaders);
       if (runsRes.ok) {
         const runs: Array<{ run_id: string; status: string }> =
           await runsRes.json();
@@ -405,7 +486,8 @@ export async function DELETE(req: NextRequest) {
             cancels.push(
               proxyToAgent(
                 `/threads/${slug}/runs/${run.run_id}/cancel`,
-                { method: "POST" }
+                { method: "POST" },
+                authHeaders
               ).catch(() => {})
             );
           }
@@ -418,8 +500,8 @@ export async function DELETE(req: NextRequest) {
 
     // ── Delete from both our SQLite table and the platform ──────────────
     const [sqliteRes] = await Promise.allSettled([
-      proxyToAgent(`/sessions/${slug}`, { method: "DELETE" }),
-      proxyToAgent(`/threads/${slug}`, { method: "DELETE" }),
+      proxyToAgent(`/sessions/${slug}`, { method: "DELETE" }, authHeaders),
+      proxyToAgent(`/threads/${slug}`, { method: "DELETE" }, authHeaders),
     ]);
 
     if (sqliteRes.status === "fulfilled" && sqliteRes.value.ok) {

@@ -28,9 +28,16 @@ def run(mcp: FastMCP) -> None:
     parser.add_argument("--port", type=int, default=int(os.environ.get("SC_MCP_PORT", "8900")))
     args = parser.parse_args()
 
+    from src.mcp_server import identity
+
     if not args.http:
+        # Trusted subprocess: no request header, resolve the user from the
+        # session row instead (see identity.session_owner).
+        identity.TRUST_SESSION_OWNER = True
         mcp.run(transport="stdio")
         return
+
+    identity.install(mcp)
     mcp.settings.host = args.host
     mcp.settings.port = args.port
     mcp.run(transport="streamable-http")

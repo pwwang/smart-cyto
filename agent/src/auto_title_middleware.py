@@ -36,7 +36,7 @@ class AutoTitleMiddleware(AgentMiddleware):
         return None
 
     def _generate_and_update_title(
-        self, user_msg: str, assistant_msg: str, thread_id: str
+        self, user_msg: str, assistant_msg: str, thread_id: str, user_id: str = "local"
     ) -> None:
         """Generate a title and persist via the SQLite sessions table (sync)."""
         # Ensure a session row exists (may have been created by the platform)
@@ -45,6 +45,7 @@ class AutoTitleMiddleware(AgentMiddleware):
         existing = get_session(thread_id)
         if existing and existing.get("name"):
             return  # already titled
+        owner = existing["user_id"] if existing and existing.get("user_id") else user_id
 
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
@@ -56,16 +57,16 @@ class AutoTitleMiddleware(AgentMiddleware):
             response = model.invoke(prompt)
             title = str(response.content).strip()[:80]
             if title:
-                upsert_session(thread_id, name=title)
+                upsert_session(thread_id, name=title, user_id=owner)
                 _log.info("Auto-title set to %r for thread %s", title, thread_id)
             elif not existing:
                 # Ensure a record exists even without a title
-                upsert_session(thread_id)
+                upsert_session(thread_id, user_id=owner)
         except Exception:
             pass
 
     async def _agenerate_and_update_title(
-        self, user_msg: str, assistant_msg: str, thread_id: str
+        self, user_msg: str, assistant_msg: str, thread_id: str, user_id: str = "local"
     ) -> None:
         """Generate a title and persist via the SQLite sessions table (async)."""
         from src.sqlite_checkpointer import get_session, upsert_session
@@ -73,6 +74,7 @@ class AutoTitleMiddleware(AgentMiddleware):
         existing = await asyncio.to_thread(get_session, thread_id)
         if existing and existing.get("name"):
             return
+        owner = existing["user_id"] if existing and existing.get("user_id") else user_id
 
         prompt = (
             "Generate a concise 2-5 word title for a conversation that starts with:\n\n"
@@ -84,12 +86,18 @@ class AutoTitleMiddleware(AgentMiddleware):
             response = await model.ainvoke(prompt)
             title = str(response.content).strip()[:80]
             if title:
-                await asyncio.to_thread(upsert_session, thread_id, title)
+                await asyncio.to_thread(upsert_session, thread_id, title, owner)
                 _log.info("Auto-title set to %r for thread %s", title, thread_id)
             elif not existing:
-                await asyncio.to_thread(upsert_session, thread_id)
+                await asyncio.to_thread(upsert_session, thread_id, None, owner)
         except Exception:
             pass
+
+    @staticmethod
+    def _extract_user_id(runtime) -> str:
+        config = getattr(runtime, "config", None) or {}
+        configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+        return str(configurable.get("user_id") or "local")
 
     # -- hooks ----------------------------------------------------------------
 
@@ -103,9 +111,10 @@ class AutoTitleMiddleware(AgentMiddleware):
         if not thread_id:
             return None
         user_msg, assistant_msg = pair
+        user_id = self._extract_user_id(runtime)
         threading.Thread(
             target=self._generate_and_update_title,
-            args=(user_msg, assistant_msg, thread_id),
+            args=(user_msg, assistant_msg, thread_id, user_id),
             daemon=True,
         ).start()
         return None
@@ -120,7 +129,8 @@ class AutoTitleMiddleware(AgentMiddleware):
         if not thread_id:
             return None
         user_msg, assistant_msg = pair
+        user_id = self._extract_user_id(runtime)
         asyncio.create_task(
-            self._agenerate_and_update_title(user_msg, assistant_msg, thread_id)
+            self._agenerate_and_update_title(user_msg, assistant_msg, thread_id, user_id)
         )
         return None

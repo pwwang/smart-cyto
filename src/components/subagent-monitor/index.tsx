@@ -31,6 +31,20 @@ interface AGUIMessage {
 
 const POLL_INTERVAL = 3000;
 
+// Graph keys from agent/langgraph.json. A subagent task's agent_name is the
+// graph id, which the result route needs to re-register a thread whose
+// LangGraph registry entry was lost (see /api/subagent-result).
+const SUBAGENT_GRAPH_IDS = new Set([
+  "sampletable_agent",
+  "preprocessing_agent",
+  "clustering_agent",
+  "celltype_annotation",
+  "differential_agent",
+  "mutate_agent",
+  "insights_agent",
+  "suggest_agent",
+]);
+
 function elapsed(iso: string): string {
   const ms = Date.now() - new Date(iso).getTime();
   const seconds = Math.floor(ms / 1000);
@@ -245,10 +259,16 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     setLoadingResult(true);
 
     try {
+      const graphId = SUBAGENT_GRAPH_IDS.has(task.agent_name)
+        ? task.agent_name
+        : undefined;
       const res = await fetch("/api/subagent-result", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ thread_id: task.thread_id }),
+        body: JSON.stringify({
+          thread_id: task.thread_id,
+          ...(graphId ? { graph_id: graphId } : {}),
+        }),
       });
       if (res.ok) {
         const data = await res.json();

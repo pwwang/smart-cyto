@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
+import { forwardAuthHeaders } from "@/lib/auth";
 
 /**
  * Proxy /api/artifacts/<session_id> to the agent server's session listing.
@@ -22,7 +23,10 @@ export async function GET(
     .map(encodeURIComponent)
     .join("/")}${req.nextUrl.search}`;
   try {
-    const res = await fetch(target);
+    const authHeaders = forwardAuthHeaders(req);
+    const res = Object.keys(authHeaders).length
+      ? await fetch(target, { headers: authHeaders })
+      : await fetch(target);
     return new Response(res.body, {
       status: res.status,
       headers: {

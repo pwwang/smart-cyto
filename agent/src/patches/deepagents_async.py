@@ -34,10 +34,13 @@ from langchain.tools import ToolRuntime
 
 _log = logging.getLogger(__name__)
 
-# Context variable that carries the parent agent's thread_id across
+# Context variables carrying the parent agent's thread_id and user_id across
 # tool → _ClientCache → runs.create boundaries.
 _CURRENT_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_smart_cyto_session_id", default=""
+)
+_CURRENT_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_smart_cyto_user_id", default=""
 )
 
 # Guard so the patch is applied only once.
@@ -120,14 +123,21 @@ def apply_patch() -> None:
 
 
 def _inject_session_id(kwargs: dict[str, Any]) -> None:
-    """Inject the context-var ``session_id`` into *kwargs* ``config`` if set."""
+    """Inject the context-var ``session_id`` and ``user_id`` into *kwargs* ``config`` if set."""
     session_id = _CURRENT_SESSION_ID.get()
-    if not session_id:
+    user_id = _CURRENT_USER_ID.get()
+    if not session_id and not user_id:
         return
     config = dict(kwargs.get("config") or {})
     configurable = dict(config.get("configurable") or {})
-    if "session_id" not in configurable:
+    changed = False
+    if session_id and "session_id" not in configurable:
         configurable["session_id"] = session_id
+        changed = True
+    if user_id and "user_id" not in configurable:
+        configurable["user_id"] = user_id
+        changed = True
+    if changed:
         config["configurable"] = configurable
         kwargs["config"] = config
 
@@ -145,8 +155,8 @@ def _wrap_tool(tool: Any) -> Any:
 
 
 def _wrap_with_session_ctx(fn: Any) -> Any:
-    """Return a wrapper that sets ``_CURRENT_SESSION_ID`` from the
-    ``ToolRuntime`` argument before calling *fn*.
+    """Return a wrapper that sets ``_CURRENT_SESSION_ID`` and ``_CURRENT_USER_ID``
+    from the ``ToolRuntime`` argument before calling *fn*.
 
     Uses ``functools.wraps`` to preserve *fn*'s ``__annotations__`` so that
     ``ToolNode._get_all_injected_args`` still discovers the ``runtime``
@@ -161,15 +171,20 @@ def _wrap_with_session_ctx(fn: Any) -> Any:
         async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
             runtime = _find_runtime(args, kwargs)
             token = None
+            user_token = None
             if runtime is not None:
-                tid = _extract_thread_id(runtime)
+                tid, uid = _extract_context_ids(runtime)
                 if tid:
                     token = _CURRENT_SESSION_ID.set(tid)
+                if uid:
+                    user_token = _CURRENT_USER_ID.set(uid)
             try:
                 return await fn(*args, **kwargs)
             finally:
                 if token is not None:
                     _CURRENT_SESSION_ID.reset(token)
+                if user_token is not None:
+                    _CURRENT_USER_ID.reset(user_token)
 
         _async_wrapper._smart_cyto_wrapped = True  # type: ignore[attr-defined]
         return _async_wrapper
@@ -178,15 +193,20 @@ def _wrap_with_session_ctx(fn: Any) -> Any:
     def _sync_wrapper(*args: Any, **kwargs: Any) -> Any:
         runtime = _find_runtime(args, kwargs)
         token = None
+        user_token = None
         if runtime is not None:
-            tid = _extract_thread_id(runtime)
+            tid, uid = _extract_context_ids(runtime)
             if tid:
                 token = _CURRENT_SESSION_ID.set(tid)
+            if uid:
+                user_token = _CURRENT_USER_ID.set(uid)
         try:
             return fn(*args, **kwargs)
         finally:
             if token is not None:
                 _CURRENT_SESSION_ID.reset(token)
+            if user_token is not None:
+                _CURRENT_USER_ID.reset(user_token)
 
     _sync_wrapper._smart_cyto_wrapped = True  # type: ignore[attr-defined]
     return _sync_wrapper
@@ -203,8 +223,8 @@ def _find_runtime(args: tuple, kwargs: dict) -> ToolRuntime | None:
     return None
 
 
-def _extract_thread_id(runtime: ToolRuntime) -> str:
-    """Extract the parent agent's thread_id from a ``ToolRuntime``."""
+def _extract_context_ids(runtime: ToolRuntime) -> tuple[str, str]:
+    """Extract the parent agent's (thread_id, user_id) from a ``ToolRuntime``."""
     config = getattr(runtime, "config", None) or {}
     configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
-    return configurable.get("thread_id", "")
+    return configurable.get("thread_id", ""), str(configurable.get("user_id") or "")

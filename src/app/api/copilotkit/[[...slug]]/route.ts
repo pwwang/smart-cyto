@@ -6,6 +6,11 @@ import { LangGraphAgent } from "@copilotkit/runtime/langgraph";
 import { handle } from "hono/vercel";
 import { AutoStopAgentRunner } from "@/lib/auto-stop-runner";
 import { getAgentUrl } from "@/lib/agent-url";
+import {
+  cookieBearerToken,
+  currentUser,
+  type AuthUser,
+} from "@/lib/auth";
 
 /**
  * Convert a LangChain-format message (from LangGraph checkpoint state) to
@@ -303,8 +308,56 @@ aguiLangGraphProto.runAgentStream = async function (
   }
 };
 
+const requestUserCache = new WeakMap<Request, Promise<AuthUser | null>>();
+
+function resolveRequestUser(request: Request): Promise<AuthUser | null> {
+  let pending = requestUserCache.get(request);
+  if (!pending) {
+    pending = currentUser(request);
+    requestUserCache.set(request, pending);
+  }
+  return pending;
+}
+
 const runtime = new CopilotRuntime({
-  agents: { default: defaultAgent },
+  agents: async ({ request }) => {
+    const bearer = cookieBearerToken(request);
+    const user = await resolveRequestUser(request);
+    const propertyHeaders: Record<string, string> = {};
+    if (bearer) {
+      propertyHeaders.authorization = bearer;
+    }
+    const configurable: Record<string, unknown> = {};
+    if (user?.id) {
+      configurable.user_id = user.id;
+    }
+    const shared = {
+      deploymentUrl: getAgentUrl(),
+      langsmithApiKey: process.env.LANGSMITH_API_KEY || "",
+      ...(Object.keys(propertyHeaders).length ? { propertyHeaders } : {}),
+    };
+    const configurableOpt = Object.keys(configurable).length
+      ? { configurable }
+      : {};
+    return {
+      default: new LangGraphAgent({
+        ...shared,
+        graphId: "main_agent",
+        assistantConfig: {
+          recursion_limit: 10000,
+          ...configurableOpt,
+        },
+      }),
+      suggest: new LangGraphAgent({
+        ...shared,
+        graphId: "suggest_agent",
+        assistantConfig: {
+          recursion_limit: 5,
+          ...configurableOpt,
+        },
+      }),
+    };
+  },
   runner: new AutoStopAgentRunner(),
   openGenerativeUI: true,
   a2ui: {

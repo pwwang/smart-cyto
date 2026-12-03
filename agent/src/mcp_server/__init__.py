@@ -47,12 +47,14 @@ async def _inject_session_id(
     identifier without the LLM needing to know or provide it.
     """
     thread_id = ""
+    user_id = ""
     runtime = getattr(request, "runtime", None)
     if runtime is not None:
         # Check for parent session_id in config first (set when subagent is spawned)
         config = getattr(runtime, "config", None) or {}
         configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
         thread_id = configurable.get("session_id", "")
+        user_id = str(configurable.get("user_id") or "")
 
         if not thread_id:
             # Fall back to the current thread's thread_id
@@ -60,9 +62,10 @@ async def _inject_session_id(
             if exec_info is not None:
                 thread_id = getattr(exec_info, "thread_id", "") or ""
 
-    modified = request.override(
-        args={**request.args, "session_id": thread_id}
-    )
+    overrides: dict = {"args": {**request.args, "session_id": thread_id}}
+    if user_id:
+        overrides["headers"] = {**(request.headers or {}), "x-smart-cyto-user": user_id}
+    modified = request.override(**overrides)
     _log.info(
         f"Tool call ({modified.server_name}): {modified.name}, "
         f"Arguments: {modified.args}"
