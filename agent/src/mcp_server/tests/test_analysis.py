@@ -176,6 +176,16 @@ async def test_run_de_markers_and_contrast(session_id):
     # The engineered markers are the top genes of each group.
     assert set(content["top_genes"]["A"][:5]) == {f"g{i}" for i in range(1, 6)}
     assert set(content["top_genes"]["B"][:5]) == {f"g{i}" for i in range(21, 26)}
+    # The statistics remain, index-aligned to top_genes.
+    for g in ("A", "B"):
+        assert len(content["top_stats"][g]) == len(content["top_genes"][g])
+        for i, gene in enumerate(content["top_genes"][g]):
+            assert content["top_stats"][g][i]["gene"] == gene
+            assert isinstance(content["top_stats"][g][i]["avg_log2FC"], (int, float))
+    assert len(content["de_head"]) == 5
+    assert {"gene", "avg_log2FC", "p_val", "p_val_adj", "pct.1", "pct.2"} <= set(
+        content["de_head"][0]
+    )
     out = Path(content["output_path"])
     assert out == wdir / "differential-output" / "de.csv"
     rows = _de_table(out)
@@ -199,6 +209,20 @@ async def test_run_de_markers_and_contrast(session_id):
     # write A's and B's markers against the rest instead and fail here.
     assert len(rows) > 0
     assert {row["group"] for row in rows} == {"A:B"}
+
+    # A JSON array of gene names must reach FindMarkers as an R vector — as
+    # one collapsed string it failed with `subscript out of bounds`.
+    features = ["g1", "g2"]
+    restricted = await seurat_prep.run_de(
+        session_id=session_id,
+        params=json.dumps({
+            "group_by": "group", "ident_1": "A", "ident_2": "B",
+            "features": features,
+        }),
+    )
+    assert restricted["status"] == "success", restricted
+    restricted_rows = _de_table(Path(restricted["content"]["output_path"]))
+    assert {row["gene"] for row in restricted_rows} == set(features)
 
     # The analysis does not change the object on disk (stage, commands).
     sidecar = read_sidecar(qs2_file)

@@ -727,11 +727,19 @@ def _r_str(text) -> str:
 
 
 def _r_lit(value) -> str:
-    """An R literal for a JSON value: strings quoted, numbers/bools/NULL bare."""
+    """An R literal for a JSON value: strings quoted, numbers/bools/NULL bare.
+
+    A JSON array becomes an R vector, recursively — each element follows the
+    scalar rules above. Without this a list collapsed into one quoted repr,
+    so ``features`` reached ``FindMarkers`` as the single gene name
+    ``"['PDCD1', ...]"`` and R failed with ``subscript out of bounds``.
+    """
     if value is None:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
+    if isinstance(value, (list, tuple)):
+        return "c(" + ", ".join(_r_lit(v) for v in value) + ")"
     if isinstance(value, (int, float)):
         return repr(value)
     return json.dumps(str(value))
@@ -837,19 +845,28 @@ def get_enrichment_args() -> str:
     return docfile.read_text()
 
 
-def _de_output_path(wdir: Path, r_args: dict) -> Path:
-    """Per-contrast DE filename so runs cannot overwrite each other."""
+def _de_output_path(wdir: Path, r_args: dict, prefix: str = "") -> Path:
+    """Per-contrast DE filename so runs cannot overwrite each other.
+
+    With ``prefix``, the name is ``de.<prefix>.<ident parts>.csv`` (or
+    ``de.<prefix>.csv`` in marker mode) — one file per celltype when a loop
+    over groups runs one contrast at a time.
+    """
 
     def _safe(value) -> str:
         return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("_") or "NA"
 
+    bits = ["de"]
+    if prefix:
+        bits.append(_safe(prefix))
     parts = [
         _safe(x)
         for x in (r_args.get("ident_1"), r_args.get("ident_2"))
         if x not in (None, "")
     ]
-    name = f"de.{'_vs_'.join(parts)}.csv" if parts else "de.csv"
-    return wdir / "differential-output" / name
+    if parts:
+        bits.append("_vs_".join(parts))
+    return wdir / "differential-output" / (".".join(bits) + ".csv")
 
 
 @mcp.tool()
@@ -857,6 +874,7 @@ async def run_de(
     session_id: str = "",
     params: str = "{}",
     geneset: str = "",
+    prefix: str = "",
 ) -> dict:
     """Differential expression: markers per group, or a two-group contrast.
 
@@ -867,7 +885,9 @@ async def run_de(
     ``de.<ident>.csv`` when only one identifier is given), and
     ``differential-output/de.csv`` is refreshed as the latest copy so
     existing consumers keep working. Marker mode writes ``de.csv`` directly.
-    With ``geneset``, the table instead goes to
+    With ``prefix``, the per-run file is ``de.<prefix>...csv`` — use it when
+    looping (e.g. one contrast per celltype) so the runs cannot overwrite
+    each other. With ``geneset``, the table instead goes to
     ``enrichment-input/<geneset>.csv``: the marker table of *that* group, the
     gene list to enrich, one gene per row. The object is untouched on disk;
     the run is appended to ``commands``.
@@ -879,17 +899,22 @@ async def run_de(
         params: JSON string of the DE arguments — ``group_by`` (required),
             ``ident_1`` / ``ident_2`` for contrast mode, and optionally
             ``assay``, ``subset``, ``error``, or ``FindMarkers`` arguments
-            such as ``min.pct`` and ``logfc.threshold`` (the JSON key goes
-            in quotes: ``{"min.pct": 0.25}``). Values that are R code go as
-            strings, e.g. ``"subset": "group == 'disease'"``.
+            such as ``min.pct``, ``logfc.threshold`` and ``features`` (a
+            JSON array of gene names, e.g. ``{"features": ["PDCD1"]}``).
+            Values that are R code go as strings, e.g. ``"subset": "group
+            == 'disease'"``.
         geneset: The group (e.g. a cell type) to write to
             ``enrichment-input/<geneset>.csv`` instead of the DE output
             path. Empty: the DE output path.
+        prefix: Optional plain name inserted into the DE output filename
+            (``de.<prefix>.<ident parts>.csv``). Empty: the existing name.
 
     Returns:
         Dict with status and content keys. ``content`` carries ``groups``,
-        ``n_rows``, ``top_genes`` (up to 10 per group by adjusted p-value)
-        and ``output_path``.
+        ``n_rows``, ``top_genes`` (up to 10 per group by adjusted p-value),
+        ``top_stats`` (the same genes with ``avg_log2FC``, ``p_val``,
+        ``p_val_adj``, ``pct.1``, ``pct.2``), ``de_head`` (the first five
+        rows) and ``output_path``.
     """
     if not session_id:
         return {
@@ -917,6 +942,14 @@ async def run_de(
             ),
         }
 
+    if prefix:
+        parts = Path(prefix.replace("\\", "/"))
+        if parts.name in ("", ".", "..") or len(parts.parts) != 1:
+            return {
+                "status": "error",
+                "content": "`prefix` must be a plain name (it names a file).",
+            }
+
     wdir = await workdir(session_id)
     qs2_file = wdir / "seurat_object.qs2"
     if not qs2_file.exists():
@@ -939,7 +972,7 @@ async def run_de(
             }
         out_csv = wdir / "enrichment-input" / f"{parts.name}.csv"
     else:
-        out_csv = _de_output_path(wdir, r_args)
+        out_csv = _de_output_path(wdir, r_args, prefix)
 
     # One argument per line: `.setup` runs the code verbatim, so no `;`.
     call = ",\n    ".join(

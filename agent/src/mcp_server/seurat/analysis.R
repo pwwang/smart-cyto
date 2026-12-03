@@ -44,8 +44,30 @@ smartcyto_parse <- function(value) {
 # RunSeuratDEAnalysis parses `subset` itself. Never parse these here.
 smartcyto_analysis_args <- function(...) list(...)
 
+# One DE table row as a named list: the fields the summary exposes. Columns
+# the table lacks are omitted, and NA/NaN/infinite values serialise as null
+# (jsonlite's `na = "null"`; NaN must be turned into NA explicitly).
+smartcyto_de_row <- function(row) {
+  out <- list()
+  if ("gene" %in% colnames(row)) {
+    out$gene <- as.character(row[["gene"]])
+  }
+  for (col in c("avg_log2FC", "p_val", "p_val_adj", "pct.1", "pct.2")) {
+    if (!col %in% colnames(row)) next
+    value <- as.numeric(row[[col]])
+    out[[col]] <- if (is.nan(value) || is.infinite(value)) {
+      NA_real_
+    } else {
+      signif(value, 4)
+    }
+  }
+  out
+}
+
 # A compact summary of a DE/marker table: rows, the group values and the top
 # genes per group (by adjusted p-value, then descending log2 fold change).
+# `top_stats` is the same rows with their statistics, index-aligned to
+# `top_genes`, so the agent can report significance and fold changes.
 smartcyto_summarise_de <- function(de, group_by, out_csv, selected = NULL) {
   groups <- if (group_by %in% colnames(de)) {
     sort(unique(as.character(de[[group_by]])))
@@ -53,6 +75,7 @@ smartcyto_summarise_de <- function(de, group_by, out_csv, selected = NULL) {
     character(0)
   }
   top <- list()
+  top_stats <- list()
   for (g in groups) {
     sub <- de[as.character(de[[group_by]]) == g, , drop = FALSE]
     if (nrow(sub) == 0L) next
@@ -67,12 +90,19 @@ smartcyto_summarise_de <- function(de, group_by, out_csv, selected = NULL) {
     sub <- sub[order(skip, -sub$avg_log2FC), , drop = FALSE]
     n <- min(10L, nrow(sub))
     top[[g]] <- as.list(sub$gene[seq_len(n)])
+    top_stats[[g]] <- lapply(seq_len(n), function(i) {
+      smartcyto_de_row(sub[i, , drop = FALSE])
+    })
   }
   list(
     group_by = group_by,
     groups = as.list(groups),
     n_rows = nrow(de),
     top_genes = top,
+    top_stats = top_stats,
+    de_head = lapply(seq_len(min(5L, nrow(de))), function(i) {
+      smartcyto_de_row(de[i, , drop = FALSE])
+    }),
     output_path = out_csv,
     # The single group's rows, when one was selected (the enrichment list).
     gene_list_path = if (is.null(selected)) {

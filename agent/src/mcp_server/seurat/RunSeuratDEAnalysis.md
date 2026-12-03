@@ -10,10 +10,13 @@ One tool, two modes — chosen by whether `ident_1` is given:
 
 The output table is the function's own `SeuratDEAnalysis` data frame: `gene`,
 `p_val`, `avg_log2FC`, `pct.1`, `pct.2`, `p_val_adj`, `diff_pct` and the
-`group_by` column. It is written to `differential-output/de.csv`, or to
+`group_by` column. It is written to `differential-output/de.csv`, or
+`differential-output/de.<ident_1>_vs_<ident_2>.csv` for a contrast (with
+`de.csv` refreshed as the latest copy), or to
 `enrichment-input/<geneset>.csv` (the selected group's rows only) when
-`geneset` is given. The object itself is not modified; the run is recorded
-as `RunSeuratDEAnalysis` in `commands`.
+`geneset` is given. An optional `prefix` names each run separately, e.g.
+one contrast per celltype. The object itself is not modified; the run is
+recorded as `RunSeuratDEAnalysis` in `commands`.
 
 ## Arguments
 
@@ -40,8 +43,16 @@ as `RunSeuratDEAnalysis` in `commands`.
   of `group_by`; `false` returns an empty table with a warning instead.
 
 - **`...` forwarded to `Seurat::FindMarkers()`** — `min.pct` (default 0.1),
-  `logfc.threshold` (default 0.25), `only.pos`, `test.use`, … The JSON key
-  is quoted (`"min.pct"`) and the number is JSON: `{"min.pct": 0.25}`.
+  `logfc.threshold` (default 0.25), `only.pos`, `test.use`, `features`, …
+  The JSON key is quoted (`"min.pct"`) and the number is JSON:
+  `{"min.pct": 0.25}`. A JSON array becomes an R vector, so
+  `{"features": ["PDCD1", "HAVCR2", "LAG3"]}` tests only those genes.
+
+- **prefix** (default: `""`) — Optional plain name inserted into the DE
+  output filename: `de.<prefix>.<ident_1>_vs_<ident_2>.csv`, or
+  `de.<prefix>.csv` in marker mode. Use it when looping over groups (e.g.
+  one contrast per celltype) so the runs cannot overwrite each other. It is
+  sanitised like the identifiers; a path (`a/b`, `..`) is rejected.
 
 Values that are R code rather than JSON literals are passed as strings and
 evaluated in R — `"subset": "Group == 'tumor'"`. A plain string argument such
@@ -50,5 +61,9 @@ as `"ident_1": "tumor"` is used verbatim, never parsed.
 ## Returns
 
 A JSON summary: `group_by`, `groups`, `n_rows`, `top_genes` (up to 10 per
-group, by adjusted p-value then descending log2 fold change), `output_path`,
-`gene_list_path` (with `selection`) and `commands`.
+group, by adjusted p-value then descending log2 fold change), `top_stats`
+(the same rows with `gene`, `avg_log2FC`, `p_val`, `p_val_adj`, `pct.1`,
+`pct.2` — index-aligned to `top_genes`), `de_head` (the first five rows of
+the table), `output_path`, `gene_list_path` (with `selection`) and
+`commands`. Statistics are rounded to 4 significant digits; an absent or
+non-finite value is `null`.

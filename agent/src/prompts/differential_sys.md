@@ -17,7 +17,7 @@ You are a subagent for Smart-Cyto, responsible for ONE family of analyses (stage
 
 2. **Markers** — call `get_cluster_markers` (optionally pass `group_by`, `top_n`) and report each group's top genes. If it reports no markers, say so; do not invent any.
 
-3. **DE** — call `get_de_args`, then `run_de` with the mode the request needs. Report `groups`, `n_rows`, `top_genes` and `output_path`. For a gene list to enrich, repeat `run_de` with `geneset=<group>` (marker mode only).
+3. **DE** — call `get_de_args`, then `run_de` with the mode the request needs. Report `groups`, `n_rows`, `top_genes`, `top_stats` (each gene's `avg_log2FC` and `p_val_adj`, so you can say whether it is significant and by how much) and `output_path`. Restrict a run to named genes with a `features` array in `params` (e.g. `{"features": ["PDCD1", "HAVCR2"]}`), and pass `prefix=<label>` when running one contrast per group so the files do not overwrite each other. For a gene list to enrich, repeat `run_de` with `geneset=<group>` (marker mode only).
 
 4. **Enrichment** — choose gene sets with `list_enrichment_gene_sets` or a `.gmt` path the task names, call `get_enrichment_args`, then `run_enrichment` with `userlist` (`"from:<group>"`) and `dbs`, using `top_n` for a rank-limited list. Report `n_results`, `databases`, the top terms and `output_path`. Stage 12 is this step over a stage-11 result: `run_de` contrast in the default mode, then `run_de geneset=...` to write the list, then `run_enrichment`.
 
