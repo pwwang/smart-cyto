@@ -16,6 +16,10 @@ import { useAgentMode } from "@/hooks/use-agent-mode";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
+import {
+  EmptyChatState,
+  shouldShowEmptyState,
+} from "@/components/empty-chat-state";
 import { isStale, shouldReplace, SYNC_INTERVAL_MS } from "@/lib/session-sync";
 
 /**
@@ -392,7 +396,18 @@ export default function HomePage() {
             // attachment queue to custom layouts.
             input={{ disclaimer: () => null, className: "pb-6" }}
           >
-            {(props) => <ChatLayout {...props} mode={mode} onModeChange={setMode} />}
+            {(props) => (
+              <ChatLayout
+                {...props}
+                emptyState={
+                  shouldShowEmptyState(agent.state?.messages) ? (
+                    <EmptyChatState />
+                  ) : null
+                }
+                mode={mode}
+                onModeChange={setMode}
+              />
+            )}
           </CopilotChat>
         ) : !isLoading && !currentSessionId ? (
           <div className="flex items-center justify-center h-full text-stone-400 text-sm">
@@ -404,12 +419,10 @@ export default function HomePage() {
           </div>
         )
       }
-      sidebarContent={
-        <>
-          <SessionList />
-          <SubAgentMonitor threadId={currentSessionId} />
-        </>
-      }
+      sidebarContent={<SessionList />}
+      // Pinned above the footer: the monitor must not scroll away with the
+      // sessions list, and its fixed height keeps the list's room stable.
+      sidebarBottom={<SubAgentMonitor threadId={currentSessionId} />}
       sidebarFooter={
         // A reload, not a state reset: the session list, the CopilotKit
         // agent binding and the artifact panel are all scoped to the account

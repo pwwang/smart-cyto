@@ -10,6 +10,8 @@ interface ChatLayoutProps {
   input: ReactElement;
   suggestionView: ReactElement | null;
   messages?: Array<{ id: string; role: string }>;
+  /** Shown centered over the (empty) messages region, never over the input. */
+  emptyState?: ReactElement | null;
   mode: AgentMode;
   onModeChange: (mode: AgentMode) => void;
 }
@@ -59,6 +61,7 @@ export function ChatLayout({
   messageView,
   input,
   suggestionView,
+  emptyState,
   mode,
   onModeChange,
 }: ChatLayoutProps) {
@@ -108,13 +111,22 @@ export function ChatLayout({
           subtree — is keyed on the session id in src/app/page.tsx. */}
       <StickyRequests scrollRef={scrollContainerRef} />
 
-      {/* Messages — scrollable, fills the space the strip above leaves */}
-      <div
-        ref={scrollContainerRef}
-        className="flex-1 min-h-0 overflow-y-auto"
-      >
-        <div className="max-w-3xl mx-auto pb-2">{messageView}</div>
-        <div ref={messagesEndRef} />
+      {/* Messages — scrollable, fills the space the strip above leaves. The
+          empty-state overlay is scoped to this box only and ignores pointer
+          events, so the composer keeps its place and stays usable. */}
+      <div className="relative flex-1 min-h-0">
+        <div
+          ref={scrollContainerRef}
+          className="h-full overflow-y-auto"
+        >
+          <div className="max-w-3xl mx-auto pb-2">{messageView}</div>
+          <div ref={messagesEndRef} />
+        </div>
+        {emptyState && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            {emptyState}
+          </div>
+        )}
       </div>
 
       {/* Suggestions — close above the input, always visible */}
