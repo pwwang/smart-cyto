@@ -1178,8 +1178,40 @@ def _report_table(headers: list[str], rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+
+def _report_inline(text: str) -> str:
+    """Inline Markdown for one line of narrative: ``code`` and ``**bold**``.
+
+    Order matters. The text is escaped first, so the only ``<`` left in it is
+    markup this function adds; running the patterns over raw text would let a
+    report's own ``<script>`` through. ``code`` is matched before ``bold`` so
+    the backticks inside a bold span survive.
+    """
+    escaped = html_lib.escape(text)
+
+    def code(match: re.Match[str]) -> str:
+        return f"<code>{match.group(1)}</code>"
+
+    def bold(match: re.Match[str]) -> str:
+        return f"<strong>{match.group(1)}</strong>"
+
+    escaped = _INLINE_CODE_RE.sub(code, escaped)
+    return _BOLD_RE.sub(bold, escaped)
+
+
 def _report_markdown(text: str) -> str:
-    """Escape the narrative and give it paragraph/list/heading structure."""
+    """Escape the narrative and give it paragraph, list and heading structure.
+
+    Headings keep their level, clamped to ``h2``-``h6``: the report already
+    owns ``h2`` for its own sections, so a ``#`` in the narrative becomes an
+    ``h3`` and ``###`` becomes an ``h5``. Every level is rendered — an
+    unhandled level falls through to a paragraph, which is how ``### Dataset-
+    derived results`` reached the page as literal text beside a stray ``<br>``.
+    """
     blocks = re.split(r"\n\s*\n", text.strip())
     out = []
     for block in blocks:
@@ -1188,20 +1220,30 @@ def _report_markdown(text: str) -> str:
             continue
         if all(line.startswith(("- ", "* ")) for line in lines):
             items = "".join(
-                f"<li>{html_lib.escape(line[2:])}</li>" for line in lines
+                f"<li>{_report_inline(line[2:])}</li>" for line in lines
             )
             out.append(f"<ul>{items}</ul>")
-        elif lines[0].startswith("## "):
-            out.append(f"<h3>{html_lib.escape(lines[0][3:])}</h3>")
-        elif lines[0].startswith("# "):
-            out.append(f"<h2>{html_lib.escape(lines[0][2:])}</h2>")
-        else:
-            out.append(
-                "<p>"
-                + "<br>".join(html_lib.escape(line) for line in lines)
-                + "</p>"
-            )
+            continue
+        heading = _HEADING_RE.match(lines[0])
+        if heading:
+            level = min(len(heading.group(1)) + 2, 6)
+            out.append(f"<h{level}>{_report_inline(heading.group(2))}</h{level}>")
+            # A heading takes the rest of its block: a narrative that writes
+            # "### Dataset-derived results" and continues on the next line
+            # without a blank line still means a heading, not a paragraph.
+            rest = lines[1:]
+            if rest:
+                out.append(
+                    "<p>" + "<br>".join(_report_inline(line) for line in rest) + "</p>"
+                )
+            continue
+        out.append(
+            "<p>"
+            + "<br>".join(_report_inline(line) for line in lines)
+            + "</p>"
+        )
     return "\n".join(out)
+
 
 
 def _report_source(path: Path | str) -> str:
