@@ -20,6 +20,7 @@ SC_LLM_MODEL is present whenever this module is imported.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -56,10 +57,92 @@ def create_checkpointer():
     branch requires the result to be a BaseCheckpointSaver instance and
     doesn't handle async context managers.
     """
+    _sessions_dir().mkdir(parents=True, exist_ok=True)
+    # ``from_conn_string`` is a classmethod, so calling it on the subclass
+    # yields a _ActivityTrackingSaver (it does ``cls(conn)`` internally).
+    return _activity_saver_class().from_conn_string(_db_path())
+
+
+_ACTIVITY_SAVER = None
+
+
+def _activity_saver_class():
+    """The checkpointer class, defined lazily so the import stays local.
+
+    Subclassing (rather than proxying) matters: LangGraph inspects the
+    checkpointer's *methods* at construction time to decide which platform
+    features are available (``adelete_thread``, ``adelete_for_runs``,
+    ``acopy_thread``, ``aprun``). A proxy that delegates through
+    ``__getattr__`` reports those as missing before it is entered, which
+    silently disables thread deletion and pruning. Inheriting keeps every
+    base method visible and adds only the activity bookkeeping.
+    """
+    global _ACTIVITY_SAVER
+    if _ACTIVITY_SAVER is not None:
+        return _ACTIVITY_SAVER
+
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-    _sessions_dir().mkdir(parents=True, exist_ok=True)
-    return AsyncSqliteSaver.from_conn_string(_db_path())
+    class _ActivityTrackingSaver(AsyncSqliteSaver):
+        """An AsyncSqliteSaver that moves the session's ``updated_at`` on write.
+
+        The sidebar sorts and labels sessions by ``updated_at``, and
+        ``/sessions`` orders by it. Only the auto-title middleware ever wrote
+        that column, and it runs once per thread — so a session that kept
+        working stayed frozen at the timestamp of its first exchange (observed
+        live: a 45-minute session still showing the time of its opening turn).
+
+        A checkpoint write is the activity signal: it happens on every step of
+        every run, whoever started it.
+        """
+
+        def put(self, config, checkpoint, metadata, new_versions):
+            result = super().put(config, checkpoint, metadata, new_versions)
+            _touch_from_config(config)
+            return result
+
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            result = await super().aput(config, checkpoint, metadata, new_versions)
+            # Off the event loop: the touch opens SQLite, and ``langgraph dev``
+            # rejects blocking calls made from inside the loop.
+            await _touch_from_config_async(config)
+            return result
+
+    _ACTIVITY_SAVER = _ActivityTrackingSaver
+    return _ACTIVITY_SAVER
+
+
+def _touch_from_config(config) -> None:
+    """Record activity for the thread named in ``config``, never raising.
+
+    Blocking by design (sqlite3 + ``mkdir``), so callers on an event loop must
+    use ``_touch_from_config_async``. ``langgraph dev`` turns a blocking call in
+    the event loop into a ``BlockingError``, which is how the first version of
+    this code failed silently on every write.
+
+    A checkpoint write must not fail because a timestamp could not be updated;
+    the transcript matters more than the sort key.
+    """
+    try:
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+    except AttributeError:
+        return
+    if not thread_id:
+        return
+    try:
+        touch_session_activity(thread_id)
+    except Exception:
+        pass
+
+
+async def _touch_from_config_async(config) -> None:
+    """Await ``_touch_from_config`` on a worker thread.
+
+    The touch opens/creates the SQLite file, so running it inline would block
+    the event loop — and in ``langgraph dev`` that raises ``BlockingError``.
+    """
+    await asyncio.to_thread(_touch_from_config, config)
+
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +202,25 @@ def _row_to_session(row: tuple) -> dict:
         "updated_at": row[3],
         "user_id": row[4],
     }
+
+
+def touch_session_activity(thread_id: str) -> None:
+    """Move an existing session row's ``updated_at`` to now.
+
+    Called on every checkpoint write so the session list reflects real activity
+    rather than only the first exchange. Deliberately an UPDATE: creating rows
+    belongs to the auto-title middleware, which owns the title column, and a row
+    invented here could land with ``created_at == updated_at`` — the shape the UI
+    hides as an empty session.
+    """
+    if not thread_id:
+        return
+    conn = _get_conn()
+    conn.execute(
+        "UPDATE sessions SET updated_at = ? WHERE thread_id = ?",
+        (_utcnow(), thread_id),
+    )
+    conn.commit()
 
 
 def get_session(thread_id: str, user_id: str | None = None) -> dict | None:

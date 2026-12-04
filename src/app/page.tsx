@@ -185,6 +185,10 @@ export default function HomePage() {
   // Use a string (session ID) rather than a boolean so the flag resets
   // automatically when the session changes.
   const titleTimersScheduledRef = useRef<string | null>(null);
+  // Which message batch last triggered an activity refresh, so the bounded
+  // poll below runs once per new batch instead of restarting on every
+  // sessions update (which would poll forever).
+  const activityRefreshedForRef = useRef<string | null>(null);
   // Track pending timer IDs so we can clean them up on session switch
   const titleTimerIdsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
@@ -311,15 +315,25 @@ export default function HomePage() {
     const messages = ag.state?.messages;
     if (!messages || messages.length < 2) return;
 
-    // If this session already has a title, stop any in-flight polls and
-    // don't schedule new ones.
+    // If this session already has a title, there is no title left to wait
+    // for — but ``updated_at`` still moves with every turn, and the sidebar
+    // renders it as a relative time. Refresh briefly so the list tracks the
+    // activity instead of freezing at whatever it showed when the page
+    // loaded. Bounded (a few polls) to avoid a permanent re-render loop.
     const current = sessions.find((s) => s.thread_id === currentSessionId);
     if (current?.name) {
-      if (titleTimersScheduledRef.current === currentSessionId) {
-        for (const t of titleTimerIdsRef.current) clearTimeout(t);
-        titleTimerIdsRef.current = [];
-        titleTimersScheduledRef.current = null;
-      }
+      const batch = `${currentSessionId}:${messages.length}`;
+      if (activityRefreshedForRef.current === batch) return;
+      activityRefreshedForRef.current = batch;
+      let ticks = 0;
+      const tick = setInterval(() => {
+        refreshSessions();
+        if (++ticks >= 6) {
+          clearInterval(tick);
+          titleTimerIdsRef.current = [];
+        }
+      }, 5000);
+      titleTimerIdsRef.current = [tick];
       return;
     }
 
