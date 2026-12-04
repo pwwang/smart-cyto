@@ -396,18 +396,27 @@ export default function HomePage() {
             // attachment queue to custom layouts.
             input={{ disclaimer: () => null, className: "pb-6" }}
           >
-            {(props) => (
-              <ChatLayout
-                {...props}
-                emptyState={
-                  shouldShowEmptyState(agent.state?.messages) ? (
-                    <EmptyChatState />
-                  ) : null
-                }
-                mode={mode}
-                onModeChange={setMode}
-              />
-            )}
+            {(props) => {
+              // Decide from `agent.messages`, not `agent.state.messages` and
+              // not the render props. CopilotKit's `agent.messages` is the list
+              // the transcript renders from and the one `setMessages` writes to
+              // when a session's history is loaded; `agent.state.messages` is
+              // undefined on a restored thread (measured: 119 rendered
+              // messages, `state.messages` undefined), which is what put the
+              // logo and tip on top of a full conversation. The render props
+              // carry only messageView/input/scrollView/suggestionView.
+              const transcript = (agent as { messages?: unknown[] }).messages;
+              return (
+                <ChatLayout
+                  {...props}
+                  emptyState={
+                    shouldShowEmptyState(transcript) ? <EmptyChatState /> : null
+                  }
+                  mode={mode}
+                  onModeChange={setMode}
+                />
+              );
+            }}
           </CopilotChat>
         ) : !isLoading && !currentSessionId ? (
           <div className="flex items-center justify-center h-full text-stone-400 text-sm">

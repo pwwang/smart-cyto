@@ -338,7 +338,7 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
       </button>
 
       {!collapsed && (
-        <div className="max-h-64 overflow-y-auto">
+        <div className="max-h-[min(16rem,35vh)] overflow-y-auto">
           {tasks.length === 0 ? (
             <p className="px-4 py-3 text-xs text-stone-400 dark:text-stone-500">
               No active subagents
