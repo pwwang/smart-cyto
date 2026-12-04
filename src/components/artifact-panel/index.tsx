@@ -255,11 +255,17 @@ function PreviewBody({
         </div>
       );
     case "report":
-      // The report's own HTML, sandboxed: `sandbox=""` drops every capability
-      // (scripts, same-origin, forms, navigation), so a report can lay itself
-      // out but cannot reach the app around it. `srcDoc` rather than the
-      // /resource/ URL keeps the preview honest about the byte cap — what is
-      // shown is the head that was read, and the notice above says so.
+      // The report's own HTML, sandboxed: no scripts, no forms, no top-level
+      // navigation. `allow-same-origin` is required, not optional — a report
+      // embeds its figures as `/resource/...` URLs, and `sandbox=""` gives the
+      // frame an opaque origin, so every image request fails and the preview
+      // renders as blank boxes. Granting same-origin keeps the frame on this
+      // app's origin so the images resolve through the same cookie; it does
+      // NOT grant `allow-scripts`, so the report still cannot execute.
+      //
+      // `srcDoc` rather than the /resource/ URL keeps the preview honest about
+      // the byte cap — what is shown is the head that was read, and the notice
+      // above says so.
       //
       // A viewport height, not `h-full`: the overlay is sized by its content
       // (up to `max-h-[85vh]`), so a percentage height here has nothing
@@ -268,7 +274,7 @@ function PreviewBody({
         <iframe
           title={`Preview of ${name}`}
           srcDoc={preview.text ?? ""}
-          sandbox=""
+          sandbox="allow-same-origin"
           className="h-[70vh] w-full border-0 bg-white"
         />
       );

@@ -149,7 +149,11 @@ async def test_report_holds_timeline_artifacts_and_narrative(session_id):
     report = Path(content["report_path"])
     assert report == root / "seurat_analysis-output" / "report.html"
     assert report.exists()
-    assert content["report_url"] == "/resource/" + str(report).lstrip("/")
+    # Session-relative, not the server's disk path: the same URL must resolve
+    # when the MCP runs on another host.
+    assert content["report_url"] == (
+        f"/resource/.smart-cyto/{session_id}/seurat_analysis-output/report.html"
+    )
 
     html = report.read_text()
     # Title, the commands timeline (authoritative provenance), and the
@@ -164,9 +168,15 @@ async def test_report_holds_timeline_artifacts_and_narrative(session_id):
     assert "PBMC" in html
     assert "T cells" in html
     assert "CD3D" in html and "LST1" in html
-    # Figure embedded as a /resource URL, QC report linked.
-    assert "/resource/" + str(root / "seurat_analysis-output" / "umap.png").lstrip("/") in html
-    assert "/resource/" + str(root / "seurat_analysis-output" / "qc_report.html").lstrip("/") in html
+    # Figure embedded as a session-relative /resource URL, QC report linked.
+    assert (
+        f'<img src="/resource/.smart-cyto/{session_id}/seurat_analysis-output/umap.png"'
+        in html
+    )
+    assert (
+        f'href="/resource/.smart-cyto/{session_id}/seurat_analysis-output/qc_report.html"'
+        in html
+    )
     # The narrative text is present, escaped — never raw markup.
     assert "T cells dominate the sample." in html
     assert "<script>" not in html
@@ -202,12 +212,94 @@ async def test_report_renders_stage_summaries(session_id):
     for value in ("4142", "137", "219", "DoubletFinder", "decontx", "77"):
         assert value in html
     assert "stage_summaries.json" in html
-    # A stage that never ran is named as missing, and the report still renders.
-    assert "stage_summaries:prep" in result["content"]["missing"]
+    # A stage that never ran is not "missing" — its absence is not a defect.
+    assert "stage_summaries:prep" not in result["content"]["missing"]
+    # A stage that DID run but persisted no summary is genuinely missing.
+    assert "stage_summaries:clustering" in result["content"]["missing"]
     assert "stage_summaries:qc" not in result["content"]["missing"]
     # Summary values are escaped, whatever wrote them.
     assert "<b>decontx</b>" not in html
     assert "&lt;b&gt;decontx&lt;/b&gt;" in html
+
+
+@pytest.mark.asyncio
+async def test_unrun_optional_analyses_are_not_reported_missing(session_id):
+    """A complete report must not list work the session never started.
+
+    Reported from a real session: the footer read "Missing artifacts:
+    stage_summaries:contamination, stage_summaries:doublets,
+    differential-output/de.csv, enrichment-output/*.csv" on a finished
+    analysis that simply never ran those optional stages. On a
+    presentation-ready report that reads as a broken run.
+    """
+    root = await workdir(session_id)
+    seed_session(root)
+    # This session ran QC, prep, clustering and annotation — nothing else.
+    (root / "seurat_object.json").write_text(
+        json.dumps(
+            {
+                **SIDECAR,
+                "commands": [
+                    "LoadSeuratSamples",
+                    "PerformSeuratQC",
+                    "NormalizeData.RNA",
+                    "ScaleData.RNA",
+                    "RunPCA.RNA",
+                    "FindNeighbors.RNA.pca",
+                    "FindClusters",
+                    "RunUMAP.RNA.pca",
+                    "RunSeuratClustering",
+                    "RunSeuratCellTypeAnnotation",
+                ],
+            }
+        )
+    )
+    seed_summaries(
+        root,
+        {
+            "qc": {"n_cells": 100},
+            "prep": {"n_cells": 90},
+            "clustering": {"n_clusters": 8},
+            "annotation": {"n_celltypes": 5},
+        },
+    )
+    # The DE section's artifacts are removed: the analysis never ran.
+    (root / "differential-output" / "de.csv").unlink()
+    (root / "differential-output").rmdir()
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    missing = result["content"]["missing"]
+    for artifact in (
+        "stage_summaries:contamination",
+        "stage_summaries:doublets",
+        "differential-output/de.csv",
+        "enrichment-output/*.csv",
+    ):
+        assert artifact not in missing, artifact
+
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert "Missing artifacts" not in html
+
+
+@pytest.mark.asyncio
+async def test_a_started_analysis_still_reports_its_missing_output(session_id):
+    """The other half of the rule: silence must not hide a real failure.
+
+    The DE tool creates its output directory when it runs, so a directory
+    with no CSV means the run failed — that must still be reported.
+    """
+    root = await workdir(session_id)
+    seed_session(root)
+    (root / "differential-output" / "de.csv").unlink()
+    (root / "enrichment-output").mkdir()
+
+    result = await main.build_report(session_id=session_id)
+
+    missing = result["content"]["missing"]
+    assert "differential-output/de.csv" in missing
+    assert "enrichment-output/*.csv" in missing
 
 
 @pytest.mark.asyncio
@@ -379,6 +471,10 @@ async def test_report_single_differential_file_keeps_plain_heading(session_id):
 async def test_missing_artifacts_are_reported_not_fatal(session_id):
     root = await workdir(session_id)
     seed_session(root, full=False)
+    # The DE tool creates this directory when it runs. Its presence with no
+    # CSV is what makes the output genuinely missing (see the paired test
+    # test_unrun_optional_analyses_are_not_reported_missing).
+    (root / "differential-output").mkdir()
 
     result = await main.build_report(narrative="Only what ran.", session_id=session_id)
 

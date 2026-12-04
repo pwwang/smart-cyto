@@ -326,8 +326,13 @@ describe("ArtifactPanel preview", () => {
 
     const iframe = container.querySelector("iframe")!;
     expect(iframe).toBeTruthy();
-    // No capabilities at all: report HTML cannot script or navigate the app.
-    expect(iframe.getAttribute("sandbox")).toBe("");
+    // Scripts stay off: report HTML cannot run code in the app.
+    const sandbox = iframe.getAttribute("sandbox")!;
+    expect(sandbox).not.toContain("allow-scripts");
+    // Same-origin IS required: a report embeds its figures as /resource URLs,
+    // and `sandbox=""` gives the frame an opaque origin, so every image
+    // request is refused and the preview renders blank boxes.
+    expect(sandbox).toContain("allow-same-origin");
     expect(iframe.getAttribute("srcdoc")).toBe("<html><body>QC</body></html>");
   });
 

@@ -367,8 +367,43 @@ def _migrated_resource(file_path: Path, uid: str) -> Path | None:
     return None
 
 
+#: Prefix of the session-relative /resource form a report embeds
+#: (``/resource/.smart-cyto/<session_id>/<file>``). It resolves on any host,
+#: unlike an absolute filesystem path.
+_SESSION_RELATIVE_PREFIX = ".smart-cyto/"
+
+
 def resource_file(path: str) -> Path:
-    """The file ``/resource/{path}`` names, or the refusal matching it."""
+    """The file ``/resource/{path}`` names, or the refusal matching it.
+
+    Two forms are accepted. An absolute filesystem path (``home/.../x.png``)
+    is the historical form and only resolves on a host that shares the
+    filesystem with the app. A session-relative form
+    (``.smart-cyto/<session_id>/<file>``) is what a report embeds, and it
+    resolves on any host because it is anchored to the active user's root.
+    """
+    if path.startswith(_SESSION_RELATIVE_PREFIX):
+        rest = path[len(_SESSION_RELATIVE_PREFIX):]
+        session_id, _, rel = rest.partition("/")
+        if not session_id or not rel:
+            raise ArtifactError(404, "Resource not found")
+        # Refuse a climbing or absolute segment outright. Checking containment
+        # against the *user root* is not enough: ``sess-1/../../secret.txt``
+        # leaves the session but is still inside the user's own root, so a
+        # root-level check would serve a sibling session's file.
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ArtifactError(403, "Forbidden")
+        base = session_directory(session_id)
+        file_path = base / rel_path
+        if not file_path.resolve().is_relative_to(base.resolve()):
+            raise ArtifactError(403, "Forbidden")
+        if not is_allowed_resource(file_path):
+            raise ArtifactError(403, "Forbidden")
+        if not file_path.is_file():
+            raise ArtifactError(404, "Resource not found")
+        return file_path
+
     # The URL path may not have a leading / (e.g. /resource/home/.../4.png).
     # Restore the absolute filesystem path.
     if not path.startswith("/"):

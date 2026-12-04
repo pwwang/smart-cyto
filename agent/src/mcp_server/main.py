@@ -1208,6 +1208,49 @@ def _report_source(path: Path | str) -> str:
     return f'<p class="src">Source: <code>{html_lib.escape(str(path))}</code></p>'
 
 
+_STAGE_COMMAND_HINTS = {
+    "qc": ("PerformSeuratQC",),
+    "contamination": ("Contamination",),
+    "doublets": ("Doublet",),
+    "prep": ("NormalizeData", "FindVariableFeatures", "ScaleData", "RunPCA"),
+    "clustering": ("FindNeighbors", "FindClusters", "RunUMAP", "RunSeuratClustering"),
+    "annotation": ("CellTypeAnnotation", "RunSeuratAnnotation", "AnnotateCellType"),
+}
+
+
+def _attempted_stages(sidecar: dict) -> set[str]:
+    """Stages whose commands appear in the session's own timeline.
+
+    Absence of an artifact from a stage that never ran is not a defect, and
+    reporting it as one makes a complete report look broken. The commands
+    timeline is the record of what actually ran, so it decides which stage
+    artifacts are genuinely missing.
+    """
+    commands = [str(c).lower() for c in (sidecar.get("commands") or [])]
+    return {
+        stage
+        for stage, hints in _STAGE_COMMAND_HINTS.items()
+        if any(h.lower() in command for command in commands for h in hints)
+    }
+
+
+def _report_resource_url(path: Path, wdir: Path, session_id: str) -> str:
+    """A ``/resource`` URL for an artifact, addressed by session, not by disk path.
+
+    The report is rendered by whichever host runs the MCP server, but it is
+    *served* to a browser talking to the web app. An absolute filesystem path
+    baked into ``src`` only resolves when that app shares the filesystem — true
+    locally, false as soon as the MCP runs on a remote host, where every figure
+    would 404. The session-relative form resolves on both, because the app
+    proxies ``/resource`` to the host that holds the file.
+    """
+    try:
+        rel = path.resolve().relative_to(wdir.resolve())
+    except ValueError:
+        return "/resource/" + str(path).lstrip("/")
+    return "/resource/.smart-cyto/" + session_id + "/" + rel.as_posix()
+
+
 def _report_de_label(name: str) -> str:
     """Human label for a DE result filename (the filename only, never the CSV).
 
@@ -1349,6 +1392,7 @@ async def build_report(
         sections.append("commands")
 
     # -- Stage summaries (the numbers behind the timeline) ------------------
+    attempted_stages = _attempted_stages(sidecar)
     summaries = {
         k: v for k, v in stage_summaries.read(session_id).items() if isinstance(v, dict)
     }
@@ -1360,7 +1404,9 @@ async def build_report(
         for stage in ordered:
             body.append(_report_summary(stage, summaries[stage]))
         for stage in (s for s in stage_summaries.STAGES if s not in summaries):
-            missing.append(f"stage_summaries:{stage}")
+            # Only a stage the session actually ran can be "missing" a summary.
+            if stage in attempted_stages:
+                missing.append(f"stage_summaries:{stage}")
         body.append(_report_source(summaries_path))
         sections.append("stage_summaries")
 
@@ -1470,9 +1516,13 @@ async def build_report(
                 problems.append(f"differential-output/{path.name} unreadable: {e}")
         sections.append("differential")
     else:
-        missing.append("differential-output/de.csv")
+        # The tool creates this directory when it runs, so its absence means
+        # differential expression was never attempted — not that it is missing.
+        if de_dir.exists():
+            missing.append("differential-output/de.csv")
 
-    enrichment_files = sorted((wdir / "enrichment-output").glob("*.csv"))
+    enrichment_dir = wdir / "enrichment-output"
+    enrichment_files = sorted(enrichment_dir.glob("*.csv"))
     if enrichment_files:
         body.append("<h2>Enrichment</h2>")
         for path in enrichment_files:
@@ -1490,14 +1540,17 @@ async def build_report(
                 problems.append(f"{path.name} unreadable: {e}")
         sections.append("enrichment")
     else:
-        missing.append("enrichment-output/*.csv")
+        # Same rule as DE: a directory that was never created means the
+        # analysis was not requested.
+        if enrichment_dir.exists():
+            missing.append("enrichment-output/*.csv")
 
     # -- Figures and the QC report ------------------------------------------
     figures = sorted(out_dir.glob("*.png"))
     if figures:
         body.append("<h2>Figures</h2>")
         for path in figures:
-            url = "/resource/" + str(path).lstrip("/")
+            url = _report_resource_url(path, wdir, session_id)
             body.append(
                 f'<figure><img src="{html_lib.escape(url)}" '
                 f'alt="{html_lib.escape(path.name)}">'
@@ -1510,7 +1563,7 @@ async def build_report(
 
     qc_path = out_dir / "qc_report.html"
     if qc_path.exists():
-        url = "/resource/" + str(qc_path).lstrip("/")
+        url = _report_resource_url(qc_path, wdir, session_id)
         body.append(
             '<h2>QC report</h2><p><a href="'
             + html_lib.escape(url)
@@ -1669,7 +1722,7 @@ async def build_report(
             "content": f"Could not write the report: {type(e).__name__}: {e}",
         }
 
-    report_url = "/resource/" + str(report_path).lstrip("/")
+    report_url = _report_resource_url(report_path, wdir, session_id)
     note_parts = []
     if missing:
         note_parts.append("missing: " + ", ".join(missing))
