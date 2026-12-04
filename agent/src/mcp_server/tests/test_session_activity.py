@@ -14,7 +14,6 @@ not invent one and race it.
 
 from __future__ import annotations
 
-import asyncio
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -179,38 +178,45 @@ def test_the_checkpointer_keeps_every_base_capability(db_path):
             assert hasattr(cls, name), name
 
 
-def test_the_factory_returns_an_entered_saver_with_its_capabilities(tmp_path, monkeypatch):
-    """The real path: enter the factory result and check the live object."""
+@pytest.mark.asyncio
+async def test_the_factory_returns_an_entered_saver_with_its_capabilities(
+    tmp_path, monkeypatch
+):
+    """The real path: enter the factory result and check the live object.
+
+    Kept on the pytest loop, never ``asyncio.run``: this suite also spawns R
+    daemons with ``asyncio.create_subprocess_exec``, which binds each daemon to
+    the loop that created it. A helper that builds and closes its own loop
+    leaves that transport pointing at a dead loop, which surfaced as an
+    unrelated ``test_run_r_code`` failure under the full run.
+    """
     from src import sqlite_checkpointer as cp
 
     path = tmp_path / "factory.db"
     monkeypatch.setattr(cp, "_db_path", lambda: str(path))
     monkeypatch.setattr(cp, "_conn_local", __import__("threading").local())
 
-    async def run():
-        async with cp.create_checkpointer() as saver:
-            assert type(saver).__name__ == "_ActivityTrackingSaver"
-            assert hasattr(saver, "adelete_thread")
-            assert hasattr(saver, "aput")
-            # And it still reads like a checkpointer.
-            assert (
-                await saver.aget_tuple(
-                    {"configurable": {"thread_id": "t-none", "checkpoint_ns": ""}}
-                )
-                is None
+    async with cp.create_checkpointer() as saver:
+        assert type(saver).__name__ == "_ActivityTrackingSaver"
+        assert hasattr(saver, "adelete_thread")
+        assert hasattr(saver, "aput")
+        # And it still reads like a checkpointer.
+        assert (
+            await saver.aget_tuple(
+                {"configurable": {"thread_id": "t-none", "checkpoint_ns": ""}}
             )
-        return True
+            is None
+        )
 
-    assert asyncio.run(run()) is True
 
-
-def test_the_activity_touch_never_runs_on_the_event_loop(db_path):
+@pytest.mark.asyncio
+async def test_the_activity_touch_never_runs_on_the_event_loop(db_path):
     """Regression: a blocking touch inside ``aput`` raised ``BlockingError``.
 
-    ``langgraph dev`` patches blocking calls made from inside the event loop to
-    raise ``BlockingError``. The first version called the sqlite-backed touch
-    inline, so *every* checkpoint write failed the touch — silently, because the
-    failure is deliberately non-fatal — and ``updated_at`` never moved.
+    ``langgraph dev`` turns a blocking call made from inside the event loop into
+    ``BlockingError``. The first version called the sqlite-backed touch inline,
+    so *every* checkpoint write failed the touch — silently, because the failure
+    is deliberately non-fatal — and ``updated_at`` never moved.
 
     The rule: whatever the touch does, it must happen off the loop thread.
     """
@@ -228,7 +234,7 @@ def test_the_activity_touch_never_runs_on_the_event_loop(db_path):
 
     cp.touch_session_activity = recording
     try:
-        asyncio.run(cp._touch_from_config_async({"configurable": {"thread_id": thread_id}}))
+        await cp._touch_from_config_async({"configurable": {"thread_id": thread_id}})
     finally:
         cp.touch_session_activity = real
 
@@ -237,14 +243,16 @@ def test_the_activity_touch_never_runs_on_the_event_loop(db_path):
     assert _updated_at(db_path, thread_id) != "2026-01-01T00:00:00+00:00"
 
 
-def test_a_failing_touch_never_breaks_the_checkpoint_write(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_a_failing_touch_never_breaks_the_checkpoint_write(monkeypatch):
     """The write is the product; the timestamp is bookkeeping."""
     from src import sqlite_checkpointer as cp
 
-    monkeypatch.setattr(
-        cp, "touch_session_activity", lambda _t: (_ for _ in ()).throw(RuntimeError("boom"))
-    )
-    # Must not raise.
+    def boom(_thread_id):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cp, "touch_session_activity", boom)
+    # Neither form may raise.
     cp._touch_from_config({"configurable": {"thread_id": "t-boom"}})
-    asyncio.run(cp._touch_from_config_async({"configurable": {"thread_id": "t-boom"}}))
+    await cp._touch_from_config_async({"configurable": {"thread_id": "t-boom"}})
 

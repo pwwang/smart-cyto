@@ -8,13 +8,20 @@ the session row moved.
 
 from __future__ import annotations
 
-import asyncio
+
 import sqlite3
 
 import pytest
 
 
-def test_real_saver_works_through_the_wrapper(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_real_saver_works_through_the_wrapper(tmp_path, monkeypatch):
+    """The real saver, on the pytest loop (never ``asyncio.run``).
+
+    This suite also spawns R daemons with ``asyncio.create_subprocess_exec``,
+    which binds a daemon to the loop that created it; a test that builds and
+    closes its own loop leaves that transport pointing at a dead loop.
+    """
     from src import sqlite_checkpointer as cp
 
     path = tmp_path / "cp.db"
@@ -39,15 +46,11 @@ def test_real_saver_works_through_the_wrapper(tmp_path, monkeypatch):
     # Let the module's cached connection point at the seeded file.
     cp._get_conn()
 
-    async def run():
-        wrapped = cp.create_checkpointer()
-        async with wrapped as saver:
-            # Delegation: the real interface is reachable.
-            assert hasattr(saver, "aget_tuple")
-            assert hasattr(saver, "alist")
-            config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-            # A missing thread reads back as None rather than raising.
-            assert await saver.aget_tuple(config) is None
-        return True
-
-    assert asyncio.run(run()) is True
+    wrapped = cp.create_checkpointer()
+    async with wrapped as saver:
+        # Delegation: the real interface is reachable.
+        assert hasattr(saver, "aget_tuple")
+        assert hasattr(saver, "alist")
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        # A missing thread reads back as None rather than raising.
+        assert await saver.aget_tuple(config) is None
