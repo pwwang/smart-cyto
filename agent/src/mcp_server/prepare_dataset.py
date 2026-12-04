@@ -254,10 +254,10 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
         "status": "success",
         "prepared": True,
         "dataset_path": str(geo_root),
-        "samples": [s["sample"] for s in samples],
+        "samples": [r["Sample"] for r in rows],
         "actions": actions,
         "downloaded_bytes": downloaded,
-        "note": f"Prepared {len(samples)} sample(s) from {accession}.",
+        "note": f"Prepared {len(rows)} sample(s) from {accession}.",
     }
 
 

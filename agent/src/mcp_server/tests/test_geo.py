@@ -500,6 +500,66 @@ async def test_prepare_missing_session_id(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_archive_prepare_reports_its_samples(session_id, monkeypatch, tmp_path):
+    """Archive mode must report the samples it prepared, not the empty list.
+
+    The archive branch is entered *because* the top-level sample list is empty,
+    so reporting `len(samples)` said "Prepared 0 sample(s)" after successfully
+    preparing 28 — a result that reads as a failure.
+    """
+    import tarfile
+
+    payload = tmp_path / "p"
+    payload.mkdir()
+    payload_names = []
+    for sample in ("s1", "s2"):
+        for role, body in (
+            ("matrix.mtx.gz", b"m"),
+            ("barcodes.tsv.gz", b"b"),
+            ("genes.tsv.gz", b"g"),
+        ):
+            name = f"GSM0000000{sample[-1]}_{sample}_{role}"
+            (payload / name).write_bytes(body)
+            payload_names.append(name)
+    tar = tmp_path / "GSE000000_RAW.tar"
+    with tarfile.open(tar, "w") as tf:
+        for f in payload.iterdir():
+            tf.add(f, arcname=f.name)
+
+    monkeypatch.setattr(
+        pd_mod.geo,
+        "list_suppl_files",
+        lambda acc: [{"name": tar.name, "bytes": tar.stat().st_size}],
+    )
+    monkeypatch.setattr(pd_mod.geo, "group_samples", lambda files, acc: [])
+    monkeypatch.setattr(
+        pd_mod.geo,
+        "group_archive_samples",
+        lambda mem, acc: [
+            {
+                "sample": s,
+                "gsm": f"GSM0000000{i}",
+                "files": [n for n in payload_names if f"_{s}_" in n],
+            }
+            for i, s in enumerate(("s1", "s2"), start=1)
+        ],
+    )
+
+    def fake_download(dest, url):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(tar, dest)
+        return Path(dest)
+
+    monkeypatch.setattr(pd_mod.geo, "download_to", fake_download)
+
+    result = await pd_mod._prepare_geo("GSE000000", session_id, force=False)
+
+    assert result["status"] == "success"
+    assert result["samples"] == ["s1", "s2"]
+    assert "2 sample(s)" in result["note"]
+
+
+@pytest.mark.asyncio
 async def test_prepare_unclassifiable_sample_errors(session_id, monkeypatch):
     # A sample with matrix + barcodes but no features cannot be prepared.
     suppl = [
