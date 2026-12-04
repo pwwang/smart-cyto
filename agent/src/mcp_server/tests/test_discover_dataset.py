@@ -209,3 +209,145 @@ async def test_data_dir_candidate_wins_over_repo_root(
     )
 
     assert result["workdir"] == str(data_dir / "workdir" / "prepared-data")
+
+
+# ---------------------------------------------------------------------------
+# Sample-table merge: keyed by Sample, never merge-suffixed.
+# These drive the real `_merge_into_table` against the session's real
+# `samples.tsv` (only the workdir root is redirected by the autouse fixture).
+# ---------------------------------------------------------------------------
+
+
+async def _seed_table(session_id, rows):
+    await write_samples_table(pd.DataFrame(rows), session_id)
+
+
+async def _read_table(session_id):
+    return pd.read_csv(await samples_table_path(session_id), sep="\t")
+
+
+@pytest.mark.asyncio
+async def test_merge_keeps_one_of_each_scan_column(session_id):
+    """A scan onto an existing RNAData/Format/Group table stays single-valued."""
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X", "Group": "A"},
+    ])
+
+    df, preserved, added, dropped = await dd._merge_into_table(
+        [{"Sample": "S1", "RNAData": "/new/S1", "Format": "loom", "Group": "B"}],
+        session_id,
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert list(merged.columns) == ["Sample", "RNAData", "Format", "Group"]
+    assert merged.loc[0, "RNAData"] == "/new/S1"
+    assert merged.loc[0, "Format"] == "loom"
+    assert merged.loc[0, "Group"] == "B"
+    assert preserved == ["Sample", "Group"]
+    assert added == [] and dropped == []
+
+
+@pytest.mark.asyncio
+async def test_merge_preserves_existing_only_columns(session_id):
+    """Clinical columns added by edit_sampletable survive a re-scan intact."""
+    await _seed_table(session_id, [
+        {
+            "Sample": "S1", "RNAData": "/old/S1", "Format": "10X",
+            "Age": 71, "Sex": "F", "Batch": "b1", "APOE": "e4",
+        },
+    ])
+
+    df, preserved, *_ = await dd._merge_into_table(
+        [{"Sample": "S1", "RNAData": "/new/S1", "Format": "loom"}], session_id
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert list(merged.columns) == [
+        "Sample", "RNAData", "Format", "Age", "Sex", "Batch", "APOE",
+    ]
+    assert merged.loc[0, "Age"] == 71
+    assert merged.loc[0, "Sex"] == "F"
+    assert merged.loc[0, "Batch"] == "b1"
+    assert merged.loc[0, "APOE"] == "e4"
+    assert set(preserved) == {"Sample", "Age", "Sex", "Batch", "APOE"}
+
+
+@pytest.mark.asyncio
+async def test_three_merges_stay_single_valued(session_id):
+    """Re-running discovery repeatedly never grows the header."""
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X", "Group": "A"},
+        {"Sample": "S2", "RNAData": "/old/S2", "Format": "10X", "Group": "B"},
+    ])
+
+    for i in range(3):
+        df, *_ = await dd._merge_into_table(
+            [
+                {"Sample": "S1", "RNAData": f"/new{i}/S1", "Format": "10X",
+                 "Group": "A"},
+                {"Sample": "S2", "RNAData": f"/new{i}/S2", "Format": "10X",
+                 "Group": "B"},
+            ],
+            session_id,
+        )
+        await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert list(merged.columns) == ["Sample", "RNAData", "Format", "Group"]
+    assert merged.set_index("Sample").loc["S1", "RNAData"] == "/new2/S1"
+
+
+@pytest.mark.asyncio
+async def test_merge_heals_suffixed_columns(session_id):
+    """A table already carrying _x/_y columns is collapsed to base names."""
+    await _seed_table(session_id, [
+        {
+            "Sample": "S1", "RNAData": "base", "Format": "base", "Group": "base",
+            "RNAData_x": "/x", "Format_x": "/fx", "Group_x": None,
+            "RNAData_y": "/y", "Format_y": None, "Group_y": None,
+        },
+    ])
+
+    # S2 is a sample the existing table does not have, so S1's healed values
+    # are what get written rather than an overwriting scan value.
+    df, *_ = await dd._merge_into_table(
+        [{"Sample": "S2", "RNAData": "/s2", "Format": "10X"}], session_id
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert list(merged.columns) == ["Sample", "RNAData", "Format", "Group"]
+    assert not any(c.endswith(("_x", "_y", "_z")) for c in merged.columns)
+    by_sample = merged.set_index("Sample")
+    # Highest suffix with a value wins, then the next-oldest, then base.
+    assert by_sample.loc["S1", "RNAData"] == "/y"
+    assert by_sample.loc["S1", "Format"] == "/fx"
+    assert by_sample.loc["S1", "Group"] == "base"
+
+
+@pytest.mark.asyncio
+async def test_merge_appends_new_sample_and_updates_existing(session_id):
+    """New samples are appended; an existing sample's RNAData is refreshed."""
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X", "Group": "A"},
+    ])
+
+    df, preserved, added, dropped = await dd._merge_into_table(
+        [
+            {"Sample": "S1", "RNAData": "/new/S1", "Format": "loom",
+             "Group": "A"},
+            {"Sample": "S2", "RNAData": "/new/S2", "Format": "10X"},
+        ],
+        session_id,
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert merged["Sample"].tolist() == ["S1", "S2"]
+    by_sample = merged.set_index("Sample")
+    assert by_sample.loc["S1", "RNAData"] == "/new/S1"
+    assert by_sample.loc["S1", "Group"] == "A"
+    assert by_sample.loc["S2", "RNAData"] == "/new/S2"
+    assert added == ["S2"] and dropped == []

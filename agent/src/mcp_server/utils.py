@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import aiosqlite
 import asyncio
 import time
@@ -53,6 +54,94 @@ async def write_samples_table(df: pd.DataFrame, session_id: str) -> Path:
 def build_samples_table_preview(df: pd.DataFrame) -> list[dict]:
     """Return first N rows as list of dicts for display."""
     return df.head(PREVIEW_ROWS).to_dict(orient="records")
+
+
+# ---------------------------------------------------------------------------
+# Sample-table merges (shared by discover_dataset and prepare_dataset)
+# ---------------------------------------------------------------------------
+
+MERGE_SUFFIX = re.compile(r"^(?P<base>.+)_(?P<level>[xyz])$")
+
+
+def heal_suffixed_columns(df):
+    """Collapse merge-artifact columns (``Foo_x``/``Foo_y``/``Foo_z``) to ``Foo``.
+
+    Older merges could write these through, and once present they were carried
+    forward on every rewrite. For each row the highest suffix holding a value
+    wins (it comes from the most recent merge), falling back through the older
+    suffixes and finally the base column.
+    """
+    groups: dict[str, list[str]] = {}
+    for col in df.columns:
+        m = MERGE_SUFFIX.match(str(col))
+        if m:
+            groups.setdefault(m.group("base"), []).append(col)
+    if not groups:
+        return df
+
+    healed = df.copy()
+    for base, cols in groups.items():
+        cols = sorted(cols)  # ..._x < ..._y < ..._z
+        values = healed[cols[-1]]
+        for col in reversed(cols[:-1]):
+            values = values.where(values.notna(), healed[col])
+        if base in healed.columns:
+            values = values.where(values.notna(), healed[base])
+        healed[base] = values
+
+    # Keep each healed column where its first occurrence was.
+    order, seen = [], set()
+    for col in df.columns:
+        m = MERGE_SUFFIX.match(str(col))
+        base = m.group("base") if m else col
+        if base not in seen:
+            order.append(base)
+            seen.add(base)
+    return healed[order]
+
+
+def merge_samples(updates, existing):
+    """Merge ``updates`` onto ``existing`` by ``Sample`` (no suffixes).
+
+    An update's non-empty cell wins (a blank update never erases an existing
+    value), columns that exist only in ``existing`` are preserved verbatim, and
+    the sample set is their union in existing order with new samples appended.
+    """
+    existing_samples = set(existing["Sample"])
+    new_samples = [s for s in updates["Sample"] if s not in existing_samples]
+
+    merged = (
+        existing.set_index("Sample")
+        .reindex(list(existing["Sample"]) + new_samples)
+    )
+    update_by_sample = updates.set_index("Sample")
+    for col in update_by_sample.columns:
+        values = update_by_sample[col].reindex(merged.index)
+        if col in merged.columns:
+            present = values.notna() & (values.astype(str).str.len() > 0)
+            merged[col] = values.where(present, merged[col])
+        else:
+            merged[col] = values
+    return merged.reset_index()
+
+
+async def upsert_samples(rows: list[dict], session_id: str) -> Path:
+    """Merge per-sample ``rows`` onto the session's ``samples.tsv`` and write it.
+
+    The single write path for both discovery and preparation: the update's
+    non-empty cells win, every other column (``Group``, clinical columns) is
+    preserved, and a suffixed table left by an older merge is healed first.
+    """
+    import pandas as pd
+
+    upd = pd.DataFrame(rows)
+    table = await samples_table_path(session_id)
+    if table.exists():
+        existing = pd.read_csv(table, sep="\t")
+        if "Sample" in existing.columns:
+            existing = heal_suffixed_columns(existing)
+            upd = merge_samples(upd, existing)
+    return await write_samples_table(upd, session_id)
 
 
 # ---------------------------------------------------------------------------

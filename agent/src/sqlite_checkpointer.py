@@ -27,6 +27,41 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.config import WORKDIR
+from src.tool_call_args import normalize_messages
+
+# ---------------------------------------------------------------------------
+# Read-repair: checkpoints' tool-call args to dicts
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_checkpoint(checkpoint: dict | None) -> None:
+    """Normalise tool-call args in a deserialized checkpoint's messages.
+
+    A poisoned checkpoint stores ``args`` as a concatenated JSON string, which
+    fails ``AIMessage`` validation when LangGraph applies the messages channel
+    (``GET /threads/<id>/state`` then answers 400). Repairing it on read makes
+    existing threads readable again without touching the history on disk.
+    """
+    if not isinstance(checkpoint, dict):
+        return
+    values = checkpoint.get("channel_values")
+    if isinstance(values, dict) and "messages" in values:
+        normalize_messages(values["messages"])
+
+
+def _sanitize_checkpoint_tuple(result):
+    """Sanitize a ``CheckpointTuple``'s messages (checkpoint + pending writes)."""
+    if result is None:
+        return None
+    _sanitize_checkpoint(getattr(result, "checkpoint", None))
+    for write in getattr(result, "pending_writes", None) or ():
+        try:
+            channel, value = write[1], write[2]
+        except (IndexError, TypeError):
+            continue
+        if channel == "messages":
+            normalize_messages(value)
+    return result
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -107,6 +142,12 @@ def _activity_saver_class():
             # rejects blocking calls made from inside the loop.
             await _touch_from_config_async(config)
             return result
+
+        def get_tuple(self, config):
+            return _sanitize_checkpoint_tuple(super().get_tuple(config))
+
+        async def aget_tuple(self, config):
+            return _sanitize_checkpoint_tuple(await super().aget_tuple(config))
 
     _ACTIVITY_SAVER = _ActivityTrackingSaver
     return _ACTIVITY_SAVER

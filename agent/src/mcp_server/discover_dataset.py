@@ -9,6 +9,7 @@ from src.mcp_server import geo, http, identity
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
+    MERGE_SUFFIX, heal_suffixed_columns, merge_samples,
     samples_table_path, write_samples_table, build_samples_table_preview,
 )
 
@@ -133,21 +134,22 @@ async def _merge_into_table(found: list[dict], session_id: str):
     if table.exists():
         existing = pd.read_csv(table, sep="\t")
         if "Sample" in existing.columns:
+            # A table written by an older version may already carry
+            # suffixed columns; collapse them before merging so the defect
+            # cannot feed on itself.
+            existing = heal_suffixed_columns(existing)
             before = set(existing["Sample"].astype(str))
             after = set(df["Sample"].astype(str))
-            # combine_first yields the union of samples, with the new
-            # scan taking precedence and existing columns preserved.
-            df = (
-                df.set_index("Sample")
-                .combine_first(existing.set_index("Sample"))
-                .reset_index()
-            )
+            df = merge_samples(df, existing)
             preserved_columns = [
                 c for c in existing.columns if c not in ("RNAData", "Format")
             ]
             added_samples = sorted(after - before)
             dropped_samples = sorted(before - after)
 
+    assert not any(MERGE_SUFFIX.match(str(c)) for c in df.columns), (
+        f"sample table must not contain merge-suffix columns: {list(df.columns)}"
+    )
     return df, preserved_columns, added_samples, dropped_samples
 
 

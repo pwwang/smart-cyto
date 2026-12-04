@@ -13,7 +13,9 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import geo, http, identity
-from src.mcp_server.utils import samples_table_path, workdir, write_samples_table
+from src.mcp_server.utils import (
+    samples_table_path, upsert_samples, workdir,
+)
 
 mcp = FastMCP(
     "SmartCyto Tools for dataset preparation",
@@ -41,8 +43,51 @@ def _sample_names(dataset: str) -> list[str]:
     return [p.name]
 
 
-def _pass_through(dataset: str) -> dict:
-    samples = _sample_names(dataset)
+def _format_for(path: Path) -> str:
+    if geo._is_h5(path.name):
+        return "10x h5"
+    if path.name.endswith(".loom"):
+        return "loom"
+    return "mtx"
+
+
+def _loadable_rows(dataset: str, existing_samples: list[str] | None) -> list[dict]:
+    """Rows pointing every sample at the loadable data ``dataset`` actually holds."""
+    p = Path(dataset)
+    if _is_prepared_layout(dataset):
+        return [
+            {"Sample": c.name, "RNAData": str(c), "Format": _format_for(c)}
+            for c in sorted(p.iterdir()) if c.is_dir()
+        ]
+    # A single loadable file/dir covers every sample in the table.
+    samples = existing_samples or _sample_names(dataset)
+    return [
+        {"Sample": s, "RNAData": str(p), "Format": _format_for(p)}
+        for s in samples
+    ]
+
+
+async def _pass_through(dataset: str, session_id: str) -> dict:
+    """Return the path unchanged, repointing ``samples.tsv`` at what is on disk.
+
+    Discovery can rewrite ``RNAData`` back to a GEO archive URL, so a
+    pass-through that only built a response left the table that
+    ``load_seurat`` reads pointing at the archive. Writing the resolved
+    per-sample paths here keeps the "no data is refetched" contract while
+    making the table consistent.
+    """
+    import pandas as pd
+
+    table = await samples_table_path(session_id)
+    existing_samples = None
+    if table.exists():
+        existing = pd.read_csv(table, sep="\t")
+        if "Sample" in existing.columns:
+            existing_samples = existing["Sample"].astype(str).tolist()
+
+    rows = _loadable_rows(dataset, existing_samples)
+    await upsert_samples(rows, session_id)
+    samples = [r["Sample"] for r in rows]
     return {
         "status": "success",
         "prepared": False,
@@ -50,7 +95,7 @@ def _pass_through(dataset: str) -> dict:
         "samples": samples,
         "actions": [{"sample": s, "action": "passed_through"} for s in samples],
         "downloaded_bytes": 0,
-        "note": "Already directly loadable; no changes made.",
+        "note": "Already directly loadable; samples.tsv repointed to the loadable paths.",
     }
 
 
@@ -137,7 +182,7 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
                 await asyncio.to_thread(
                     geo.download_to, tar_path, geo.suppl_url(accession, tar["name"])
                 )
-            downloaded += tar_path.stat().st_size
+                downloaded += tar_path.stat().st_size
             members = await asyncio.to_thread(geo.list_tar_members, tar_path)
         except Exception as e:
             return {
@@ -239,16 +284,7 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
 
     # Rewrite RNAData/Format for the prepared samples, leaving other columns
     # untouched (merge-by-Sample, exactly like discovery).
-    import pandas as pd
-
-    table = await samples_table_path(session_id)
-    upd = pd.DataFrame(rows).set_index("Sample")
-    if table.exists():
-        existing = pd.read_csv(table, sep="\t")
-        merged = upd.combine_first(existing.set_index("Sample")).reset_index()
-        await write_samples_table(merged, session_id)
-    else:
-        await write_samples_table(upd.reset_index(), session_id)
+    await upsert_samples(rows, session_id)
 
     return {
         "status": "success",
@@ -292,7 +328,7 @@ async def prepare_dataset(
 
     if path is not None:
         if geo.is_directly_loadable(path) or _is_prepared_layout(path):
-            return _pass_through(path)
+            return await _pass_through(path, session_id)
         accession = geo.parse_accession(path)
         if accession:
             return await _prepare_geo(accession, session_id, force)
@@ -321,8 +357,17 @@ async def prepare_dataset(
 
     rna = [str(x) for x in df["RNAData"].dropna().unique()]
     if all(geo.is_directly_loadable(r) or _is_prepared_layout(r) for r in rna):
-        dataset = rna[0] if len(rna) == 1 else str(table)
-        result = _pass_through(dataset)
+        if len(rna) == 1:
+            result = await _pass_through(rna[0], session_id)
+        else:
+            # Every row already points at its own loadable path; nothing to write.
+            result = {
+                "status": "success",
+                "prepared": False,
+                "dataset_path": str(table),
+                "downloaded_bytes": 0,
+                "note": "Already directly loadable; no changes made.",
+            }
         result["samples"] = df["Sample"].astype(str).tolist()
         result["actions"] = [
             {"sample": s, "action": "passed_through"} for s in result["samples"]

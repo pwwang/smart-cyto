@@ -576,9 +576,10 @@ async def test_prepare_pass_through(session_id, tmp_path):
         _write(d, "features.tsv.gz")
 
     table = await samples_table_path(session_id)
-    df = pd.DataFrame([{"Sample": "C1", "RNAData": str(root / "C1"), "Format": "10X"}])
+    df = pd.DataFrame([
+        {"Sample": "C1", "RNAData": str(root / "C1"), "Format": "10X", "Group": "A"}
+    ])
     await write_samples_table(df, session_id)
-    before = table.read_text()
 
     result = await pd_mod.prepare_dataset(path=str(root), session_id=session_id)
 
@@ -586,7 +587,88 @@ async def test_prepare_pass_through(session_id, tmp_path):
     assert result["prepared"] is False
     assert result["dataset_path"] == str(root)
     assert {a["action"] for a in result["actions"]} == {"passed_through"}
-    assert table.read_text() == before
+
+    by = pd.read_csv(table, sep="\t").set_index("Sample")
+    assert sorted(by.index) == ["C1", "C2"]
+    for name in ("C1", "C2"):
+        assert by.loc[name, "RNAData"] == str(root / name)
+        assert by.loc[name, "Format"] == "mtx"
+        assert geo.is_directly_loadable(by.loc[name, "RNAData"])
+    assert by.loc["C1", "Group"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_pass_through_repoints_geo_archive_urls(session_id, tmp_path):
+    """A prepared layout on disk must replace GEO archive URLs in RNAData.
+
+    Discovery can run again after a prepare and rewrite RNAData back to the
+    archive URL. Passing the prepared directory through used to return success
+    without touching samples.tsv, so the next `load_seurat` read URLs.
+    """
+    root = tmp_path / "GSE350921"
+    rows = [
+        {"Sample": "A1Cr", "Group": "Sporadic AD", "Age": 65},
+        {"Sample": "A1Vr", "Group": "Control", "Age": 72},
+    ]
+    for row in rows:
+        d = root / row["Sample"]
+        d.mkdir(parents=True)
+        _write(d, "matrix.mtx.gz")
+        _write(d, "barcodes.tsv.gz")
+        _write(d, "features.tsv.gz")
+
+    url = (
+        "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350921/"
+        "suppl/GSE350921_RAW.tar"
+    )
+    await write_samples_table(
+        pd.DataFrame([
+            {"RNAData": url, "Format": "GEO archive (mtx)", **row} for row in rows
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path=str(root), session_id=session_id)
+    assert result["status"] == "success"
+    assert result["prepared"] is False
+
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    by = df.set_index("Sample")
+    for row in rows:
+        s = row["Sample"]
+        assert by.loc[s, "RNAData"] == str(root / s)
+        assert by.loc[s, "Format"] == "mtx"
+        assert by.loc[s, "Group"] == row["Group"]
+        assert by.loc[s, "Age"] == row["Age"]
+        assert geo.is_directly_loadable(by.loc[s, "RNAData"])
+
+
+@pytest.mark.asyncio
+async def test_pass_through_single_file_rewrites_all_rows(session_id, tmp_path):
+    """A single loadable file is the RNAData for every sample in the table."""
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    h5 = tmp_path / "merged.h5"
+    shutil.copy(LOCAL_H5, h5)
+
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X", "Group": "A"},
+            {"Sample": "S2", "RNAData": "/old/S2", "Format": "10X", "Group": "B"},
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path=str(h5), session_id=session_id)
+    assert result["status"] == "success"
+    assert result["prepared"] is False
+
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    by = df.set_index("Sample")
+    assert list(by["RNAData"]) == [str(h5), str(h5)]
+    assert list(by["Format"]) == ["10x h5", "10x h5"]
+    assert list(by["Group"]) == ["A", "B"]
+    assert all(geo.is_directly_loadable(v) for v in by["RNAData"])
 
 
 @pytest.mark.asyncio
@@ -617,6 +699,72 @@ async def test_prepare_geo_flow(session_id, monkeypatch):
     for s in ("WT", "HET", "HOM"):
         assert by.loc[s, "RNAData"] == str(geo_root / s / "filtered_feature_bc_matrix.h5")
         assert by.loc[s, "Format"] == "10x h5"
+
+
+@pytest.mark.asyncio
+async def test_prepare_heals_a_suffixed_table(session_id, monkeypatch):
+    """Preparing onto an already _x/_y-suffixed table collapses it, not grows it."""
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "download_to", _fake_download)
+
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": "WT", "RNAData": "/old/WT", "Format": "10X", "Group": "A",
+             "RNAData_x": "/x/WT", "Format_x": "10X", "Group_x": None},
+            {"Sample": "HET", "RNAData": "/old/HET", "Format": "10X", "Group": "B",
+             "RNAData_x": "/x/HET", "Format_x": "10X", "Group_x": None},
+            {"Sample": "HOM", "RNAData": "/old/HOM", "Format": "10X", "Group": "A",
+             "RNAData_x": "/x/HOM", "Format_x": "10X", "Group_x": None},
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path="GSE356151", session_id=session_id)
+    assert result["status"] == "success"
+    assert sorted(result["samples"]) == ["HET", "HOM", "WT"]
+
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    assert list(df.columns) == ["Sample", "RNAData", "Format", "Group"]
+    by = df.set_index("Sample")
+    geo_root = (await workdir(session_id)) / "geo" / "GSE356151"
+    for s, group in (("WT", "A"), ("HET", "B"), ("HOM", "A")):
+        assert by.loc[s, "Group"] == group
+        assert by.loc[s, "RNAData"] == str(
+            geo_root / s / "filtered_feature_bc_matrix.h5"
+        )
+        assert by.loc[s, "Format"] == "10x h5"
+
+
+@pytest.mark.asyncio
+async def test_prepare_keeps_clinical_columns(session_id, monkeypatch):
+    """Clinical columns added by edit_sampletable survive the prepare rewrite."""
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "download_to", _fake_download)
+
+    base = {"RNAData": "/old", "Format": "10X", "Group": "A",
+            "Age": 71, "Sex": "F", "APOE": "e4"}
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": s, **base, "Group_x": None, "RNAData_x": f"/x/{s}"}
+            for s in ("WT", "HET", "HOM")
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path="GSE356151", session_id=session_id)
+    assert result["status"] == "success"
+
+    by = pd.read_csv(await samples_table_path(session_id), sep="\t").set_index("Sample")
+    for s in ("WT", "HET", "HOM"):
+        assert by.loc[s, "Age"] == 71
+        assert by.loc[s, "Sex"] == "F"
+        assert by.loc[s, "APOE"] == "e4"
+        assert by.loc[s, "Group"] == "A"
+        assert "/geo/GSE356151/" in by.loc[s, "RNAData"]
 
 
 @pytest.mark.asyncio
