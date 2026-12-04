@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import http, identity
+from src.mcp_server import geo, http, identity
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
@@ -116,6 +116,115 @@ def _discover_in_dir(path: str) -> list[dict]:
     return found
 
 
+async def _merge_into_table(found: list[dict], session_id: str):
+    """Merge ``found`` onto the existing sample table by ``Sample`` (read-only).
+
+    Returns ``(df, preserved_columns, added_samples, dropped_samples)``. Raises
+    on a failed read of the existing table — callers turn that into the same
+    error response as before. The table itself is written by the caller.
+    """
+    import pandas as pd
+
+    df = pd.DataFrame(found).drop_duplicates(subset="Sample")
+
+    preserved_columns, added_samples, dropped_samples = [], [], []
+    table = await samples_table_path(session_id)
+    if table.exists():
+        existing = pd.read_csv(table, sep="\t")
+        if "Sample" in existing.columns:
+            before = set(existing["Sample"].astype(str))
+            after = set(df["Sample"].astype(str))
+            # combine_first yields the union of samples, with the new
+            # scan taking precedence and existing columns preserved.
+            df = (
+                df.set_index("Sample")
+                .combine_first(existing.set_index("Sample"))
+                .reset_index()
+            )
+            preserved_columns = [
+                c for c in existing.columns if c not in ("RNAData", "Format")
+            ]
+            added_samples = sorted(after - before)
+            dropped_samples = sorted(before - after)
+
+    return df, preserved_columns, added_samples, dropped_samples
+
+
+async def _discover_geo(accession: str, session_id: str) -> dict:
+    """Discover a GEO series' samples and write them into ``samples.tsv``.
+
+    Discovery only — nothing is downloaded. ``RNAData`` is the GEO source URL of
+    each sample's matrix file, which ``prepare_dataset`` later fetches.
+    """
+    try:
+        meta = geo.series_metadata(accession)
+        suppl = geo.list_suppl_files(accession)
+    except Exception as e:
+        return {"error": f"Failed to query GEO series {accession}: {e}"}
+
+    found = []
+    for s in geo.group_samples([f["name"] for f in suppl], accession):
+        h5 = [n for n in s["files"] if geo._is_h5(n)]
+        matrix = [n for n in s["files"] if geo._mtx_role(n) == "matrix"]
+        if h5:
+            rna, fmt = geo.suppl_url(accession, h5[0]), "GEO 10x h5"
+        elif matrix:
+            rna, fmt = geo.suppl_url(accession, matrix[0]), "GEO mtx"
+        else:
+            continue
+        found.append({"Sample": s["sample"], "RNAData": rna, "Format": fmt})
+
+    if not found:
+        return {
+            "workdir": accession,
+            "preview": [],
+            "samples": [],
+            "sample_table_path": None,
+            "format_counts": {},
+            "preserved_columns": [],
+            "added_samples": [],
+            "dropped_samples": [],
+            "accession": accession,
+            "title": meta.get("title", ""),
+            "message": f"No loadable matrix files found for GEO series {accession}",
+        }
+
+    try:
+        df, preserved_columns, added_samples, dropped_samples = (
+            await _merge_into_table(found, session_id)
+        )
+    except Exception as e:
+        return {"error": f"Error reading existing sample table: {e}"}
+
+    table_path = str(await write_samples_table(df, session_id))
+    format_counts = df["Format"].value_counts().to_dict()
+
+    message = (
+        f"Discovered GEO series {accession} ({meta.get('title', '')}): "
+        f"{len(found)} sample(s)"
+    )
+    if preserved_columns:
+        message += (
+            f"; preserved columns: {', '.join(preserved_columns)}"
+            f"; added samples: {len(added_samples)}"
+            f"; dropped samples: {len(dropped_samples)}"
+        )
+
+    return {
+        "workdir": accession,
+        "preview": build_samples_table_preview(df),
+        "samples": df["Sample"].tolist(),
+        "sample_table_path": table_path,
+        "format_counts": format_counts,
+        "preserved_columns": preserved_columns,
+        "added_samples": added_samples,
+        "dropped_samples": dropped_samples,
+        "accession": accession,
+        "title": meta.get("title", ""),
+        "message": message,
+    }
+
+
 @mcp.tool()
 async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     """Check or scan a path for scRNA-seq dataset and build a sample table.
@@ -130,7 +239,8 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
             (`SC_MCP_WORKING_DIRECTORY`), then against the repository root (the
             directory containing `workdir/`); the first that exists is scanned,
             and when neither does the error names both. If None, the data
-            directory is scanned.
+            directory is scanned. A GEO series accession (e.g. ``GSE356151``)
+            discovers that series' samples instead of scanning a path.
 
     Returns:
         Dict with the path, preview rows, full sample list, table path,
@@ -140,8 +250,6 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
         ``added_samples`` and ``dropped_samples`` report exactly what
         changed.
     """
-    import pandas as pd
-
     if not session_id:
         return {"error": "session_id is required but was not provided."}
 
@@ -152,6 +260,11 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     if not path:
         prepared = Path(MCP_WORKDIR) / "prepared-data"
         path = str(prepared) if prepared.is_dir() else MCP_WORKDIR
+
+    # A GEO accession is a discovery source, not a filesystem path.
+    accession = geo.parse_accession(path)
+    if accession is not None:
+        return await _discover_geo(accession, session_id)
 
     # The MCP server subprocess runs with a different CWD (agent/ for STDIO
     # transport), so a caller's relative path must resolve against the data
@@ -182,34 +295,16 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
             "message": f"No supported scRNA-seq data found in {where}",
         }
 
-    df = pd.DataFrame(found).drop_duplicates(subset="Sample")
-
     # A re-scan must not discard metadata attached since the last one
     # (Group, clinical columns via edit_sampletable) — merge onto the
     # existing table by Sample: the scan's own columns (RNAData/Format)
     # win, everything else is preserved, new samples are appended.
-    preserved_columns, added_samples, dropped_samples = [], [], []
-    table = await samples_table_path(session_id)
-    if table.exists():
-        try:
-            existing = pd.read_csv(table, sep="\t")
-            if "Sample" in existing.columns:
-                before = set(existing["Sample"].astype(str))
-                after = set(df["Sample"].astype(str))
-                # combine_first yields the union of samples, with the new
-                # scan taking precedence and existing columns preserved.
-                df = (
-                    df.set_index("Sample")
-                    .combine_first(existing.set_index("Sample"))
-                    .reset_index()
-                )
-                preserved_columns = [
-                    c for c in existing.columns if c not in ("RNAData", "Format")
-                ]
-                added_samples = sorted(after - before)
-                dropped_samples = sorted(before - after)
-        except Exception as e:
-            return {"error": f"Error reading existing sample table: {e}"}
+    try:
+        df, preserved_columns, added_samples, dropped_samples = (
+            await _merge_into_table(found, session_id)
+        )
+    except Exception as e:
+        return {"error": f"Error reading existing sample table: {e}"}
 
     table_path = str(await write_samples_table(df, session_id))
 

@@ -28,6 +28,7 @@ _sys_prompt_path = (
 
 _DISCOVERY_TOOLS = {
     "smart-cyto-discover_dataset": ("discover_dataset",),
+    "smart-cyto-prepare_dataset": ("prepare_dataset",),
     "smart-cyto-visualize_sampletable": ("read_sampletable",),
     "smart-cyto-main": ("edit_sampletable",),
 }

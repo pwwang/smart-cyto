@@ -1,0 +1,426 @@
+"""Tests for the GEO discovery/preparation helpers and the two tools.
+
+All offline: network functions are monkeypatched, and the 10x h5 checks use the
+local fixture at ``/tmp/geotest`` instead of downloading.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from src.mcp_server import discover_dataset as dd
+from src.mcp_server import geo
+from src.mcp_server import prepare_dataset as pd_mod
+from src.mcp_server.utils import samples_table_path, workdir, write_samples_table
+
+LOCAL_H5 = Path("/tmp/geotest/GSE356151_Foxd3_WT_filtered_feature_bc_matrix.h5")
+
+GSE_SUPPL = [
+    {"name": f"GSE356151_Foxd3_{x}_filtered_feature_bc_matrix.h5", "bytes": 2400000}
+    for x in ("WT", "HET", "HOM")
+] + [
+    {"name": f"GSE356151_Foxd3_{x}_aggregation.csv.gz", "bytes": 500000}
+    for x in ("WT", "HET", "HOM")
+]
+
+META = {
+    "title": "Test series",
+    "summary": "scRNA-seq",
+    "organism": "Mus musculus",
+    "n_samples": 3,
+    "pubmed_ids": [],
+    "submission_date": "2025-01-01",
+    "url": "https://example.com",
+}
+
+
+def _write(d: Path, name: str, content: bytes = b"") -> Path:
+    p = d / name
+    p.write_bytes(content)
+    return p
+
+
+def _fake_download(dest, url):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(LOCAL_H5, dest)
+    return dest
+
+
+# -- network resilience -------------------------------------------------------
+
+
+def test_get_text_retries_a_transient_403(monkeypatch):
+    """NCBI answers a burst with 403; the same URL succeeds moments later.
+
+    Measured against the real host: 1 in 4 rounds of eutils-then-suppl returned
+    403, so a single attempt makes a working GEO series fail intermittently.
+    """
+    import httpx
+
+    calls = {"n": 0}
+
+    class _Resp:
+        def __init__(self, code):
+            self.status_code = code
+            self.text = "ok"
+            self.request = httpx.Request("GET", "https://example.test/")
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"{self.status_code}", request=self.request, response=self
+                )
+
+    def fake_get(url, **kwargs):
+        calls["n"] += 1
+        return _Resp(403 if calls["n"] == 1 else 200)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    assert geo._get_text("https://example.test/") == "ok"
+    assert calls["n"] == 2, "a 403 must be retried, not raised"
+
+
+def test_get_text_does_not_retry_a_404(monkeypatch):
+    """A missing page is a real answer — retrying it only wastes time."""
+    import httpx
+
+    calls = {"n": 0}
+
+    class _Resp:
+        status_code = 404
+        text = ""
+        request = httpx.Request("GET", "https://example.test/")
+
+        def raise_for_status(self):
+            raise httpx.HTTPStatusError(
+                "404", request=self.request, response=self
+            )
+
+    def fake_get(url, **kwargs):
+        calls["n"] += 1
+        return _Resp()
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        geo._get_text("https://example.test/")
+    assert calls["n"] == 1, "a 404 must fail immediately"
+
+
+def test_download_removes_a_partial_file_before_retrying(tmp_path, monkeypatch):
+    """A truncated .h5 still opens, so a failed attempt must not leave one."""
+    import httpx
+
+    dest = tmp_path / "out.h5"
+    state = {"n": 0}
+
+    class _Ctx:
+        def __init__(self, code):
+            self.status_code = code
+            self.request = httpx.Request("GET", "https://example.test/x")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"{self.status_code}", request=self.request, response=self
+                )
+
+        def iter_bytes(self, chunk_size=0):
+            yield b"partial"
+
+    def fake_stream(*a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            # write something, then fail the way a dropped connection does
+            dest.write_bytes(b"truncated")
+            raise httpx.ReadTimeout("timed out")
+        return _Ctx(200)
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    out = geo.download_to(dest, "https://example.test/x")
+    assert out.read_bytes() == b"partial"
+    assert state["n"] == 2
+
+
+# -- discover_dataset GEO branch ---------------------------------------------
+
+
+
+def test_parse_accession():
+    assert geo.parse_accession("gse356151") == "GSE356151"
+    assert geo.parse_accession(" GSE356151 ") == "GSE356151"
+    assert geo.parse_accession("/data/GSE356151") is None
+    assert geo.parse_accession("./workdir/prepared-data") is None
+    assert geo.parse_accession(None) is None
+
+
+def test_group_samples_real_series():
+    samples = geo.group_samples([f["name"] for f in GSE_SUPPL], "GSE356151")
+    assert sorted(s["sample"] for s in samples) == ["HET", "HOM", "WT"]
+    for s in samples:
+        assert len(s["files"]) == 1
+        assert s["files"][0].endswith("_filtered_feature_bc_matrix.h5")
+
+
+def test_group_samples_collision_keeps_full_stems():
+    files = [
+        "GSE123_A_filtered_feature_bc_matrix.h5",
+        "GSE123_A.h5",
+    ]
+    samples = geo.group_samples(files, "GSE123")
+    assert sorted(s["sample"] for s in samples) == ["A", "A_filtered_feature_bc_matrix"]
+
+
+def test_classify_files():
+    h5 = [f for f in GSE_SUPPL if f["name"].endswith(".h5")]
+    assert geo.classify_files(h5)["loadable"] is True
+
+    csv = [f for f in GSE_SUPPL if f["name"].endswith(".csv.gz")]
+    assert geo.classify_files(csv)["loadable"] is False
+    assert geo.classify_files(csv)["other"] == [f["name"] for f in csv]
+
+
+# -- is_directly_loadable (one case per loader branch) ------------------------
+
+
+def test_is_directly_loadable_loom_file(tmp_path):
+    loom = tmp_path / "sample.loom"
+    loom.write_bytes(b"")
+    assert geo.is_directly_loadable(str(loom)) is True
+
+
+def test_is_directly_loadable_10x_h5_file():
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    assert geo.is_directly_loadable(str(LOCAL_H5)) is True
+
+
+def test_is_directly_loadable_mtx_triplet_plain(tmp_path):
+    d = tmp_path / "sample"
+    d.mkdir()
+    _write(d, "matrix.mtx")
+    _write(d, "barcodes.tsv")
+    _write(d, "features.tsv")
+    assert geo.is_directly_loadable(str(d)) is True
+
+
+def test_is_directly_loadable_mtx_triplet_prefixed(tmp_path):
+    d = tmp_path / "sample"
+    d.mkdir()
+    _write(d, "GSM1_matrix.mtx.gz")
+    _write(d, "GSM1_barcodes.tsv.gz")
+    _write(d, "GSM1_features.tsv.gz")
+    assert geo.is_directly_loadable(str(d)) is True
+
+
+def test_is_directly_loadable_parsebio(tmp_path):
+    d = tmp_path / "sample"
+    d.mkdir()
+    _write(d, "all_genes.csv")
+    _write(d, "cell_metadata.csv")
+    _write(d, "count_matrix.mtx")
+    assert geo.is_directly_loadable(str(d)) is True
+
+
+def test_is_directly_loadable_hive(tmp_path):
+    d = tmp_path / "sample"
+    d.mkdir()
+    _write(d, "S1_TCM.tsv.gz")
+    _write(d, "S1_ReadsQC.tsv")
+    assert geo.is_directly_loadable(str(d)) is True
+
+
+def test_is_directly_loadable_h5_in_dir_is_false(tmp_path):
+    d = tmp_path / "sample"
+    d.mkdir()
+    _write(d, "GSM1_filtered_feature_bc_matrix.h5")
+    assert geo.is_directly_loadable(str(d)) is False
+
+
+def test_is_directly_loadable_missing_path(tmp_path):
+    assert geo.is_directly_loadable(str(tmp_path / "nope")) is False
+
+
+# -- discover_dataset GEO branch ----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_writes_samples(session_id, monkeypatch):
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+
+    result = await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    assert "error" not in result
+    assert result["accession"] == "GSE356151"
+    assert result["title"] == "Test series"
+    assert sorted(result["samples"]) == ["HET", "HOM", "WT"]
+    assert result["format_counts"] == {"GEO 10x h5": 3}
+
+    table = await samples_table_path(session_id)
+    df = pd.read_csv(table, sep="\t")
+    by = df.set_index("Sample")
+    for s in ("WT", "HET", "HOM"):
+        url = geo.suppl_url(
+            "GSE356151", f"GSE356151_Foxd3_{s}_filtered_feature_bc_matrix.h5"
+        )
+        assert by.loc[s, "RNAData"] == url
+        assert by.loc[s, "Format"] == "GEO 10x h5"
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_merge_preserves_columns(session_id, monkeypatch):
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+
+    await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    table = await samples_table_path(session_id)
+    df = pd.read_csv(table, sep="\t")
+    df["Group"] = df["Sample"].map({"WT": "A", "HET": "B", "HOM": "C"})
+    await write_samples_table(df, session_id)
+
+    second = await dd.discover_dataset(path="GSE356151", session_id=session_id)
+    assert "Group" in second["preserved_columns"]
+    assert second["added_samples"] == []
+    assert second["dropped_samples"] == []
+
+    merged = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    assert merged.set_index("Sample").loc["WT", "Group"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_network_error(session_id, monkeypatch):
+    def boom(acc):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(geo, "series_metadata", boom)
+    result = await dd.discover_dataset(path="GSE999", session_id=session_id)
+    assert "error" in result
+    assert "GSE999" in result["error"]
+
+
+# -- prepare_dataset ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prepare_pass_through(session_id, tmp_path):
+    root = tmp_path / "prepared-data"
+    for name in ("C1", "C2"):
+        d = root / name
+        d.mkdir(parents=True)
+        _write(d, "matrix.mtx.gz")
+        _write(d, "barcodes.tsv.gz")
+        _write(d, "features.tsv.gz")
+
+    table = await samples_table_path(session_id)
+    df = pd.DataFrame([{"Sample": "C1", "RNAData": str(root / "C1"), "Format": "10X"}])
+    await write_samples_table(df, session_id)
+    before = table.read_text()
+
+    result = await pd_mod.prepare_dataset(path=str(root), session_id=session_id)
+
+    assert result["status"] == "success"
+    assert result["prepared"] is False
+    assert result["dataset_path"] == str(root)
+    assert {a["action"] for a in result["actions"]} == {"passed_through"}
+    assert table.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_prepare_geo_flow(session_id, monkeypatch):
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "download_to", _fake_download)
+
+    await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    result = await pd_mod.prepare_dataset(path="GSE356151", session_id=session_id)
+    assert result["status"] == "success"
+    assert result["prepared"] is True
+
+    wd = await workdir(session_id)
+    geo_root = wd / "geo" / "GSE356151"
+    for s in ("WT", "HET", "HOM"):
+        h5 = geo_root / s / "filtered_feature_bc_matrix.h5"
+        assert h5.exists()
+        assert geo.is_directly_loadable(str(h5))
+
+    table = await samples_table_path(session_id)
+    df = pd.read_csv(table, sep="\t")
+    by = df.set_index("Sample")
+    for s in ("WT", "HET", "HOM"):
+        assert by.loc[s, "RNAData"] == str(geo_root / s / "filtered_feature_bc_matrix.h5")
+        assert by.loc[s, "Format"] == "10x h5"
+
+
+@pytest.mark.asyncio
+async def test_prepare_uses_table_rna_data_when_no_path(session_id, monkeypatch):
+    if not LOCAL_H5.exists():
+        pytest.skip("local 10x h5 fixture missing")
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "download_to", _fake_download)
+
+    await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    result = await pd_mod.prepare_dataset(session_id=session_id)
+    assert result["status"] == "success"
+    assert result["prepared"] is True
+
+    wd = await workdir(session_id)
+    assert (wd / "geo" / "GSE356151" / "WT" / "filtered_feature_bc_matrix.h5").exists()
+
+
+@pytest.mark.asyncio
+async def test_prepare_missing_session_id(tmp_path):
+    result = await pd_mod.prepare_dataset(path="GSE356151", session_id="")
+    assert result == {"error": "session_id is required but was not provided."}
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_unclassifiable_sample_errors(session_id, monkeypatch):
+    # A sample with matrix + barcodes but no features cannot be prepared.
+    suppl = [
+        {"name": "GSE999_S1_matrix.mtx.gz", "bytes": 1000},
+        {"name": "GSE999_S1_barcodes.tsv.gz", "bytes": 1000},
+    ]
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: suppl)
+
+    table = await samples_table_path(session_id)
+    df = pd.DataFrame(
+        [{
+            "Sample": "S1",
+            "RNAData": (
+                "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE999nnn/GSE999/"
+                "suppl/GSE999_S1_matrix.mtx.gz"
+            ),
+            "Format": "GEO mtx",
+        }]
+    )
+    await write_samples_table(df, session_id)
+    before = table.read_text()
+
+    result = await pd_mod.prepare_dataset(path="GSE999", session_id=session_id)
+
+    assert result["status"] == "error"
+    assert "S1" in result["note"]
+    assert table.read_text() == before

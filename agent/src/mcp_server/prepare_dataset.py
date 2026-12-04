@@ -1,0 +1,240 @@
+"""MCP tool that makes a discovered dataset loadable by ``load_seurat``.
+
+Two responsibilities, one tool: pass already-loadable data through unchanged,
+and prepare a GEO series' suppl files into per-sample loadable directories,
+rewriting ``RNAData`` in the session's ``samples.tsv``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+from src.mcp_server import geo, http, identity
+from src.mcp_server.utils import samples_table_path, workdir, write_samples_table
+
+mcp = FastMCP(
+    "SmartCyto Tools for dataset preparation",
+    mount_path="/prepare_dataset",
+)
+identity.install(mcp)
+
+
+def _is_prepared_layout(path: str | Path) -> bool:
+    """A directory whose immediate subdirectories are each directly loadable."""
+    p = Path(path)
+    if not p.is_dir():
+        return False
+    try:
+        children = [c for c in p.iterdir() if c.is_dir()]
+    except OSError:
+        return False
+    return bool(children) and all(geo.is_directly_loadable(str(c)) for c in children)
+
+
+def _sample_names(dataset: str) -> list[str]:
+    p = Path(dataset)
+    if _is_prepared_layout(dataset):
+        return sorted(c.name for c in p.iterdir() if c.is_dir())
+    return [p.name]
+
+
+def _pass_through(dataset: str) -> dict:
+    samples = _sample_names(dataset)
+    return {
+        "status": "success",
+        "prepared": False,
+        "dataset_path": dataset,
+        "samples": samples,
+        "actions": [{"sample": s, "action": "passed_through"} for s in samples],
+        "downloaded_bytes": 0,
+        "note": "Already directly loadable; no changes made.",
+    }
+
+
+def _expected_loadable(dest: Path, files: list[dict]) -> str | None:
+    """The path ``prepare_sample_dir`` would produce, or None if it can't prepare."""
+    names = [f["name"] for f in files]
+    if any(geo._is_h5(n) for n in names):
+        return str(dest / "filtered_feature_bc_matrix.h5")
+    roles = {geo._mtx_role(n) for n in names}
+    if {"matrix", "barcodes", "features"} <= roles:
+        return str(dest)
+    return None
+
+
+def _accession_from(rna: list[str]) -> str | None:
+    # The accession is the digit-only ``GSE...`` token (a path segment, or the
+    # whole string) — not the ``GSE356nnn`` FTP directory, which also starts
+    # with "GSE" but ends in letters.
+    accs = {
+        m.group(1).upper()
+        for r in rna
+        for m in [re.search(r"(?:^|/)(GSE\d+)(?:/|$)", r, re.IGNORECASE)]
+        if m
+    }
+    return accs.pop() if len(accs) == 1 else None
+
+
+async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
+    try:
+        suppl = geo.list_suppl_files(accession)
+    except Exception as e:
+        return {"status": "error", "note": f"Failed to list GEO series {accession}: {e}"}
+
+    samples = geo.group_samples([f["name"] for f in suppl], accession)
+    if not samples:
+        return {
+            "status": "error",
+            "note": f"No loadable matrix files found for GEO series {accession}",
+        }
+
+    geo_root = (await workdir(session_id)) / "geo" / accession
+    actions: list[dict] = []
+    rows: list[dict] = []
+    downloaded = 0
+
+    for s in samples:
+        files = [
+            {"name": n, "url": geo.suppl_url(accession, n)}
+            for n in s["files"]
+        ]
+        bytes_for_sample = sum(
+            int(f.get("bytes") or 0) for f in suppl if f["name"] in s["files"]
+        )
+        sample_dir = geo_root / s["sample"]
+
+        expected = _expected_loadable(sample_dir, files)
+        if not force and expected and geo.is_directly_loadable(expected):
+            fmt = "10x h5" if expected.endswith(".h5") else "mtx"
+            actions.append({"sample": s["sample"], "action": "prepared", "path": expected})
+            rows.append({"Sample": s["sample"], "RNAData": expected, "Format": fmt})
+            continue
+
+        result = await asyncio.to_thread(geo.prepare_sample_dir, sample_dir, files)
+        if "error" in result:
+            return {
+                "status": "error",
+                "note": f"Failed to prepare sample '{s['sample']}': {result['error']}",
+            }
+        if not geo.is_directly_loadable(result["path"]):
+            return {
+                "status": "error",
+                "note": (
+                    f"Prepared sample '{s['sample']}' is not directly loadable: "
+                    f"{result['path']}"
+                ),
+            }
+        downloaded += bytes_for_sample
+        actions.append(
+            {"sample": s["sample"], "action": "prepared", "path": result["path"]}
+        )
+        rows.append(
+            {"Sample": s["sample"], "RNAData": result["path"], "Format": result["format"]}
+        )
+
+    # Rewrite RNAData/Format for the prepared samples, leaving other columns
+    # untouched (merge-by-Sample, exactly like discovery).
+    import pandas as pd
+
+    table = await samples_table_path(session_id)
+    upd = pd.DataFrame(rows).set_index("Sample")
+    if table.exists():
+        existing = pd.read_csv(table, sep="\t")
+        merged = upd.combine_first(existing.set_index("Sample")).reset_index()
+        await write_samples_table(merged, session_id)
+    else:
+        await write_samples_table(upd.reset_index(), session_id)
+
+    return {
+        "status": "success",
+        "prepared": True,
+        "dataset_path": str(geo_root),
+        "samples": [s["sample"] for s in samples],
+        "actions": actions,
+        "downloaded_bytes": downloaded,
+        "note": f"Prepared {len(samples)} sample(s) from {accession}.",
+    }
+
+
+@mcp.tool()
+async def prepare_dataset(
+    path: str | None = None,
+    session_id: str = "",
+    force: bool = False,
+) -> dict:
+    """Prepare a discovered dataset into a shape ``load_seurat`` can load.
+
+    Already-loadable paths (a ``.loom``/10x h5 file, an mtx/ParseBio/hive
+    directory, or a directory whose subdirectories are each loadable — e.g.
+    ``prepared-data``) are passed through unchanged. A GEO accession is prepared
+    into ``<session>/geo/<accession>/<sample>/`` and ``RNAData`` in the session's
+    ``samples.tsv`` is rewritten to the prepared paths.
+
+    Args:
+        path: The dataset to prepare — a filesystem path, a GEO accession
+            (``GSE356151``), or a GEO suppl URL. When omitted, the session's
+            ``samples.tsv`` ``RNAData`` values (the discovered state) are used.
+        session_id: Session ID provided in your task description.
+        force: Re-prepare even when a prepared directory already exists.
+
+    Returns:
+        Dict with ``status``, ``prepared`` (bool), ``dataset_path``, ``samples``,
+        per-sample ``actions`` (``passed_through`` or ``prepared`` + ``path``),
+        ``downloaded_bytes``, and ``note``.
+    """
+    if not session_id:
+        return {"error": "session_id is required but was not provided."}
+
+    if path is not None:
+        if geo.is_directly_loadable(path) or _is_prepared_layout(path):
+            return _pass_through(path)
+        accession = geo.parse_accession(path)
+        if accession:
+            return await _prepare_geo(accession, session_id, force)
+        return {
+            "status": "error",
+            "note": (
+                f"Cannot prepare '{path}': not directly loadable and not a GEO accession."
+            ),
+        }
+
+    # No path: use the discovered state (samples.tsv RNAData).
+    table = await samples_table_path(session_id)
+    if not table.exists():
+        return {
+            "error": (
+                f"No sample table found for session '{session_id}'. "
+                f"Run discover_dataset first."
+            )
+        }
+
+    import pandas as pd
+
+    df = pd.read_csv(table, sep="\t")
+    if "RNAData" not in df.columns or df["RNAData"].dropna().empty:
+        return {"error": "The sample table has no RNAData values to prepare."}
+
+    rna = [str(x) for x in df["RNAData"].dropna().unique()]
+    if all(geo.is_directly_loadable(r) or _is_prepared_layout(r) for r in rna):
+        dataset = rna[0] if len(rna) == 1 else str(table)
+        result = _pass_through(dataset)
+        result["samples"] = df["Sample"].astype(str).tolist()
+        result["actions"] = [
+            {"sample": s, "action": "passed_through"} for s in result["samples"]
+        ]
+        return result
+
+    accession = _accession_from(rna)
+    if not accession:
+        return {
+            "status": "error",
+            "note": "RNAData values are neither directly loadable nor GEO suppl URLs.",
+        }
+    return await _prepare_geo(accession, session_id, force)
+
+
+if __name__ == "__main__":
+    http.run(mcp)
