@@ -174,6 +174,43 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
             continue
         found.append({"Sample": s["sample"], "RNAData": rna, "Format": fmt})
 
+    # No top-level matrices: GEO published the series as ONE archive
+    # (``GSE350921_RAW.tar``) holding per-GSM files. Discovery must still name
+    # the samples, so read the archive's member list — the tar is a directory
+    # listing, not the data, so this stays a discovery step. The sample names
+    # and the archive URL go into the table; ``prepare_dataset`` fetches and
+    # extracts.
+    archive_note = ""
+    if not found:
+        tars = [f for f in suppl if geo._is_archive(f["name"])]
+        for t in tars:
+            url = geo.suppl_url(accession, t["name"])
+            try:
+                members = geo.remote_tar_members(url)
+            except Exception as e:
+                return {
+                    "error": (
+                        f"GEO series {accession} publishes only "
+                        f"{t['name']} and its member list could not be read: {e}"
+                    )
+                }
+            grouped = geo.group_archive_samples(members, accession)
+            if not grouped:
+                continue
+            for s in grouped:
+                found.append(
+                    {
+                        "Sample": s["sample"],
+                        "RNAData": url,
+                        "Format": "GEO archive (mtx)",
+                    }
+                )
+            archive_note = (
+                f"; matrices are inside {t['name']} "
+                f"({len(grouped)} sample(s)) — run prepare_dataset to fetch it"
+            )
+            break
+
     if not found:
         return {
             "workdir": accession,

@@ -78,11 +78,27 @@ def _is_archive(name: str) -> bool:
     return name.endswith((".zip", ".tar", ".tar.gz", ".tgz"))
 
 
+#: Matrix-type files inside an archive are named per GSM
+#: (``GSM10124511_A1Cr_matrix.mtx.gz``), so an archive member carries the same
+#: roles as a top-level file and can be grouped and prepared the same way.
+def archive_member_role(member: str) -> str | None:
+    """``matrix``/``barcodes``/``features`` for an archive member, else None."""
+    return _mtx_role(member)
+
+
+def is_matrix_member(member: str) -> bool:
+    """True for an archive member that carries a sample's expression matrix."""
+    base = member.rsplit("/", 1)[-1]
+    return _is_h5(base) or _mtx_role(base) is not None
+
+
 def classify_files(files: list[dict]) -> dict:
     """Classify a GEO suppl listing into per-file kinds plus a ``loadable`` flag.
 
-    ``loadable`` is True when the set contains a 10x h5 file or a complete mtx
-    triplet (matrix + barcodes + features).
+    ``loadable`` is True when the set contains a 10x h5 file, a complete mtx
+    triplet, or an archive — an archive is *potentially* loadable because GEO's
+    ``*_RAW.tar`` normally holds the per-GSM matrices; only its members can say
+    for sure, so callers list the tar before preparing.
     """
     kinds = {"10x_h5": [], "mtx": [], "archive": [], "other": []}
     total = 0
@@ -102,7 +118,9 @@ def classify_files(files: list[dict]) -> dict:
     roles = {_mtx_role(n) for n in kinds["mtx"]}
     complete_mtx = {"matrix", "barcodes", "features"} <= roles
     kinds["total_bytes"] = total
-    kinds["loadable"] = bool(kinds["10x_h5"]) or complete_mtx
+    kinds["loadable"] = bool(
+        kinds["10x_h5"] or complete_mtx or kinds["archive"]
+    )
     return kinds
 
 
@@ -190,6 +208,128 @@ def group_samples(files: list, accession: str) -> list[dict]:
         seen.add(sample)
         result.append({"sample": sample, "files": files})
     return result
+
+
+# ---------------------------------------------------------------------------
+# Archive members (GEO's *_RAW.tar holds per-GSM matrices)
+# ---------------------------------------------------------------------------
+
+
+def list_tar_members(tar_path: str | Path) -> list[dict]:
+    """``[{"name", "bytes"}]`` for a local ``.tar`` without extracting it."""
+    import tarfile
+
+    out: list[dict] = []
+    with tarfile.open(tar_path, "r:*") as tf:
+        for m in tf.getmembers():
+            if m.isfile():
+                out.append({"name": m.name, "bytes": m.size})
+    return out
+
+
+def extract_tar_members(
+    tar_path: str | Path, dest: str | Path, names: list[str]
+) -> list[Path]:
+    """Extract only ``names`` from ``tar_path`` into ``dest`` (no path escapes)."""
+    import tarfile
+
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    wanted = set(names)
+    written: list[Path] = []
+    with tarfile.open(tar_path, "r:*") as tf:
+        for m in tf.getmembers():
+            if not m.isfile() or m.name not in wanted:
+                continue
+            base = m.name.rsplit("/", 1)[-1]
+            if not base or base in (".", ".."):
+                continue  # never trust a member name as a path
+            target = dest / base
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            with target.open("wb") as fh:
+                while chunk := src.read(1 << 20):
+                    fh.write(chunk)
+            written.append(target)
+    return written
+
+
+def remote_tar_members(url: str) -> list[dict]:
+    """Member list of a remote ``.tar`` without downloading the whole archive.
+
+    GEO's ``*_RAW.tar`` is often >1 GB, so pulling it just to count samples is
+    unacceptable during discovery. A tar is a sequence of 512-byte headers with
+    data blocks between them, so reading only the header/seek positions is
+    enough — using an HTTP range request for each header when the server
+    supports ranges.
+    """
+    import httpx
+
+    block = 512
+    members: list[dict] = []
+    # Cap the walk: a pathological archive must not loop forever.
+    max_headers = 20000
+
+    def header_at(offset: int) -> bytes:
+        resp = httpx.get(
+            url,
+            headers={"Range": f"bytes={offset}-{offset + block - 1}"},
+            timeout=60,
+            follow_redirects=True,
+        )
+        resp.raise_for_status()
+        return resp.content
+
+    offset = 0
+    for _ in range(max_headers):
+        hdr = header_at(offset)
+        if len(hdr) < block or not hdr.strip(b"\x00"):
+            break
+        name = hdr[0:100].split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+        if not name:
+            break
+        try:
+            size = int(hdr[124:136].split(b"\x00", 1)[0].decode().strip() or "0", 8)
+        except ValueError:
+            size = 0
+        prefix = hdr[345:500].split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+        full = f"{prefix}/{name}" if prefix else name
+        typeflag = hdr[156:157]
+        if typeflag in (b"0", b"\x00", b""):
+            members.append({"name": full, "bytes": size})
+        offset += block + ((size + block - 1) // block) * block
+    return members
+
+
+def group_archive_samples(members: list[dict], accession: str) -> list[dict]:
+    """Group a tar's members into samples, keyed on the GSM id in the filename.
+
+    ``GSM10124511_A1Cr_matrix.mtx.gz`` -> sample ``A1Cr`` (the GSM id is stable
+    even when the descriptive part contains underscores). Files that carry no
+    matrix are ignored.
+    """
+    import re as _re
+
+    by_gsm: dict[str, list[str]] = {}
+    for m in members:
+        name = m["name"] if isinstance(m, dict) else m
+        base = name.rsplit("/", 1)[-1]
+        if not is_matrix_member(base):
+            continue
+        gsm = _re.match(r"(GSM\d+)", base)
+        key = gsm.group(1) if gsm else base
+        by_gsm.setdefault(key, []).append(base)
+
+    out: list[dict] = []
+    for key, files in sorted(by_gsm.items()):
+        # Descriptive part: the shared token after the GSM id, minus the role
+        # suffix, e.g. "A1Cr" from "GSM10124511_A1Cr_matrix.mtx.gz".
+        stem = _file_stem(files[0], "")
+        sample = stem.split("_", 1)[1] if stem.startswith(key + "_") else key
+        sample = sample or key
+        out.append({"sample": sample, "gsm": key, "files": files})
+    return out
 
 
 # ---------------------------------------------------------------------------

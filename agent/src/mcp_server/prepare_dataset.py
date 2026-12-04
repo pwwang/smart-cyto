@@ -78,6 +78,33 @@ def _accession_from(rna: list[str]) -> str | None:
     return accs.pop() if len(accs) == 1 else None
 
 
+def _canonicalise_mtx(sample_dir: Path, sample: str) -> None:
+    """Give extracted files the plain names ``Read10X`` expects.
+
+    GEO names them ``GSM10124511_A1Cr_matrix.mtx.gz`` etc. The loader's symlink
+    fallback would cope, but canonical names take the direct path.
+    """
+    wanted = {
+        "matrix": "matrix.mtx.gz",
+        "barcodes": "barcodes.tsv.gz",
+        "features": "features.tsv.gz",
+    }
+    for f in sorted(sample_dir.iterdir()):
+        role = geo._mtx_role(f.name)
+        if not role or role not in wanted:
+            continue
+        target = sample_dir / wanted[role]
+        if f.name == target.name:
+            continue
+        if f.name.endswith(".gz"):
+            target = sample_dir / wanted[role]
+        else:
+            target = sample_dir / wanted[role].replace(".gz", "")
+        if target.exists():
+            continue
+        f.rename(target)
+
+
 async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
     try:
         suppl = geo.list_suppl_files(accession)
@@ -85,55 +112,130 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
         return {"status": "error", "note": f"Failed to list GEO series {accession}: {e}"}
 
     samples = geo.group_samples([f["name"] for f in suppl], accession)
+    archive_mode = False
     if not samples:
-        return {
-            "status": "error",
-            "note": f"No loadable matrix files found for GEO series {accession}",
-        }
+        # Archive-only series: the matrices live inside *_RAW.tar. Download it
+        # once and read each sample out of it.
+        tars = [f for f in suppl if geo._is_archive(f["name"])]
+        if not tars:
+            return {
+                "status": "error",
+                "note": f"No loadable matrix files found for GEO series {accession}",
+            }
+        archive_mode = True
 
     geo_root = (await workdir(session_id)) / "geo" / accession
     actions: list[dict] = []
     rows: list[dict] = []
     downloaded = 0
 
-    for s in samples:
-        files = [
-            {"name": n, "url": geo.suppl_url(accession, n)}
-            for n in s["files"]
-        ]
-        bytes_for_sample = sum(
-            int(f.get("bytes") or 0) for f in suppl if f["name"] in s["files"]
-        )
-        sample_dir = geo_root / s["sample"]
-
-        expected = _expected_loadable(sample_dir, files)
-        if not force and expected and geo.is_directly_loadable(expected):
-            fmt = "10x h5" if expected.endswith(".h5") else "mtx"
-            actions.append({"sample": s["sample"], "action": "prepared", "path": expected})
-            rows.append({"Sample": s["sample"], "RNAData": expected, "Format": fmt})
-            continue
-
-        result = await asyncio.to_thread(geo.prepare_sample_dir, sample_dir, files)
-        if "error" in result:
+    if archive_mode:
+        tar = tars[0]
+        tar_path = geo_root / tar["name"]
+        try:
+            if force or not tar_path.exists():
+                await asyncio.to_thread(
+                    geo.download_to, tar_path, geo.suppl_url(accession, tar["name"])
+                )
+            downloaded += tar_path.stat().st_size
+            members = await asyncio.to_thread(geo.list_tar_members, tar_path)
+        except Exception as e:
             return {
                 "status": "error",
-                "note": f"Failed to prepare sample '{s['sample']}': {result['error']}",
+                "note": f"Failed to fetch archive {tar['name']}: {e}",
             }
-        if not geo.is_directly_loadable(result["path"]):
+
+        grouped = geo.group_archive_samples(members, accession)
+        if not grouped:
             return {
                 "status": "error",
-                "note": (
-                    f"Prepared sample '{s['sample']}' is not directly loadable: "
-                    f"{result['path']}"
-                ),
+                "note": f"No per-sample matrices found inside {tar['name']}",
             }
-        downloaded += bytes_for_sample
-        actions.append(
-            {"sample": s["sample"], "action": "prepared", "path": result["path"]}
-        )
-        rows.append(
-            {"Sample": s["sample"], "RNAData": result["path"], "Format": result["format"]}
-        )
+
+        for s in grouped:
+            sample_dir = geo_root / s["sample"]
+            expected = sample_dir
+            if not force and geo.is_directly_loadable(str(expected)):
+                actions.append(
+                    {"sample": s["sample"], "action": "passed_through", "path": str(expected)}
+                )
+                rows.append(
+                    {"Sample": s["sample"], "RNAData": str(expected), "Format": "mtx"}
+                )
+                continue
+
+            try:
+                written = await asyncio.to_thread(
+                    geo.extract_tar_members, tar_path, sample_dir, s["files"]
+                )
+            except Exception as e:
+                return {
+                    "status": "error",
+                    "note": f"Failed to extract sample '{s['sample']}': {e}",
+                }
+            if not written:
+                return {
+                    "status": "error",
+                    "note": f"Sample '{s['sample']}' produced no files from the archive",
+                }
+            # Canonicalise the names the loader expects; the extracted files keep
+            # their GSM prefix, which the loader's symlink fallback also accepts,
+            # but canonical names avoid that fallback entirely.
+            await asyncio.to_thread(_canonicalise_mtx, sample_dir, s["sample"])
+            if not geo.is_directly_loadable(str(expected)):
+                return {
+                    "status": "error",
+                    "note": (
+                        f"Extracted sample '{s['sample']}' is not directly loadable: "
+                        f"{expected}"
+                    ),
+                }
+            actions.append(
+                {"sample": s["sample"], "action": "prepared", "path": str(expected)}
+            )
+            rows.append({"Sample": s["sample"], "RNAData": str(expected), "Format": "mtx"})
+    else:
+        for s in samples:
+            files = [
+                {"name": n, "url": geo.suppl_url(accession, n)} for n in s["files"]
+            ]
+            bytes_for_sample = sum(
+                int(f.get("bytes") or 0) for f in suppl if f["name"] in s["files"]
+            )
+            sample_dir = geo_root / s["sample"]
+
+            expected = _expected_loadable(sample_dir, files)
+            if not force and expected and geo.is_directly_loadable(expected):
+                fmt = "10x h5" if expected.endswith(".h5") else "mtx"
+                actions.append(
+                    {"sample": s["sample"], "action": "prepared", "path": expected}
+                )
+                rows.append(
+                    {"Sample": s["sample"], "RNAData": expected, "Format": fmt}
+                )
+                continue
+
+            result = await asyncio.to_thread(geo.prepare_sample_dir, sample_dir, files)
+            if "error" in result:
+                return {
+                    "status": "error",
+                    "note": f"Failed to prepare sample '{s['sample']}': {result['error']}",
+                }
+            if not geo.is_directly_loadable(result["path"]):
+                return {
+                    "status": "error",
+                    "note": (
+                        f"Prepared sample '{s['sample']}' is not directly loadable: "
+                        f"{result['path']}"
+                    ),
+                }
+            downloaded += bytes_for_sample
+            actions.append(
+                {"sample": s["sample"], "action": "prepared", "path": result["path"]}
+            )
+            rows.append(
+                {"Sample": s["sample"], "RNAData": result["path"], "Format": result["format"]}
+            )
 
     # Rewrite RNAData/Format for the prepared samples, leaving other columns
     # untouched (merge-by-Sample, exactly like discovery).

@@ -157,6 +157,109 @@ def test_download_removes_a_partial_file_before_retrying(tmp_path, monkeypatch):
     assert state["n"] == 2
 
 
+# -- archive-only series (GEO publishes one *_RAW.tar) -----------------------
+
+
+def test_classify_files_treats_an_archive_as_potentially_loadable():
+    """A ``*_RAW.tar`` normally holds per-GSM matrices, so it is not "other".
+
+    Measured on GSE350921: the series publishes only GSE350921_RAW.tar (1.1 GB)
+    plus filelist.txt, and the tar contains 28 samples x 3 mtx files.
+    """
+    cls = geo.classify_files(
+        [
+            {"name": "GSE350921_RAW.tar", "bytes": 1226844160},
+            {"name": "filelist.txt", "bytes": 100},
+        ]
+    )
+    assert cls["loadable"] is True
+    assert cls["archive"] == ["GSE350921_RAW.tar"]
+
+
+def test_group_archive_samples_keys_on_the_gsm():
+    """``GSM10124511_A1Cr_matrix.mtx.gz`` -> sample ``A1Cr``, one group per GSM.
+
+    The descriptive part may contain underscores, so the GSM id is the key, not
+    a split on the first underscore.
+    """
+    members = [
+        {"name": "GSM10124511_A1Cr_barcodes.tsv.gz", "bytes": 20},
+        {"name": "GSM10124511_A1Cr_genes.tsv.gz", "bytes": 290},
+        {"name": "GSM10124511_A1Cr_matrix.mtx.gz", "bytes": 49000000},
+        {"name": "GSM10124512_A1Vr_matrix.mtx.gz", "bytes": 57000000},
+        {"name": "filelist.txt", "bytes": 100},
+    ]
+    grouped = geo.group_archive_samples(members, "GSE350921")
+    assert [g["sample"] for g in grouped] == ["A1Cr", "A1Vr"]
+    assert [g["gsm"] for g in grouped] == ["GSM10124511", "GSM10124512"]
+    assert len(grouped[0]["files"]) == 3
+    # A non-matrix member never becomes a sample.
+    assert all("filelist.txt" not in g["files"] for g in grouped)
+
+
+def test_extract_tar_members_only_takes_what_was_asked(tmp_path):
+    """Extraction names the files it was given and refuses to escape ``dest``."""
+    import tarfile
+
+    src = tmp_path / "x.tar"
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "GSM1_s1_matrix.mtx.gz").write_bytes(b"matrix")
+    (payload / "GSM1_s1_barcodes.tsv.gz").write_bytes(b"bc")
+    (payload / "GSM1_s1_genes.tsv.gz").write_bytes(b"genes")
+    (payload / "unrelated.txt").write_text("noise")
+    with tarfile.open(src, "w") as tf:
+        for f in payload.iterdir():
+            tf.add(f, arcname=f.name)
+
+    dest = tmp_path / "out"
+    written = geo.extract_tar_members(
+        src,
+        dest,
+        ["GSM1_s1_matrix.mtx.gz", "GSM1_s1_barcodes.tsv.gz", "GSM1_s1_genes.tsv.gz"],
+    )
+    assert sorted(p.name for p in written) == [
+        "GSM1_s1_barcodes.tsv.gz",
+        "GSM1_s1_genes.tsv.gz",
+        "GSM1_s1_matrix.mtx.gz",
+    ]
+    assert not (dest / "unrelated.txt").exists()
+
+
+def test_gsm_prefixed_files_are_already_loadable(tmp_path):
+    """The loader's mtx fallback accepts GSM-prefixed names, so canonicalising
+    is an optimisation, not a requirement.
+
+    `.load_expression_data` symlinks ``*barcodes.tsv.gz``, ``*{genes,features}.tsv.gz``
+    and ``*matrix.mtx.gz`` into a temp dir when ``Read10X(data.dir=)`` fails, so
+    a directory straight out of a GEO archive is loadable as-is. This test pins
+    that fact — the archive path relies on it if canonicalising ever breaks.
+    """
+    import tarfile
+
+    payload = tmp_path / "p"
+    payload.mkdir()
+    for name, body in (
+        ("GSM1_s1_matrix.mtx.gz", b"m"),
+        ("GSM1_s1_barcodes.tsv.gz", b"b"),
+        ("GSM1_s1_genes.tsv.gz", b"g"),
+    ):
+        (payload / name).write_bytes(body)
+    src = tmp_path / "a.tar"
+    with tarfile.open(src, "w") as tf:
+        for f in payload.iterdir():
+            tf.add(f, arcname=f.name)
+
+    dest = tmp_path / "sample"
+    geo.extract_tar_members(src, dest, [p.name for p in payload.iterdir()])
+    assert geo.is_directly_loadable(str(dest)) is True
+
+    pd_mod._canonicalise_mtx(dest, "s1")
+    assert geo.is_directly_loadable(str(dest)) is True
+    assert (dest / "matrix.mtx.gz").exists()
+    assert (dest / "features.tsv.gz").exists()
+
+
 # -- discover_dataset GEO branch ---------------------------------------------
 
 
