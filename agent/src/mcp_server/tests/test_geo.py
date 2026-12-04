@@ -125,6 +125,7 @@ def test_download_removes_a_partial_file_before_retrying(tmp_path, monkeypatch):
         def __init__(self, code):
             self.status_code = code
             self.request = httpx.Request("GET", "https://example.test/x")
+            self.headers = {}
 
         def __enter__(self):
             return self
@@ -155,6 +156,60 @@ def test_download_removes_a_partial_file_before_retrying(tmp_path, monkeypatch):
     out = geo.download_to(dest, "https://example.test/x")
     assert out.read_bytes() == b"partial"
     assert state["n"] == 2
+
+
+class _StreamResp:
+    """Minimal stand-in for ``httpx.Response`` inside ``httpx.stream``."""
+
+    def __init__(self, body: bytes, content_length: int | None):
+        import httpx
+
+        self.status_code = 200
+        self.request = httpx.Request("GET", "https://example.test/x")
+        self.headers = (
+            {} if content_length is None else {"content-length": str(content_length)}
+        )
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def raise_for_status(self):
+        pass
+
+    def iter_bytes(self, chunk_size=0):
+        yield self._body
+
+
+def test_download_rejects_a_body_shorter_than_content_length(tmp_path, monkeypatch):
+    """A truncated transfer must fail, not return a file that still opens.
+
+    Measured on GSE350921: 238 MB of a 1.2 GB tar was stored as success.
+    """
+    import httpx
+
+    dest = tmp_path / "GSE350921_RAW.tar"
+    monkeypatch.setattr(
+        httpx, "stream", lambda *a, **k: _StreamResp(b"short", 10)
+    )
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    with pytest.raises(httpx.TransportError):
+        geo.download_to(dest, "https://example.test/x")
+    assert not dest.exists(), "a truncated download must not be left behind"
+
+
+def test_download_returns_a_complete_response(tmp_path, monkeypatch):
+    import httpx
+
+    dest = tmp_path / "out.h5"
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: _StreamResp(b"hello", 5))
+
+    out = geo.download_to(dest, "https://example.test/x")
+    assert out.read_bytes() == b"hello"
 
 
 # -- archive-only series (GEO publishes one *_RAW.tar) -----------------------
@@ -366,6 +421,7 @@ def test_is_directly_loadable_missing_path(tmp_path):
 async def test_discover_geo_writes_samples(session_id, monkeypatch):
     monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
     monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
 
     result = await dd.discover_dataset(path="GSE356151", session_id=session_id)
 
@@ -390,6 +446,7 @@ async def test_discover_geo_writes_samples(session_id, monkeypatch):
 async def test_discover_geo_merge_preserves_columns(session_id, monkeypatch):
     monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
     monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
 
     await dd.discover_dataset(path="GSE356151", session_id=session_id)
 
@@ -416,6 +473,93 @@ async def test_discover_geo_network_error(session_id, monkeypatch):
     result = await dd.discover_dataset(path="GSE999", session_id=session_id)
     assert "error" in result
     assert "GSE999" in result["error"]
+
+
+GSE350921_SERIES_TEXT = """\
+^SERIES = GSE350921
+!Series_title = Test GEO series
+!Series_sample_id = GSM10124511
+!Series_sample_id = GSM10124512
+"""
+
+GSE350921_SAMPLE_TEXT = {
+    "GSM10124511": """\
+^SAMPLE = GSM10124511
+!Sample_title = A1Cr
+!Sample_characteristics_ch1 = group: Sporadic AD
+!Sample_characteristics_ch1 = age: 65
+""",
+    "GSM10124512": """\
+^SAMPLE = GSM10124512
+!Sample_title = A1Vr
+!Sample_characteristics_ch1 = group: Control
+""",
+}
+
+
+def test_series_sample_metadata_reads_group_characteristics(monkeypatch):
+    """GEO's per-GSM text record, recorded from GSE350921-style responses."""
+
+    def fake_get_text(url):
+        for gsm, text in GSE350921_SAMPLE_TEXT.items():
+            if f"acc={gsm}" in url:
+                return text
+        return GSE350921_SERIES_TEXT
+
+    monkeypatch.setattr(geo, "_get_text", fake_get_text)
+    geo.series_sample_metadata.cache_clear()
+    try:
+        meta = geo.series_sample_metadata("GSE350921")
+    finally:
+        geo.series_sample_metadata.cache_clear()
+
+    assert {r["gsm"]: r["characteristics"]["group"] for r in meta} == {
+        "GSM10124511": "Sporadic AD",
+        "GSM10124512": "Control",
+    }
+    assert [r["title"] for r in meta] == ["A1Cr", "A1Vr"]
+    assert meta[0]["characteristics"]["age"] == "65"
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_populates_group_column(session_id, monkeypatch):
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(
+        geo,
+        "series_sample_metadata",
+        lambda acc: [
+            {"gsm": "GSM1", "title": "WT", "characteristics": {"group": "A"}},
+            {"gsm": "GSM2", "title": "HET", "characteristics": {"group": "B"}},
+            {"gsm": "GSM3", "title": "HOM", "characteristics": {"group": "C"}},
+        ],
+    )
+
+    await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    assert list(df.columns) == ["Sample", "RNAData", "Format", "Group"]
+    assert sorted(df["Group"]) == ["A", "B", "C"]
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_without_group_characteristic_has_no_group_column(
+    session_id, monkeypatch
+):
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(
+        geo,
+        "series_sample_metadata",
+        lambda acc: [
+            {"gsm": "GSM1", "title": "WT", "characteristics": {"age": "3"}},
+        ],
+    )
+
+    await dd.discover_dataset(path="GSE356151", session_id=session_id)
+
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    assert "Group" not in df.columns
 
 
 # -- prepare_dataset ----------------------------------------------------------
@@ -451,6 +595,7 @@ async def test_prepare_geo_flow(session_id, monkeypatch):
         pytest.skip("local 10x h5 fixture missing")
     monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
     monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
     monkeypatch.setattr(geo, "download_to", _fake_download)
 
     await dd.discover_dataset(path="GSE356151", session_id=session_id)
@@ -480,6 +625,7 @@ async def test_prepare_uses_table_rna_data_when_no_path(session_id, monkeypatch)
         pytest.skip("local 10x h5 fixture missing")
     monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
     monkeypatch.setattr(geo, "list_suppl_files", lambda acc: GSE_SUPPL)
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
     monkeypatch.setattr(geo, "download_to", _fake_download)
 
     await dd.discover_dataset(path="GSE356151", session_id=session_id)

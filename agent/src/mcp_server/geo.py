@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
@@ -492,6 +493,55 @@ def series_metadata(accession: str) -> dict:
     }
 
 
+_GEO_TEXT_URL = (
+    "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi"
+    "?acc={accession}&targ=self&form=text&view=brief"
+)
+
+
+def sample_characteristics(gsm: str) -> dict[str, str]:
+    """Parse a GSM's GEO text record into ``{field: value}``.
+
+    ``!Sample_title`` becomes ``"title"`` and every
+    ``!Sample_characteristics_ch1 = group: Control`` becomes
+    ``"group" -> "Control"`` (split on the first colon). GEO publishes each
+    sample's disease group here, not in the series-level eutils summary.
+    """
+    text = _get_text(_GEO_TEXT_URL.format(accession=gsm))
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("!Sample_title"):
+            out["title"] = line.partition("=")[2].strip()
+        elif line.startswith("!Sample_characteristics_ch1"):
+            key, sep, value = line.partition("=")[2].partition(":")
+            if sep:
+                out[key.strip()] = value.strip()
+    return out
+
+
+@lru_cache(maxsize=None)
+def series_sample_metadata(accession: str) -> list[dict]:
+    """``[{"gsm", "title", "characteristics"}, ...]`` for a series' samples.
+
+    The GSM ids come from the series text record's ``!Series_sample_id`` lines;
+    each then gets one brief text request. Cached per accession for the life of
+    the process so repeated discovery does not re-query NCBI for every sample.
+    """
+    text = _get_text(_GEO_TEXT_URL.format(accession=accession))
+    gsms = [
+        line.partition("=")[2].strip()
+        for line in text.splitlines()
+        if line.strip().startswith("!Series_sample_id")
+    ]
+    out: list[dict] = []
+    for gsm in gsms:
+        fields = sample_characteristics(gsm)
+        title = fields.pop("title", "")
+        out.append({"gsm": gsm, "title": title, "characteristics": fields})
+    return out
+
+
 def _parse_size(token: str) -> int:
     m = re.fullmatch(r"([\d.]+)\s*([KMGT]?)", token.strip())
     if not m:
@@ -536,9 +586,15 @@ def download_to(dest: str | Path, url: str) -> Path:
     attempts = 4
     delay = 1.0
     last: Exception | None = None
+    # ``read=None``: a 1.2 GB archive on a slow link legitimately takes longer
+    # than any fixed read timeout, and an abort means retrying from zero. The
+    # retry loop still bounds the number of attempts.
+    timeout = httpx.Timeout(connect=30, read=None, write=60, pool=30)
     for attempt in range(attempts):
         try:
-            with httpx.stream("GET", url, timeout=120, follow_redirects=True) as resp:
+            with httpx.stream(
+                "GET", url, timeout=timeout, follow_redirects=True
+            ) as resp:
                 if resp.status_code in (403, 429) or resp.status_code >= 500:
                     last = httpx.HTTPStatusError(
                         f"{resp.status_code} for {url}",
@@ -551,9 +607,25 @@ def download_to(dest: str | Path, url: str) -> Path:
                         continue
                     raise last
                 resp.raise_for_status()
+                expected = resp.headers.get("content-length")
+                # With a content encoding the header counts encoded bytes
+                # while iter_bytes yields decoded bytes, so it is not comparable.
+                comparable = resp.headers.get("content-encoding", "identity") == "identity"
+                written = 0
                 with dest.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=1 << 16):
                         fh.write(chunk)
+                        written += len(chunk)
+                if expected is not None and comparable:
+                    try:
+                        expected_bytes = int(expected)
+                    except ValueError:
+                        expected_bytes = None
+                    if expected_bytes is not None and written != expected_bytes:
+                        raise httpx.RemoteProtocolError(
+                            f"incomplete download of {url}: "
+                            f"{written} of {expected_bytes} bytes"
+                        )
             return dest
         except httpx.TransportError as e:
             last = e

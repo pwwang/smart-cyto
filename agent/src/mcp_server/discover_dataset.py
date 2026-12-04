@@ -1,6 +1,7 @@
 """MCP tools for the sampletable_agent's discovery step"""
 
 from __future__ import annotations
+import re
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -162,6 +163,32 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
     except Exception as e:
         return {"error": f"Failed to query GEO series {accession}: {e}"}
 
+    # Per-sample characteristics (GEO's ``group: Control``) live on each GSM,
+    # not in the series summary. A failed lookup must not fail discovery, and
+    # an absent ``group`` characteristic must leave the column out entirely.
+    try:
+        sample_meta = geo.series_sample_metadata(accession)
+    except Exception:
+        sample_meta = []
+    by_gsm: dict[str, str] = {}
+    by_title: dict[str, str] = {}
+    for rec in sample_meta:
+        group = next(
+            (
+                v
+                for k, v in (rec.get("characteristics") or {}).items()
+                if k.lower() == "group"
+            ),
+            None,
+        )
+        if group is None:
+            continue
+        if rec.get("gsm"):
+            by_gsm[rec["gsm"]] = group
+        if rec.get("title"):
+            by_title[rec["title"]] = group
+    has_group = bool(by_gsm or by_title)
+
     found = []
     for s in geo.group_samples([f["name"] for f in suppl], accession):
         h5 = [n for n in s["files"] if geo._is_h5(n)]
@@ -172,7 +199,18 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
             rna, fmt = geo.suppl_url(accession, matrix[0]), "GEO mtx"
         else:
             continue
-        found.append({"Sample": s["sample"], "RNAData": rna, "Format": fmt})
+        row = {"Sample": s["sample"], "RNAData": rna, "Format": fmt}
+        if has_group:
+            gsm = next(
+                (
+                    m.group(1)
+                    for n in s["files"]
+                    if (m := re.match(r"(GSM\d+)", n.rsplit("/", 1)[-1]))
+                ),
+                None,
+            )
+            row["Group"] = by_gsm.get(gsm) or by_title.get(s["sample"], "")
+        found.append(row)
 
     # No top-level matrices: GEO published the series as ONE archive
     # (``GSE350921_RAW.tar``) holding per-GSM files. Discovery must still name
@@ -198,13 +236,16 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
             if not grouped:
                 continue
             for s in grouped:
-                found.append(
-                    {
-                        "Sample": s["sample"],
-                        "RNAData": url,
-                        "Format": "GEO archive (mtx)",
-                    }
-                )
+                row = {
+                    "Sample": s["sample"],
+                    "RNAData": url,
+                    "Format": "GEO archive (mtx)",
+                }
+                if has_group:
+                    row["Group"] = by_gsm.get(s.get("gsm")) or by_title.get(
+                        s["sample"], ""
+                    )
+                found.append(row)
             archive_note = (
                 f"; matrices are inside {t['name']} "
                 f"({len(grouped)} sample(s)) — run prepare_dataset to fetch it"
