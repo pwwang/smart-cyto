@@ -107,6 +107,17 @@ _CLOSED, _NOTIFIED, _SKIPPED = "closed", "resumed", "skipped"
 _TERMINAL_STATUSES = frozenset(OPEN_STATUSES) | {"success", "error", "timeout",
                                                 "interrupted", "cancelled"}
 
+# The node this pass's `async_tasks` writes name as their author.
+#
+# `async_tasks` has more than one writer — its tools (`start_async_task` /
+# `check_async_task`) and `AutoCheckAsyncTasksMiddleware.before_model`, which
+# polls before every model call. When the checkpoint's `versions_seen` ties
+# two nodes, LangGraph cannot infer which one a write came from and refuses it
+# with "Ambiguous update, specify as_node". `tools` is a node every agent
+# graph here has, and its writers pass any graph channel, so naming it applies
+# the write here whatever produced the state.
+_STATE_WRITER = "tools"
+
 # Threads whose write has already been warned about — each one is logged once
 # per process, not once per pass.
 _warned_threads: set[str] = set()
@@ -436,6 +447,11 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
             thread_id = thread["thread_id"]
             if thread.get("status") == "busy":
                 continue
+            # A suggestion thread carries a forwarded copy of the parent's
+            # `async_tasks`, not tasks of its own, and its graph has no node
+            # that writes the channel. There is nothing to reconcile there.
+            if (thread.get("metadata") or {}).get("graph_id") == "suggest_agent":
+                continue
             try:
                 state, values = await _read_state(client, thread_id)
                 # The assistant that ran the parent last, as its checkpoint names
@@ -465,7 +481,8 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                 if marked:
                     # The one write: the closes, and their mark. It goes first.
                     await client.threads.update_state(
-                        thread_id, {"async_tasks": marked}, checkpoint_id=None
+                        thread_id, {"async_tasks": marked}, checkpoint_id=None,
+                        as_node=_STATE_WRITER,
                     )
                 tasks = _merge(raw, marked)
                 # The in-memory merge: raw state + this pass's closes. Replaying
@@ -514,6 +531,7 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                         thread_id,
                         {"async_tasks": {task_id: _marked(task, settled)}},
                         checkpoint_id=None,
+                        as_node=_STATE_WRITER,
                     )
                     tasks[task_id] = _marked({**before, **task}, settled)
                     resumed = resumed or resumed_ok
