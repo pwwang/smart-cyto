@@ -1,14 +1,47 @@
 """Tests for call_rfunction — the Python↔R SQLite bridge."""
 
 import asyncio
+import gc
+
 import aiosqlite
 
 import pytest
 
+from src.mcp_server import utils
 from src.mcp_server.utils import call_rfunction, workdir
 
 # Short idle timeout so test daemons exit quickly after tests finish.
 _DAEMON_STOP_AFTER = 5
+
+
+@pytest.mark.asyncio
+async def test_launched_daemon_is_held_strongly(monkeypatch):
+    """GC must not collect the Process handle — its transport's __del__ kills
+    the daemon (observed as "R daemon died unexpectedly" after a spawn)."""
+
+    class _Proc:
+        returncode = None
+
+    class _Exited(_Proc):
+        returncode = 0
+
+    live = _Proc()
+    utils._DAEMON_PROCS.add(_Exited())
+
+    async def _fake(*args, **kwargs):
+        return live
+
+    monkeypatch.setattr(utils.asyncio, "create_subprocess_exec", _fake)
+
+    got = await utils._launch_daemon("/tmp/x.db")
+    assert got is live
+    del got
+    gc.collect()
+
+    assert live in utils._DAEMON_PROCS
+    # The exited handle was pruned on launch.
+    assert all(p.returncode is None for p in utils._DAEMON_PROCS)
+    utils._DAEMON_PROCS.discard(live)
 
 
 @pytest.mark.asyncio

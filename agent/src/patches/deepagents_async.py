@@ -23,10 +23,10 @@ it — the subagent transparently shares the parent's session-scoped data.
 
 from __future__ import annotations
 
-import inspect
 import asyncio
 import contextvars
 import functools
+import inspect
 import logging
 from typing import Any
 
@@ -151,6 +151,15 @@ def _wrap_tool(tool: Any) -> Any:
         tool.func = _wrap_with_session_ctx(tool.func)
     if hasattr(tool, "coroutine") and tool.coroutine is not None:
         tool.coroutine = _wrap_with_session_ctx(tool.coroutine)
+    # After launching an async subagent the parent's turn must end — control
+    # goes back to the user and the server-side reconcile pass resumes the
+    # parent once the task finishes. deepagents' `start_async_task` returns a
+    # plain `Command` with no `goto`, so the ReAct loop re-enters the model to
+    # poll. `create_agent`'s tools→model edge ignores `Command.goto`; it routes
+    # to END only when every executed tool has `return_direct=True`. Set that
+    # flag on the launch tool so the turn ends after the task is registered.
+    if getattr(tool, "name", None) == "start_async_task":
+        tool.return_direct = True
     return tool
 
 

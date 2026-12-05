@@ -351,6 +351,12 @@ async def call_seurat_function(
             "content": "`session_id` is required. It was provided in your task description.",
         }
 
+    # Stage functions bypass the subagents' persisted-object contract, so
+    # reject them before params parsing and name the owning tool.
+    stage_rejection = _stage_guard(function_name)
+    if stage_rejection:
+        return stage_rejection
+
     # Parse params JSON
     try:
         r_args = json.loads(params)
@@ -627,6 +633,51 @@ def _check_delegation(code: str) -> str | None:
     return None
 
 
+# Stage entry points — routing, not security. Normalization, clustering,
+# loading and QC are owned by their subagents' tools, which run the stage as
+# a whole and persist the object (qs2 + stage sidecar). Calling the individual
+# steps through `call_seurat_function` skips that contract and leaves the
+# object in a state no later agent expects. Maps the stage function to the
+# tool that replaces it.
+_STAGE_DELEGATION = {
+    "NormalizeData": ("run_seurat_prep", "seurat_prep_agent"),
+    "FindVariableFeatures": ("run_seurat_prep", "seurat_prep_agent"),
+    "ScaleData": ("run_seurat_prep", "seurat_prep_agent"),
+    "RunPCA": ("run_seurat_prep", "seurat_prep_agent"),
+    "SCTransform": ("run_seurat_prep", "seurat_prep_agent"),
+    "SeuratPrep": ("run_seurat_prep", "seurat_prep_agent"),
+    "FindNeighbors": ("run_seurat_clustering", "seurat_prep_agent"),
+    "FindClusters": ("run_seurat_clustering", "seurat_prep_agent"),
+    "RunUMAP": ("run_seurat_clustering", "seurat_prep_agent"),
+    "RunTSNE": ("run_seurat_clustering", "seurat_prep_agent"),
+    "SeuratCluster": ("run_seurat_clustering", "seurat_prep_agent"),
+    "RunSeuratCellTypeAnnotation": ("get_cluster_markers", "seurat_prep_agent"),
+    "LoadSeuratSamples": ("load_seurat", "seurat_qc_agent"),
+    "LoadSeuratAndPerformQC": ("load_seurat", "seurat_qc_agent"),
+    "RunContamCorrection": ("run_contam_correction", "seurat_qc_agent"),
+    "RunSeuratDoubletDetection": ("run_doublet_detection", "seurat_qc_agent"),
+}
+
+
+def _stage_guard(function_name: str) -> dict | None:
+    """Reject a stage function called one step at a time, naming its owner."""
+    replacement = _STAGE_DELEGATION.get(function_name)
+    if replacement is None:
+        return None
+    tool, agent = replacement
+    return {
+        "status": "error",
+        "guard": "delegation",
+        "content": (
+            f"`{function_name}` is a pipeline stage, not an ad-hoc Seurat "
+            f"call. Delegate it to `{agent}` with `start_async_task` "
+            f'(subagent_type="{agent}"), which runs the stage as a whole via '
+            f"`{tool}` and persists the object. Do not run the stage's steps "
+            f"one at a time."
+        ),
+    }
+
+
 def _r_code_enabled() -> bool:
     """SC_ALLOW_R_CODE — default enabled; "false" (any case) disables."""
     return os.environ.get("SC_ALLOW_R_CODE", "true").strip().lower() != "false"
@@ -783,6 +834,119 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
         "executed": True,
         "content": result,
         "object_modified": False,
+    }
+
+
+@mcp.tool()
+async def subset_seurat_object(
+    session_id: str = "",
+    n_per_sample: int = 2000,
+    stratify_by: str = "",
+    seed: int = 42,
+) -> dict:
+    """Draw a reproducible, stratified subset of the session's object.
+
+    Use this when the full object is too large to analyse within the tool
+    timeouts or the host's memory — e.g. 76,299 cells x 36,601 genes (~1.7 GB
+    qs2) on a 23 GB WSL host with 1800 s ceilings. The same request with the
+    same ``seed`` always selects the same cells, so a later run reproduces it.
+
+    The subset is a **new object**: it is written to
+    ``seurat_object_subset.qs2`` with its own sidecar (stage ``subset``,
+    ``SubsetSeuratObject`` in ``commands``) and becomes the session's
+    in-memory ``seurat_obj`` for downstream analysis. The full
+    ``seurat_object.qs2`` on disk is not overwritten by this tool.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        n_per_sample: Maximum cells kept per group. Default 2000.
+        stratify_by: Metadata column defining the groups (e.g. ``"Sample"``
+            or ``"Group"``), so every group keeps at most ``n_per_sample``
+            cells and none is dropped. Empty treats the object as one group.
+        seed: Random seed for reproducibility. Default 42.
+
+    Returns:
+        Dict with status and content keys. ``content`` carries ``subset``,
+        ``n_cells_before``, ``n_cells``, ``n_features``, ``n_per_sample``,
+        ``seed``, ``stratify_by``, ``subset_file``, ``by_stratum`` and
+        ``commands``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    if n_per_sample < 1:
+        return {
+            "status": "error",
+            "content": "`n_per_sample` must be a positive integer.",
+        }
+    if seed < 0:
+        return {
+            "status": "error",
+            "content": "`seed` must be a non-negative integer.",
+        }
+
+    wdir = await workdir(session_id)
+    seurat_dir = Path(__file__).parent / "seurat"
+    qs2_file = wdir / "seurat_object.qs2"
+    setup = (
+        f"library(Seurat)\n"
+        f"source('{seurat_dir / 'seurat_persist.R'}')\n"
+        f"source('{seurat_dir / 'subset.R'}')\n"
+        f"smartcyto_register_qs2('{qs2_file}')\n"
+        f"smartcyto_reload_seurat('{qs2_file}')\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_subset_seurat",
+            args={
+                "qs2_file": str(qs2_file),
+                "n_per_sample": n_per_sample,
+                "stratify_by": stratify_by,
+                "seed": seed,
+            },
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": "subset_seurat_object timed out (30 minute limit).",
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error in subset_seurat_object: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    if not result.get("subset"):
+        return {
+            "status": "success",
+            "content": result,
+            "object_modified": False,
+            "note": result.get("message", ""),
+        }
+
+    return {
+        "status": "success",
+        "content": result,
+        "object_modified": True,
+        "persisted": True,
+        "subset_file": result.get("subset_file", ""),
+        "note": (
+            f"Subset saved to {result.get('subset_file')} and loaded as the "
+            f"session's in-memory object; the full object on disk is unchanged."
+        ),
     }
 
 

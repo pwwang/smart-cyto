@@ -31,7 +31,7 @@ from src.mcp_server import http
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
-    samples_table_path, call_rfunction, workdir,
+    samples_table_path, call_rfunction, workdir, is_remote_rna,
 )
 
 mcp = FastMCP(
@@ -282,6 +282,32 @@ async def load_seurat(
                 f"Run the sampletable_agent (discover_dataset) first."
             ),
         }
+
+    # A URL in RNAData means the data was never prepared to disk — the R side
+    # would fail with a bare `dir.exists(path)` error, so name the fix here.
+    import pandas as pd
+
+    try:
+        table = pd.read_csv(table_path, sep="\t")
+    except Exception as e:
+        return {"status": "error", "content": f"Error reading sample table: {e}"}
+    if "RNAData" in table.columns:
+        url_samples = [
+            str(s)
+            for s, v in zip(table["Sample"], table["RNAData"])
+            if is_remote_rna(v)
+        ]
+        if url_samples:
+            return {
+                "status": "error",
+                "content": (
+                    f"{len(url_samples)} sample(s) still point at a remote GEO "
+                    f"URL, not a prepared path on disk: "
+                    f"{', '.join(url_samples)}. Run prepare_dataset first (via "
+                    "the sampletable_agent) to fetch and unpack the data, then "
+                    "call load_seurat again."
+                ),
+            }
 
     wdir = await workdir(session_id)
     qs2_file = wdir / "seurat_object.qs2"

@@ -1,17 +1,12 @@
-"""Middleware that auto-polls running async subagent tasks before each model call.
+"""Async task status helpers for the server-side reconciliation pass.
 
-Updates state["async_tasks"] with live statuses from the LangGraph server so the
-frontend always sees current subagent status without manual LLM intervention.
-The same status resolution backs the server-side reconciliation pass
-(session_server.py) for parents that end before their tasks do.
+The parent agent's turn ends immediately after ``start_async_task``; it does
+not poll before each model call.  ``session_server.py`` instead reconciles
+finished tasks and resumes the parent once, so these helpers resolve the
+status update it applies.
 """
 
 from datetime import datetime, timezone
-
-from langchain.agents.middleware.types import AgentMiddleware
-from langgraph_sdk import get_client, get_sync_client
-
-from src.config import AGENT_URL
 
 OPEN_STATUSES = ("running", "pending")
 
@@ -23,73 +18,3 @@ def updated_task(task: dict, new_status: str) -> dict:
         "status": new_status,
         "last_updated_at": datetime.now(timezone.utc).isoformat(),
     }
-
-
-class AutoCheckAsyncTasksMiddleware(AgentMiddleware):
-    def __init__(self):
-        super().__init__()
-        self.deployment_url = AGENT_URL
-        self._async_client = None
-        self._sync_client = None
-
-    def _get_async_client(self):
-        if self._async_client is None:
-            self._async_client = get_client(url=self.deployment_url)
-        return self._async_client
-
-    def _get_sync_client(self):
-        if self._sync_client is None:
-            self._sync_client = get_sync_client(url=self.deployment_url)
-        return self._sync_client
-
-    def _check_running_tasks(self, state: dict) -> dict | None:
-        """Check all running async tasks and return updated entries."""
-        tasks: dict = state.get("async_tasks") or {}
-        if not tasks:
-            return None
-
-        client = self._get_sync_client()
-        updated = {}
-        for task_id, task in tasks.items():
-            if task.get("status") not in OPEN_STATUSES:
-                continue
-            try:
-                run = client.runs.get(
-                    thread_id=task["thread_id"], run_id=task["run_id"]
-                )
-                new_status = run["status"]
-                if new_status != task["status"]:
-                    updated[task_id] = updated_task(task, new_status)
-            except Exception:
-                pass
-
-        return {"async_tasks": updated} if updated else None
-
-    async def _acheck_running_tasks(self, state: dict) -> dict | None:
-        """Check all running async tasks (async version)."""
-        tasks: dict = state.get("async_tasks") or {}
-        if not tasks:
-            return None
-
-        client = self._get_async_client()
-        updated = {}
-        for task_id, task in tasks.items():
-            if task.get("status") not in OPEN_STATUSES:
-                continue
-            try:
-                run = await client.runs.get(
-                    thread_id=task["thread_id"], run_id=task["run_id"]
-                )
-                new_status = run["status"]
-                if new_status != task["status"]:
-                    updated[task_id] = updated_task(task, new_status)
-            except Exception:
-                pass
-
-        return {"async_tasks": updated} if updated else None
-
-    def before_model(self, state, runtime):
-        return self._check_running_tasks(state)
-
-    async def abefore_model(self, state, runtime):
-        return await self._acheck_running_tasks(state)

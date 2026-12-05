@@ -100,12 +100,40 @@ def heal_suffixed_columns(df):
     return healed[order]
 
 
+def is_remote_rna(value) -> bool:
+    """True for a GEO suppl URL or bare accession — not a loadable path on disk."""
+    if value is None:
+        return False
+    s = str(value).strip()
+    if not s or s.lower() == "nan":
+        return False
+    if s.startswith(("http://", "https://", "ftp://")):
+        return True
+    return bool(re.match(r"^GSE\d+$", s, re.IGNORECASE))
+
+
+def _is_loadable_path(value) -> bool:
+    """True for a path on disk that ``LoadSeuratSamples`` can load directly."""
+    if value is None:
+        return False
+    s = str(value).strip()
+    if not s or s.lower() == "nan":
+        return False
+    from src.mcp_server.geo import is_directly_loadable
+
+    return bool(is_directly_loadable(s))
+
+
 def merge_samples(updates, existing):
     """Merge ``updates`` onto ``existing`` by ``Sample`` (no suffixes).
 
     An update's non-empty cell wins (a blank update never erases an existing
     value), columns that exist only in ``existing`` are preserved verbatim, and
     the sample set is their union in existing order with new samples appended.
+
+    One exception: for ``RNAData`` (and its ``Format``), a prepared, loadable
+    path on disk always wins over a remote URL/accession update — discovery
+    must never regress a prepared sample back to its GEO source URL.
     """
     existing_samples = set(existing["Sample"])
     new_samples = [s for s in updates["Sample"] if s not in existing_samples]
@@ -115,11 +143,23 @@ def merge_samples(updates, existing):
         .reindex(list(existing["Sample"]) + new_samples)
     )
     update_by_sample = updates.set_index("Sample")
+
+    keep_existing = None
+    if "RNAData" in update_by_sample.columns and "RNAData" in merged.columns:
+        incoming = update_by_sample["RNAData"].reindex(merged.index)
+        keep_existing = (
+            merged["RNAData"].map(_is_loadable_path)
+            & incoming.map(is_remote_rna)
+        )
+
     for col in update_by_sample.columns:
         values = update_by_sample[col].reindex(merged.index)
         if col in merged.columns:
             present = values.notna() & (values.astype(str).str.len() > 0)
-            merged[col] = values.where(present, merged[col])
+            take = present
+            if keep_existing is not None and col in ("RNAData", "Format"):
+                take = present & ~keep_existing
+            merged[col] = values.where(take, merged[col])
         else:
             merged[col] = values
     return merged.reset_index()
@@ -180,8 +220,11 @@ _CALL_TIMEOUT_SECONDS = 300
 async def _init_db(db_path: str) -> aiosqlite.Connection:
     """Open a SQLite connection, ensure schema exists, and set PRAGMAs."""
     conn = await aiosqlite.connect(db_path)
+    # Set the busy timeout before any statement that may need a lock:
+    # concurrent calls on one tag open this DB at the same time, and
+    # ``journal_mode`` fails immediately under SQLITE_BUSY without it.
+    await conn.execute("PRAGMA busy_timeout=30000")
     await conn.execute("PRAGMA journal_mode=WAL")
-    await conn.execute("PRAGMA busy_timeout=5000")
     await conn.executescript(_SCHEMA_SQL)
     await conn.commit()
     return conn
@@ -269,6 +312,14 @@ async def _timeout_message(
     )
 
 
+# Live daemon handles. `asyncio.create_subprocess_exec`'s Process owns the
+# transport, and the transport's `__del__` kills the child
+# (asyncio.base_subprocess.close()). Dropping the handle lets a GC pass kill
+# the daemon mid-session — observed as "R daemon died unexpectedly" right
+# after a spawn. Keep one strong reference per live daemon.
+_DAEMON_PROCS: set[asyncio.subprocess.Process] = set()
+
+
 async def _launch_daemon(
     db_path: str,
     rscript: str = "Rscript",
@@ -284,11 +335,17 @@ async def _launch_daemon(
     if stop_after is not None:
         cmd.append(f"--stop-after={stop_after}")
 
-    return await asyncio.create_subprocess_exec(
+    proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
+    # Prune handles whose daemon has exited, then hold this one strongly.
+    _DAEMON_PROCS.difference_update(
+        {p for p in _DAEMON_PROCS if p.returncode is not None}
+    )
+    _DAEMON_PROCS.add(proc)
+    return proc
 
 
 async def call_rfunction(

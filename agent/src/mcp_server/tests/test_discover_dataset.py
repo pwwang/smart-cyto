@@ -351,3 +351,57 @@ async def test_merge_appends_new_sample_and_updates_existing(session_id):
     assert by_sample.loc["S1", "Group"] == "A"
     assert by_sample.loc["S2", "RNAData"] == "/new/S2"
     assert added == ["S2"] and dropped == []
+
+
+@pytest.mark.asyncio
+async def test_merge_keeps_loadable_path_over_geo_url(session_id, tmp_path):
+    """A prepared, loadable path on disk must survive a GEO URL re-discovery."""
+    sample_dir = tmp_path / "prepared" / "S1"
+    sample_dir.mkdir(parents=True)
+    for name in ("matrix.mtx.gz", "barcodes.tsv.gz", "features.tsv.gz"):
+        (sample_dir / name).write_bytes(b"")
+
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": str(sample_dir), "Format": "mtx", "Group": "A"},
+    ])
+
+    df, *_ = await dd._merge_into_table(
+        [{
+            "Sample": "S1",
+            "RNAData": (
+                "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350921/"
+                "suppl/GSE350921_RAW.tar"
+            ),
+            "Format": "GEO archive (mtx)",
+        }],
+        session_id,
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert merged.loc[0, "RNAData"] == str(sample_dir)
+    assert merged.loc[0, "Format"] == "mtx"
+    assert merged.loc[0, "Group"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_merge_replaces_stale_path_with_valid(session_id, tmp_path):
+    """A stale (missing) path is still replaced by a loadable one."""
+    valid = tmp_path / "prepared" / "S1"
+    valid.mkdir(parents=True)
+    for name in ("matrix.mtx.gz", "barcodes.tsv.gz", "features.tsv.gz"):
+        (valid / name).write_bytes(b"")
+
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/stale/missing/S1", "Format": "10X"},
+    ])
+
+    df, *_ = await dd._merge_into_table(
+        [{"Sample": "S1", "RNAData": str(valid), "Format": "mtx"}],
+        session_id,
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert merged.loc[0, "RNAData"] == str(valid)
+    assert merged.loc[0, "Format"] == "mtx"

@@ -135,6 +135,17 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   functions on the in-memory object via the R daemon. Use `list_seurat_functions`
   to see available functions and `get_seurat_function_args` to check their
   parameters before calling them.
+- **Work on a reproducible subset when the object is large** — call
+  `subset_seurat_object` before heavy analysis when the cell count is large
+  for the host (worked example: 76,299 cells × 36,601 genes, a ~1.7 GB qs2,
+  on a 23 GB WSL host with 1800 s tool ceilings). Pass `n_per_sample` (cells
+  kept per group, default 2000) and `stratify_by` (e.g. `"Sample"` or
+  `"Group"`) so every group keeps a cap and none is dropped; the default
+  `seed` makes the same request pick the same cells every time. It writes a
+  NEW `seurat_object_subset.qs2` and makes that the session's in-memory
+  object — the full object on disk is left untouched. State the subset size
+  used, and only run the full object when the user asks or the subset path is
+  proven. Results derived from the subset must say so.
 - **Cluster the cells (unsupervised clustering)** — delegate to the
   `clustering_agent` async subagent via `start_async_task` with
   `subagent_type="clustering_agent"` when the analysis needs clusters

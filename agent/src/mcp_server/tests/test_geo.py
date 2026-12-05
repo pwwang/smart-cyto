@@ -881,3 +881,99 @@ async def test_prepare_unclassifiable_sample_errors(session_id, monkeypatch):
     assert result["status"] == "error"
     assert "S1" in result["note"]
     assert table.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_prepare_repoints_prepared_geo_dirs(session_id, tmp_path):
+    """prepare_dataset must repoint the table to data already under geo/<ACC>/<Sample>/.
+
+    The GSE350921 failure: every sample dir was unpacked on disk, but
+    ``samples.tsv`` still said ``RNAData = ...GSE350921_RAW.tar``. prepare_dataset
+    must reconcile the table to what is on disk, and say so via ``repointed``.
+    """
+    geo_root = (await workdir(session_id)) / "geo" / "GSE350921"
+    for sample in ("A1Cr", "A1Vr"):
+        d = geo_root / sample
+        d.mkdir(parents=True)
+        _write(d, "matrix.mtx.gz")
+        _write(d, "barcodes.tsv.gz")
+        _write(d, "features.tsv.gz")
+
+    url = (
+        "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350921/"
+        "suppl/GSE350921_RAW.tar"
+    )
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": "A1Cr", "RNAData": url, "Format": "GEO archive (mtx)",
+             "Group": "Sporadic AD"},
+            {"Sample": "A1Vr", "RNAData": url, "Format": "GEO archive (mtx)",
+             "Group": "Control"},
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path="GSE350921", session_id=session_id)
+
+    assert result["status"] == "success"
+    assert result["prepared"] is False
+    assert result["repointed"] == 2
+
+    by = pd.read_csv(await samples_table_path(session_id), sep="\t").set_index("Sample")
+    for sample in ("A1Cr", "A1Vr"):
+        assert by.loc[sample, "RNAData"] == str(geo_root / sample)
+        assert by.loc[sample, "Format"] == "mtx"
+        assert geo.is_directly_loadable(by.loc[sample, "RNAData"])
+    assert by.loc["A1Cr", "Group"] == "Sporadic AD"
+
+
+@pytest.mark.asyncio
+async def test_prepare_repoints_via_url_path(session_id, tmp_path):
+    """The URL argument form must reconcile the table too, not error out."""
+    geo_root = (await workdir(session_id)) / "geo" / "GSE350921"
+    d = geo_root / "A1Cr"
+    d.mkdir(parents=True)
+    _write(d, "matrix.mtx.gz")
+    _write(d, "barcodes.tsv.gz")
+    _write(d, "features.tsv.gz")
+
+    url = (
+        "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350921/"
+        "suppl/GSE350921_RAW.tar"
+    )
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": "A1Cr", "RNAData": url, "Format": "GEO archive (mtx)"},
+        ]),
+        session_id,
+    )
+
+    result = await pd_mod.prepare_dataset(path=url, session_id=session_id)
+
+    assert result["status"] == "success"
+    assert result["repointed"] == 1
+    by = pd.read_csv(await samples_table_path(session_id), sep="\t").set_index("Sample")
+    assert by.loc["A1Cr", "RNAData"] == str(geo_root / "A1Cr")
+
+
+@pytest.mark.asyncio
+async def test_load_seurat_rejects_url_rna_data(session_id):
+    """A URL in RNAData names the fix (prepare_dataset) instead of failing in R."""
+    from src.mcp_server import seurat_qc
+
+    url = (
+        "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE350nnn/GSE350921/"
+        "suppl/GSE350921_RAW.tar"
+    )
+    await write_samples_table(
+        pd.DataFrame([
+            {"Sample": "A1Cr", "RNAData": url, "Format": "GEO archive (mtx)"},
+        ]),
+        session_id,
+    )
+
+    result = await seurat_qc.load_seurat(session_id=session_id)
+
+    assert result["status"] == "error"
+    assert "prepare_dataset" in result["content"]
+    assert "A1Cr" in result["content"]

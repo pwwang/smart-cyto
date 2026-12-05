@@ -11,7 +11,6 @@ from langchain.agents.middleware import TodoListMiddleware
 # Apply patches before creating the agent (must precede create_deep_agent).
 import src.patches  # noqa: F401 — monkey-patches deepagents for session_id sharing
 
-from src.auto_check_async_tasks import AutoCheckAsyncTasksMiddleware
 from src.auto_title_middleware import AutoTitleMiddleware
 from src.config import model
 
@@ -55,7 +54,6 @@ agent = create_deep_agent(
         # recorded runs used write_todos, and plan mode needs the todos channel.
         # Single-purpose subagents deliberately go without it.
         TodoListMiddleware(),
-        AutoCheckAsyncTasksMiddleware(),
         CopilotKitMiddleware(),  # type: ignore
         AutoTitleMiddleware(),
     ],

@@ -48,8 +48,10 @@ stopifnot(file.exists(.db_path))
 # Database connection
 # ---------------------------------------------------------------------------
 conn <- dbConnect(SQLite(), .db_path)
+# Set the busy timeout before any operation that may need a lock. A transient
+# lock must never kill the daemon — it holds the whole loaded object.
+dbExecute(conn, "PRAGMA busy_timeout=30000")
 dbExecute(conn, "PRAGMA journal_mode=WAL")
-dbExecute(conn, "PRAGMA busy_timeout=5000")
 
 # Create schema if it doesn't exist
 dbExecute(conn, "
@@ -76,10 +78,31 @@ dbExecute(conn, "
 # Heartbeat helpers
 # ---------------------------------------------------------------------------
 .heartbeat <- function() {
-    dbExecute(conn,
-        "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('heartbeat', ?)",
-        list(as.character(as.numeric(Sys.time())))
-    )
+    # Bookkeeping only: a transient lock must not take the daemon down.
+    invisible(tryCatch(
+        dbExecute(conn,
+            "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('heartbeat', ?)",
+            list(as.character(as.numeric(Sys.time())))
+        ),
+        error = function(e) NULL
+    ))
+}
+
+# Persist a call's outcome. The busy timeout already waits 30 s; retry a
+# little longer rather than exit and lose the in-memory object. If the write
+# ultimately fails, the call stays `running` and the Python side times out —
+# a loud failure, but not a dead daemon.
+.db_write <- function(sql, params) {
+    for (attempt in 1:6) {
+        ok <- tryCatch({
+            dbExecute(conn, sql, params)
+            TRUE
+        }, error = function(e) FALSE)
+        if (ok) return(TRUE)
+        Sys.sleep(5)
+    }
+    .log_message("ERROR", "could not record a call result (database busy)")
+    FALSE
 }
 
 .register_pid <- function() {
@@ -357,7 +380,7 @@ while (TRUE) {
 
             if (outcome$status == "error") {
                 .log_message("ERROR", sprintf("Call #%d: %s", call_id, outcome$error))
-                dbExecute(conn,
+                .db_write(
                     paste0("UPDATE calls SET status = 'error',",
                            " finished_at = datetime('now'),",
                            " error = ? WHERE id = ?"),
@@ -365,7 +388,7 @@ while (TRUE) {
                 )
             } else {
                 .log_message("INFO", sprintf("Call #%d: done", call_id))
-                dbExecute(conn,
+                .db_write(
                     paste0("UPDATE calls SET status = 'done',",
                            " finished_at = datetime('now'),",
                            " result = ? WHERE id = ?"),

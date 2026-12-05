@@ -16,6 +16,8 @@ loop. None of these modifies the object on disk; each run is appended to
 """
 from __future__ import annotations
 
+import src.patches  # noqa: F401 — strips deepagents' filesystem tools (analysis goes through MCP)
+
 from pathlib import Path
 
 from deepagents import AsyncSubAgent, create_deep_agent

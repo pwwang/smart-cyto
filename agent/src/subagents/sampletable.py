@@ -11,6 +11,8 @@ tools. Both are named ``sampletable_agent`` and share one prompt.
 """
 from __future__ import annotations
 
+import src.patches  # noqa: F401 — strips deepagents' filesystem tools (analysis goes through MCP)
+
 from pathlib import Path
 
 from deepagents import AsyncSubAgent, CompiledSubAgent, create_deep_agent

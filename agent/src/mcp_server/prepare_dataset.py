@@ -95,6 +95,7 @@ async def _pass_through(dataset: str, session_id: str) -> dict:
         "samples": samples,
         "actions": [{"sample": s, "action": "passed_through"} for s in samples],
         "downloaded_bytes": 0,
+        "repointed": len(samples),
         "note": "Already directly loadable; samples.tsv repointed to the loadable paths.",
     }
 
@@ -297,6 +298,56 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
     }
 
 
+async def _reconcile_prepared(accession: str, session_id: str) -> list[dict]:
+    """Repoint ``samples.tsv`` rows at prepared data already under ``geo/<ACC>/``.
+
+    Network-free: it only looks at what is already on disk. Returns one row per
+    sample whose prepared directory (or 10x h5) is loadable — empty when the
+    series has not been prepared on disk yet.
+    """
+    import pandas as pd
+
+    geo_root = (await workdir(session_id)) / "geo" / accession
+    table = await samples_table_path(session_id)
+    if not geo_root.is_dir() or not table.exists():
+        return []
+    existing = pd.read_csv(table, sep="\t")
+    if "Sample" not in existing.columns:
+        return []
+
+    rows: list[dict] = []
+    for sample in existing["Sample"].astype(str):
+        sample_dir = geo_root / sample
+        h5 = sample_dir / "filtered_feature_bc_matrix.h5"
+        if geo.is_directly_loadable(str(h5)):
+            rows.append({"Sample": sample, "RNAData": str(h5), "Format": "10x h5"})
+        elif geo.is_directly_loadable(str(sample_dir)):
+            rows.append({"Sample": sample, "RNAData": str(sample_dir), "Format": "mtx"})
+    return rows
+
+
+async def _repointed_result(
+    accession: str, rows: list[dict], session_id: str
+) -> dict:
+    geo_root = (await workdir(session_id)) / "geo" / accession
+    return {
+        "status": "success",
+        "prepared": False,
+        "dataset_path": str(geo_root),
+        "samples": [r["Sample"] for r in rows],
+        "actions": [
+            {"sample": r["Sample"], "action": "repointed", "path": r["RNAData"]}
+            for r in rows
+        ],
+        "downloaded_bytes": 0,
+        "repointed": len(rows),
+        "note": (
+            f"Repointed {len(rows)} sample(s) to prepared data already on disk "
+            f"under {geo_root}."
+        ),
+    }
+
+
 @mcp.tool()
 async def prepare_dataset(
     path: str | None = None,
@@ -329,8 +380,13 @@ async def prepare_dataset(
     if path is not None:
         if geo.is_directly_loadable(path) or _is_prepared_layout(path):
             return await _pass_through(path, session_id)
-        accession = geo.parse_accession(path)
+        accession = geo.parse_accession(path) or _accession_from([path])
         if accession:
+            if not force:
+                rows = await _reconcile_prepared(accession, session_id)
+                if rows:
+                    await upsert_samples(rows, session_id)
+                    return await _repointed_result(accession, rows, session_id)
             return await _prepare_geo(accession, session_id, force)
         return {
             "status": "error",
@@ -380,6 +436,11 @@ async def prepare_dataset(
             "status": "error",
             "note": "RNAData values are neither directly loadable nor GEO suppl URLs.",
         }
+    if not force:
+        rows = await _reconcile_prepared(accession, session_id)
+        if rows:
+            await upsert_samples(rows, session_id)
+            return await _repointed_result(accession, rows, session_id)
     return await _prepare_geo(accession, session_id, force)
 
 

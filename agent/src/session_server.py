@@ -110,8 +110,7 @@ _TERMINAL_STATUSES = frozenset(OPEN_STATUSES) | {"success", "error", "timeout",
 # The node this pass's `async_tasks` writes name as their author.
 #
 # `async_tasks` has more than one writer — its tools (`start_async_task` /
-# `check_async_task`) and `AutoCheckAsyncTasksMiddleware.before_model`, which
-# polls before every model call. When the checkpoint's `versions_seen` ties
+# `check_async_task`). When the checkpoint's `versions_seen` ties
 # two nodes, LangGraph cannot infer which one a write came from and refuses it
 # with "Ambiguous update, specify as_node". `tools` is a node every agent
 # graph here has, and its writers pass any graph channel, so naming it applies
@@ -432,7 +431,7 @@ async def _resume_parent(
 async def _reconcile_once(client, db_path: str = _db_path()) -> int:
     """Close finished async tasks on every idle parent thread; return how many.
 
-    A parent whose own thread is busy is skipped (its next model call polls).
+    A parent whose own thread is busy is skipped; the next pass sees it idle.
     Every thread's failure is contained: warned once, skipped from then on.
     Closes are durable first (one write, with their marks), the parent is
     resumed second, so a crash at any point never resumes a task twice.
