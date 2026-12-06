@@ -36,6 +36,17 @@ _SHAPES = (
     ("manpage", re.compile(r"^ {0,7}(\.\.\.|[A-Za-z][A-Za-z0-9._]*)\s*:\s+\S")),
 )
 
+# The `...` entry's prose sometimes enumerates the forwarded arguments it
+# accepts; that enumeration is what separates a real passthrough name from a
+# misspelling of a core one.
+_DOTDOT = re.compile(r"^ {0,7}\.\.\.\s*:", re.M)
+_NEXT_ARG = re.compile(r"^ {0,7}[A-Za-z][A-Za-z0-9._]*\s*:\s+\S", re.M)
+_COMMON_ARGS = re.compile(r"Common arguments:", re.I)
+# Names are quoted in the docs: 'name', `name`, or R's curly ‘name’.
+_QUOTED_NAME = re.compile(
+    r"[‘'`]([A-Za-z][A-Za-z0-9._]*)(?:\(\))?[’'`]"
+)
+
 # How many documented names to echo back before truncating — enough to
 # self-correct from, short enough to read in a tool result.
 _MAX_LISTED = 30
@@ -90,6 +101,52 @@ def documented_args(catalog: str, function_name: str) -> set[str]:
     return set()
 
 
+def _dotdot_passthroughs(body: str) -> set[str]:
+    """Quoted names the ``...`` entry's prose enumerates as forwarded args.
+
+    Only the ``Common arguments:`` enumerations count: bullet-list prose
+    ("Key parameters include: ...") stays a warning, since it never states
+    which names are actually accepted.
+    """
+    entry = _DOTDOT.search(body)
+    if not entry:
+        return set()
+    rest = body[entry.end():]
+    following = _NEXT_ARG.search(rest)
+    prose = rest[: following.start()] if following else rest
+
+    names = set()
+    for marker in _COMMON_ARGS.finditer(prose):
+        text = prose[marker.end():]
+        inside = False
+        end = len(text)
+        for i, char in enumerate(text):
+            if char in "‘’'`":
+                inside = not inside
+            elif char == "." and not inside:
+                end = i
+                break
+        names.update(m.group(1) for m in _QUOTED_NAME.finditer(text[:end]))
+    return names
+
+
+@lru_cache(maxsize=None)
+def passthrough_args(catalog: str, function_name: str) -> set[str]:
+    """Arguments ``catalog``'s doc documents only through its ``...`` prose.
+
+    Kept separate from :func:`documented_args` (core arguments) so a caller
+    can tell a genuine forwarded argument from a typo. Empty for an unknown
+    catalog/function or a doc with no readable ``...`` entry.
+    """
+    name = function_name.rsplit("::", 1)[-1].strip()
+    doc = _ROOT / catalog / f"{name}.md"
+    try:
+        body = _arguments_body(doc.read_text(encoding="utf-8"))
+    except OSError:
+        return set()
+    return _dotdot_passthroughs(body) if body else set()
+
+
 def _documented_list(documented: set[str]) -> str:
     names = sorted(documented)
     shown = ", ".join(names[:_MAX_LISTED])
@@ -115,10 +172,11 @@ def check_params(catalog: str, function_name: str, params) -> dict:
     documented = documented_args(catalog, function_name)
     if not documented or not isinstance(params, dict):
         return {"errors": [], "warnings": []}
+    passthrough = passthrough_args(catalog, function_name)
 
     errors, warnings = [], []
     for key in params:
-        if not isinstance(key, str) or key in documented:
+        if not isinstance(key, str) or key in documented or key in passthrough:
             continue
 
         suggestion = _wrong_spelling(key, documented)

@@ -17,6 +17,7 @@ from src.mcp_server.param_guard import (
     check_params,
     documented_args,
     normalize,
+    passthrough_args,
 )
 from src.mcp_server.utils import call_rfunction, workdir
 
@@ -120,6 +121,73 @@ def test_passthrough_arguments_warn_rather_than_error():
         result = check_params("scplotter", "CellDimPlot", {key: True})
         assert result["errors"] == [], key
         assert len(result["warnings"]) == 1, key
+
+
+# -- `...` prose passthroughs -----------------------------------------------
+
+
+def test_markers_plot_x_cutoff_is_a_documented_passthrough():
+    """The live bug: `x_cutoff` is documented in MarkersPlot's `...` prose.
+
+    It is the log2FC cut on the x-axis — not a misspelling of `cutoff`.
+    """
+    assert check_params("scplotter", "MarkersPlot", {"x_cutoff": 0.5}) == {
+        "errors": [],
+        "warnings": [],
+    }
+
+
+def test_markers_plot_volcano_passthroughs_are_clean():
+    for key, value in (
+        ("nlabel", 10),
+        ("label_by", "gene"),
+        ("flip_negative", True),
+        ("x_cutoff_name", "log2FC"),
+    ):
+        assert check_params("scplotter", "MarkersPlot", {key: value}) == {
+            "errors": [],
+            "warnings": [],
+        }, key
+
+
+def test_markers_plot_core_argument_stays_clean():
+    assert check_params("scplotter", "MarkersPlot", {"cutoff": 0.05}) == {
+        "errors": [],
+        "warnings": [],
+    }
+
+
+def test_misspelling_of_a_passthrough_is_still_an_error():
+    """A name that is neither core nor enumerated must not slip through."""
+    result = check_params("scplotter", "MarkersPlot", {"cutof": 0.05})
+
+    assert result["warnings"] == []
+    assert len(result["errors"]) == 1
+    assert "'cutoff'" in result["errors"][0]
+
+
+def test_separator_typo_of_a_core_arg_still_errors_with_a_passthrough_doc():
+    """MarkersPlot has passthroughs; CellDimPlot's typo check must not soften."""
+    result = check_params("scplotter", "CellDimPlot", {"group.by": "celltype"})
+
+    assert result["warnings"] == []
+    assert len(result["errors"]) == 1
+    assert "'group_by'" in result["errors"][0]
+
+
+def test_passthrough_args_reads_the_common_arguments_prose():
+    found = passthrough_args("scplotter", "MarkersPlot")
+    assert {
+        "x_cutoff",
+        "nlabel",
+        "label_by",
+        "color_by",
+        "flip_negative",
+        "x_cutoff_name",
+    } <= found
+    # `Key parameters include:` bullets are not an enumeration of accepted
+    # names — CellDimPlot keeps warning for those.
+    assert passthrough_args("scplotter", "CellDimPlot") == set()
 
 
 def test_unknown_function_and_missing_doc_never_raise():
