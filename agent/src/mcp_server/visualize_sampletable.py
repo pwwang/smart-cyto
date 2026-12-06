@@ -14,7 +14,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import http
 
-from src.mcp_server.utils import call_rfunction, samples_table_path
+from src.mcp_server.utils import (
+    _is_loadable_path, call_rfunction, is_remote_rna, samples_table_path,
+)
 
 FUNCTIONS_PATH = Path(__file__).parent / "plotthis" / "functions.json"
 
@@ -33,20 +35,27 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-async def read_sampletable(session_id: str = "") -> dict:
-    """Read the session's sample table and return column metadata.
+async def read_sampletable(session_id: str = "", limit: int = 200) -> dict:
+    """Read the session's sample table and return column metadata + rows.
 
     Call this FIRST before choosing plot parameters — it tells you exactly
-    which columns exist, their data types, and unique values for categorical
-    columns so you can pick valid column names for ``x``, ``y``, ``group_by``,
-    ``fill_by``, etc.
+    which columns exist, their data types, unique values and exact value
+    counts for categorical columns, so you can pick valid column names for
+    ``x``, ``y``, ``group_by``, ``fill_by``, etc. It also returns the rows
+    themselves and a summary of ``RNAData`` path readiness, so you can report
+    counts and verify paths without re-running discovery or shell commands.
 
     Args:
         session_id: Session ID provided in your task description.
+        limit: Maximum number of rows to return (default 200).
 
     Returns:
-        Dict with ``columns`` (list of {name, type, unique_values?} objects),
-        ``preview`` (first 5 rows as list of dicts), and ``row_count``.
+        Dict with ``columns`` (list of {name, type, unique_values?,
+        value_counts?, missing_count?} objects), ``preview`` (first 5 rows),
+        ``row_count``, ``rows`` (up to ``limit`` rows), ``truncated`` (True
+        when ``row_count`` exceeds ``limit``), and — when the table has an
+        ``RNAData`` column — ``paths_summary`` with ``total``, ``local_existing``,
+        ``loadable``, ``remote_urls`` and ``missing_local`` counts.
     """
     import pandas as pd
 
@@ -67,29 +76,103 @@ async def read_sampletable(session_id: str = "") -> dict:
     except Exception as e:
         return {"error": f"Error reading sample table: {e}"}
 
+    def _safe(value):
+        """JSON-safe scalar: NaN/NA -> None, numpy scalars -> Python scalars."""
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        if hasattr(value, "item"):
+            try:
+                return value.item()
+            except (ValueError, AttributeError):
+                return value
+        return value
+
+    def _records(frame) -> list[dict]:
+        return [
+            {k: _safe(v) for k, v in row.items()}
+            for row in frame.to_dict(orient="records")
+        ]
+
     columns = []
     for col in df.columns:
-        dtype = df[col].dtype
-        if dtype == "object" or dtype == "category":
+        series = df[col]
+        dtype = series.dtype
+        if (
+            pd.api.types.is_object_dtype(dtype)
+            or pd.api.types.is_string_dtype(dtype)
+            or isinstance(dtype, pd.CategoricalDtype)
+        ):
             col_type = "categorical"
-            unique_vals = df[col].dropna().unique().tolist()[:20]
+            col_info = {
+                "name": col,
+                "type": col_type,
+                "unique_values": series.dropna().unique().tolist()[:20],
+            }
+            nunique = series.nunique(dropna=True)
+            if col != "RNAData" and nunique <= 50:
+                present = series.dropna()
+                present = present[present.astype(str).str.strip() != ""]
+                counts = present.value_counts()
+                col_info["value_counts"] = {
+                    str(k): int(v)
+                    for k, v in sorted(
+                        counts.items(),
+                        key=lambda kv: (-int(kv[1]), str(kv[0])),
+                    )
+                }
+                missing = int(series.isna().sum()) + int(
+                    (series.notna() & (series.astype(str).str.strip() == "")).sum()
+                )
+                if missing:
+                    col_info["missing_count"] = missing
         elif "int" in str(dtype) or "float" in str(dtype):
             col_type = "numeric"
-            unique_vals = None
+            col_info = {"name": col, "type": col_type}
         else:
             col_type = str(dtype)
-            unique_vals = None
-
-        col_info: dict = {"name": col, "type": col_type}
-        if unique_vals is not None:
-            col_info["unique_values"] = unique_vals
+            col_info = {"name": col, "type": col_type}
         columns.append(col_info)
 
-    return {
+    limit = max(0, int(limit))
+    result: dict = {
         "columns": columns,
-        "preview": df.head(5).to_dict(orient="records"),
+        "preview": _records(df.head(5)),
         "row_count": len(df),
+        "rows": _records(df.head(limit)),
+        "truncated": len(df) > limit,
     }
+
+    if "RNAData" in df.columns:
+        remote_urls = local_existing = missing_local = 0
+        for value in df["RNAData"].tolist():
+            if is_remote_rna(value):
+                remote_urls += 1
+                continue
+            if value is None or (isinstance(value, float) and value != value):
+                continue
+            text = str(value).strip()
+            if not text or text.lower() == "nan":
+                continue
+            if Path(text).exists():
+                local_existing += 1
+            else:
+                missing_local += 1
+        result["paths_summary"] = {
+            "total": len(df),
+            "local_existing": local_existing,
+            "loadable": sum(
+                1 for v in df["RNAData"].tolist() if _is_loadable_path(v)
+            ),
+            "remote_urls": remote_urls,
+            "missing_local": missing_local,
+        }
+
+    return result
 
 
 @mcp.tool()

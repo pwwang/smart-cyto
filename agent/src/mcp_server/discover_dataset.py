@@ -27,15 +27,25 @@ mcp = FastMCP(
 identity.install(mcp)
 
 
-def _is_foreign_user_path(path: Path) -> bool:
-    """Return True if ``path`` resolves into another user's isolated tree."""
+def _is_foreign_user_path(path: Path, session_id: str = "") -> bool:
+    """Return True if ``path`` resolves into another user's isolated tree.
+
+    In STDIO mode the caller's identity is ``local`` while the session belongs
+    to a real user; ``effective_user`` resolves that owner so scanning the
+    session's own directory is allowed. Without a ``session_id`` (bare helper
+    calls) the caller's identity is used.
+    """
     try:
         resolved = path.resolve()
     except OSError:
         return True
     mcp_root = Path(MCP_WORKDIR).resolve()
     users_dir = mcp_root / "users"
-    uid = identity.current_user()
+    uid = (
+        identity.effective_user(session_id)
+        if session_id
+        else identity.current_user()
+    )
     if resolved == users_dir or resolved.is_relative_to(users_dir):
         if uid == "local":
             return True
@@ -76,7 +86,7 @@ def _resolve_path(path: str | Path) -> tuple[str, list[str]]:
     return tried[0], tried
 
 
-def _discover_in_dir(path: str) -> list[dict]:
+def _discover_in_dir(path: str, session_id: str = "") -> list[dict]:
     """Scan a path (and its immediate subdirectories) for scRNA-seq data.
 
     Returns a list of {sample, format, path} dicts.
@@ -85,7 +95,7 @@ def _discover_in_dir(path: str) -> list[dict]:
     seen_paths = set()
 
     def _check(path: str):
-        if _is_foreign_user_path(Path(path)):
+        if _is_foreign_user_path(Path(path), session_id):
             return
         result = detect_format(path)
         if result is not None:
@@ -100,7 +110,9 @@ def _discover_in_dir(path: str) -> list[dict]:
                 if not Path(child).is_dir():
                     continue
 
-                if str(child) in seen_paths or _is_foreign_user_path(child):
+                if str(child) in seen_paths or _is_foreign_user_path(
+                    child, session_id
+                ):
                     continue
 
                 try:
@@ -140,7 +152,11 @@ async def _merge_into_table(found: list[dict], session_id: str):
             existing = heal_suffixed_columns(existing)
             before = set(existing["Sample"].astype(str))
             after = set(df["Sample"].astype(str))
-            df = merge_samples(df, existing)
+            # A discovery scan defines the table's sample set: samples missing
+            # from this scan are dropped, so `dropped_samples` matches what
+            # `samples.tsv` actually holds and a re-discovery purges rows left
+            # by a prior, unrelated scan. (Prepare keeps its union semantics.)
+            df = merge_samples(df, existing, keep_missing=False)
             preserved_columns = [
                 c for c in existing.columns if c not in ("RNAData", "Format")
             ]
@@ -326,15 +342,20 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
         Dict with the path, preview rows, full sample list, table path,
         and format counts. When a table already exists for the session the
         scan is merged onto it by ``Sample`` — metadata columns added since
-        the last scan are preserved, and ``preserved_columns``,
-        ``added_samples`` and ``dropped_samples`` report exactly what
-        changed.
+        the last scan are preserved, samples absent from this scan are
+        dropped (the scan defines the table's sample set), and
+        ``preserved_columns``, ``added_samples`` and ``dropped_samples``
+        report exactly what changed.
     """
     if not session_id:
         return {"error": "session_id is required but was not provided."}
 
-    # In case LLM parses the wrong path
-    if path in (".", "None"):
+    # In case LLM parses the wrong path. A JSON ``null`` arrives here as
+    # ``None`` (which scans the default data dir, by design — see below); the
+    # strings are the LLM spelling that sentinel out instead of omitting the
+    # argument. Before this check, ``"null"`` skipped the default-dir branch
+    # and resolved (and missed) ``<MCP_WORKDIR>/null``.
+    if path in (".", "None", "null"):
         path = None
 
     if not path:
@@ -353,11 +374,11 @@ async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     # LLM writes, and the repo root is what it is relative to.
     path, tried = _resolve_path(path)
 
-    if _is_foreign_user_path(Path(path)):
+    if _is_foreign_user_path(Path(path), session_id):
         return {"error": "Access denied: cannot scan another user's directory."}
 
     try:
-        found = _discover_in_dir(path)
+        found = _discover_in_dir(path, session_id)
     except Exception as e:
         return {"error": f"Error scanning path: {e}"}
 

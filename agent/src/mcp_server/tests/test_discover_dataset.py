@@ -8,7 +8,10 @@ import pandas as pd
 import pytest
 
 from src.mcp_server import discover_dataset as dd
-from src.mcp_server.utils import samples_table_path, write_samples_table
+from src.mcp_server import identity, utils
+from src.mcp_server.utils import (
+    samples_table_path, upsert_samples, write_samples_table,
+)
 
 
 class _FakeReader:
@@ -35,7 +38,7 @@ async def test_rediscovery_preserves_metadata(session_id, monkeypatch, tmp_path)
     monkeypatch.setattr(dd, "detect_format", _fake_detect(["S1", "S2", "S3"]))
 
     # First scan discovers S1 + S2.
-    monkeypatch.setattr(dd, "_discover_in_dir", lambda path: [
+    monkeypatch.setattr(dd, "_discover_in_dir", lambda path, session_id="": [
         {"Sample": "S1", "RNAData": str(data_dir / "S1"), "Format": "10X"},
         {"Sample": "S2", "RNAData": str(data_dir / "S2"), "Format": "10X"},
     ])
@@ -54,7 +57,7 @@ async def test_rediscovery_preserves_metadata(session_id, monkeypatch, tmp_path)
     await write_samples_table(df, session_id)
 
     # Re-scan now finds S1 + S3 (S2 is gone).
-    monkeypatch.setattr(dd, "_discover_in_dir", lambda path: [
+    monkeypatch.setattr(dd, "_discover_in_dir", lambda path, session_id="": [
         {"Sample": "S1", "RNAData": str(data_dir / "S1"), "Format": "10X"},
         {"Sample": "S3", "RNAData": str(data_dir / "S3"), "Format": "10X"},
     ])
@@ -81,12 +84,12 @@ async def test_rediscovery_refreshes_scan_columns(session_id, monkeypatch, tmp_p
     data_dir.mkdir()
     monkeypatch.setattr(dd, "detect_format", _fake_detect(["S1"]))
 
-    monkeypatch.setattr(dd, "_discover_in_dir", lambda path: [
+    monkeypatch.setattr(dd, "_discover_in_dir", lambda path, session_id="": [
         {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X"},
     ])
     await dd.discover_dataset(path=str(data_dir), session_id=session_id)
 
-    monkeypatch.setattr(dd, "_discover_in_dir", lambda path: [
+    monkeypatch.setattr(dd, "_discover_in_dir", lambda path, session_id="": [
         {"Sample": "S1", "RNAData": "/new/S1", "Format": "loom"},
     ])
     await dd.discover_dataset(path=str(data_dir), session_id=session_id)
@@ -310,10 +313,14 @@ async def test_merge_heals_suffixed_columns(session_id):
         },
     ])
 
-    # S2 is a sample the existing table does not have, so S1's healed values
-    # are what get written rather than an overwriting scan value.
+    # S1 is still in the scan (with blank scan columns) so the healed values
+    # are what get written rather than an overwriting scan value; S2 is new.
     df, *_ = await dd._merge_into_table(
-        [{"Sample": "S2", "RNAData": "/s2", "Format": "10X"}], session_id
+        [
+            {"Sample": "S1", "RNAData": None, "Format": None, "Group": None},
+            {"Sample": "S2", "RNAData": "/s2", "Format": "10X"},
+        ],
+        session_id,
     )
     await write_samples_table(df, session_id)
 
@@ -405,3 +412,139 @@ async def test_merge_replaces_stale_path_with_valid(session_id, tmp_path):
     merged = await _read_table(session_id)
     assert merged.loc[0, "RNAData"] == str(valid)
     assert merged.loc[0, "Format"] == "mtx"
+
+
+# ---------------------------------------------------------------------------
+# Discovery defines the sample set; an own-session path is not foreign.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_actually_drops_missing_samples(session_id):
+    """``dropped_samples`` must match what ``samples.tsv`` really loses."""
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X", "Group": "A"},
+        {"Sample": "S2", "RNAData": "/old/S2", "Format": "10X", "Group": "B"},
+    ])
+
+    df, _, added, dropped = await dd._merge_into_table(
+        [
+            {"Sample": "S1", "RNAData": "/new/S1", "Format": "10X"},
+            {"Sample": "S3", "RNAData": "/new/S3", "Format": "10X"},
+        ],
+        session_id,
+    )
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert merged["Sample"].tolist() == ["S1", "S3"]
+    assert added == ["S3"] and dropped == ["S2"]
+    # S1's metadata still follows its Sample id through the strict reindex.
+    assert merged.set_index("Sample").loc["S1", "Group"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_purges_unrelated_rows_keeps_prepared_paths(
+    session_id, tmp_path
+):
+    """28 GEO samples onto a 40-row polluted table -> 28 rows, prepared paths kept."""
+    prepared = tmp_path / "prepared"
+    seeded = []
+    for i in range(28):
+        d = prepared / f"G{i}"
+        d.mkdir(parents=True)
+        for name in ("matrix.mtx.gz", "barcodes.tsv.gz", "features.tsv.gz"):
+            (d / name).write_bytes(b"")
+        seeded.append(
+            {"Sample": f"G{i}", "RNAData": str(d), "Format": "mtx", "Group": f"g{i % 5}"}
+        )
+    for i in range(12):
+        seeded.append(
+            {"Sample": f"C{i}", "RNAData": f"/stale/prepared-data/C{i}",
+             "Format": "mtx", "Group": "other"}
+        )
+    assert len(seeded) == 40
+    await _seed_table(session_id, seeded)
+
+    found = [
+        {
+            "Sample": f"G{i}",
+            "RNAData": f"https://ftp.ncbi.nlm.nih.gov/geo/GSE350921/G{i}.h5",
+            "Format": "GEO 10x h5",
+        }
+        for i in range(28)
+    ]
+    df, _, added, dropped = await dd._merge_into_table(found, session_id)
+    await write_samples_table(df, session_id)
+
+    merged = await _read_table(session_id)
+    assert len(merged) == 28
+    assert merged["Sample"].tolist() == [f"G{i}" for i in range(28)]
+    assert added == [] and dropped == sorted(f"C{i}" for i in range(12))
+    by_sample = merged.set_index("Sample")
+    for i in range(28):
+        # The prepared on-disk path and the Group survive the GEO URL update.
+        assert by_sample.loc[f"G{i}", "RNAData"] == str(prepared / f"G{i}")
+        assert by_sample.loc[f"G{i}", "Format"] == "mtx"
+        assert by_sample.loc[f"G{i}", "Group"] == f"g{i % 5}"
+
+
+@pytest.mark.asyncio
+async def test_upsert_samples_still_unions_untouched_rows(session_id):
+    """Prepare's write path (``keep_missing=True``) keeps rows it did not touch."""
+    await _seed_table(session_id, [
+        {"Sample": "S1", "RNAData": "/old/S1", "Format": "10X"},
+        {"Sample": "S2", "RNAData": "/old/S2", "Format": "10X", "Group": "B"},
+    ])
+
+    await upsert_samples(
+        [{"Sample": "S1", "RNAData": "/prepared/S1", "Format": "10X"}],
+        session_id,
+    )
+
+    merged = await _read_table(session_id)
+    assert merged["Sample"].tolist() == ["S1", "S2"]
+    by_sample = merged.set_index("Sample")
+    assert by_sample.loc["S1", "RNAData"] == "/prepared/S1"
+    assert by_sample.loc["S2", "RNAData"] == "/old/S2"
+    assert by_sample.loc["S2", "Group"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_own_session_dir_allowed_for_trusted_owner(
+    session_id, monkeypatch, tmp_path
+):
+    """STDIO (caller ``local``) may scan the session owner's own tree, not others'."""
+    mcp_root = tmp_path / "mcp_work"
+    mcp_root.mkdir()
+    # identity.user_root reads utils.MCP_WORKDIR at call time; dd uses its own.
+    monkeypatch.setattr(utils, "MCP_WORKDIR", str(mcp_root))
+    monkeypatch.setattr(dd, "MCP_WORKDIR", str(mcp_root))
+    monkeypatch.setattr(identity, "TRUST_SESSION_OWNER", True)
+    monkeypatch.setattr(identity, "session_owner", lambda sid: "user_a")
+
+    own_geo = (
+        mcp_root / "users" / "user_a" / ".smart-cyto" / session_id / "geo" / "GSE1"
+    )
+    _cellranger_sample(own_geo, "S1")
+
+    result = await dd.discover_dataset(path=str(own_geo), session_id=session_id)
+    assert "error" not in result
+    assert result["samples"] == ["S1"]
+    # The table lands in the session owner's tree, not the caller's.
+    assert result["sample_table_path"].startswith(
+        str(mcp_root / "users" / "user_a" / ".smart-cyto" / session_id)
+    )
+
+    other = mcp_root / "users" / "user_b" / "private"
+    _cellranger_sample(other, "S9")
+    denied = await dd.discover_dataset(path=str(other), session_id=session_id)
+    assert "error" in denied and "Access denied" in denied["error"]
+
+    # Invariant: without the trusted-owner resolution, a local caller may not
+    # scan any users/... tree at all.
+    monkeypatch.setattr(identity, "TRUST_SESSION_OWNER", False)
+    denied_own = await dd.discover_dataset(
+        path=str(own_geo), session_id=session_id
+    )
+    assert "error" in denied_own and "Access denied" in denied_own["error"]

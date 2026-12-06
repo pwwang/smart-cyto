@@ -124,12 +124,18 @@ def _is_loadable_path(value) -> bool:
     return bool(is_directly_loadable(s))
 
 
-def merge_samples(updates, existing):
+def merge_samples(updates, existing, *, keep_missing: bool = True):
     """Merge ``updates`` onto ``existing`` by ``Sample`` (no suffixes).
 
     An update's non-empty cell wins (a blank update never erases an existing
-    value), columns that exist only in ``existing`` are preserved verbatim, and
-    the sample set is their union in existing order with new samples appended.
+    value), and columns that exist only in ``existing`` are preserved verbatim.
+
+    With ``keep_missing=True`` (the default, used by ``upsert_samples`` /
+    ``prepare_dataset``) the sample set is their union in existing order with
+    new samples appended. With ``keep_missing=False`` the result is reindexed
+    strictly to ``updates``' samples, so samples absent from the update are
+    dropped — while every extra metadata column and the prepared
+    ``RNAData``/``Format`` value still follow a matching ``Sample``.
 
     One exception: for ``RNAData`` (and its ``Format``), a prepared, loadable
     path on disk always wins over a remote URL/accession update — discovery
@@ -138,10 +144,12 @@ def merge_samples(updates, existing):
     existing_samples = set(existing["Sample"])
     new_samples = [s for s in updates["Sample"] if s not in existing_samples]
 
-    merged = (
-        existing.set_index("Sample")
-        .reindex(list(existing["Sample"]) + new_samples)
+    order = (
+        list(existing["Sample"]) + new_samples
+        if keep_missing
+        else list(updates["Sample"])
     )
+    merged = existing.set_index("Sample").reindex(order)
     update_by_sample = updates.set_index("Sample")
 
     keep_existing = None
