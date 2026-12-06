@@ -17,6 +17,31 @@ if [ ! -f "$REPO/.env" ]; then
   exit 1
 fi
 
+port_in_use() {
+  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -q ":$1$"
+}
+
+# Two LangGraph servers on one SQLite checkpoint DB fail with "database is locked".
+# Refuse to share the dev stack's default DB root; an isolated root is fine.
+WORKDIR="$(realpath -m "${SC_WORKING_DIRECTORY:-$HOME/.smart-cyto}")"
+DEFAULT_WORKDIR="$(realpath -m "$HOME/.smart-cyto")"
+DEV_PORT="${SC_DEV_PORT:-8123}"
+if [ "$WORKDIR" = "$DEFAULT_WORKDIR" ] && port_in_use "$DEV_PORT"; then
+  echo "Another Smart-Cyto server appears to be running (port $DEV_PORT) and shares $WORKDIR;" >&2
+  echo "runs will fail with 'database is locked'. Stop it, or set SC_WORKING_DIRECTORY to a separate" >&2
+  echo "directory for the suite." >&2
+  exit 1
+fi
+
+# A langgraph server stuck in startup ignores SIGTERM; force it.
+pkill -KILL -f "langgraph dev --config langgraph.e2e.json" 2>/dev/null || true
+sleep 2
+
+if port_in_use "$PORT"; then
+  echo "E2E_PORT $PORT is already in use; refusing to start. Stop the other listener or set E2E_PORT." >&2
+  exit 1
+fi
+
 # Start from the repo's .env and override only the suite-scoped pins.
 grep -Ev '^(SC_AGENT_URL|SC_AUTH_MODE|SC_MCP_WORKING_DIRECTORY|SC_WORKING_DIRECTORY)=' "$REPO/.env" > "$TMP_DIR/lg.env"
 cat >> "$TMP_DIR/lg.env" <<EOF
@@ -36,9 +61,6 @@ with open(dst, "w") as f:
     json.dump(cfg, f, indent=2)
 PY
 
-pkill -f "langgraph dev --config langgraph.e2e.json" 2>/dev/null || true
-sleep 2
-
 cd "$REPO/agent"
 nohup setsid .venv/bin/langgraph dev --config langgraph.e2e.json --port "$PORT" --no-browser --no-reload > "$TMP_DIR/suite-server.log" 2>&1 &
 SRV=$!
@@ -46,8 +68,11 @@ echo "$SRV" > "$TMP_DIR/suite.pid"
 cd "$REPO"
 
 cleanup() {
-  kill -TERM -- -"$SRV" 2>/dev/null || true
+  # langgraph re-parents its API server into a new session, so the job's process
+  # group is not enough; match the suite config name and kill both.
+  pkill -TERM -f "langgraph dev --config langgraph.e2e.json" 2>/dev/null || true
   sleep 3
+  pkill -KILL -f "langgraph dev --config langgraph.e2e.json" 2>/dev/null || true
   rm -f "$REPO/agent/langgraph.e2e.json"
 }
 trap cleanup EXIT

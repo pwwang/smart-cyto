@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -241,6 +242,45 @@ def scenario_checks(sid: str, rec: dict, d: Path) -> dict:
             de_dir = d / "seurat_analysis-output" / "differential-output"
         checks["b1_per_contrast_files"] = len(list(de_dir.glob("de.*_vs_*.csv"))) >= 2
         checks["b1_latest_copy"] = (de_dir / "de.csv").is_file()
+
+    if sid == "report":
+        # R1 regressions: the report must render its citations, never leak artifact
+        # Markdown or on-disk paths, embed each figure once, and keep figures inside
+        # the narrative (the renderer caps long table cells too). A missing report
+        # fails every check — it is not a skip.
+        report = d / "seurat_analysis-output" / "report.html"
+        try:
+            html = report.read_text() if report.is_file() else ""
+        except OSError:
+            html = ""
+        has_report = bool(html)
+
+        checks["report_no_unrendered_directives"] = has_report and "![" not in html
+
+        srcs = re.findall(r'src="([^"]*)"', html)
+        checks["report_no_absolute_disk_paths"] = has_report and all(
+            s.startswith("/resource/") or s.startswith("data:") for s in srcs
+        )
+
+        fig_ids = re.findall(r'src="[^"]*/seurat_analysis-output/([^"/]+\.png)"', html)
+        fig_counts = {f: fig_ids.count(f) for f in set(fig_ids)}
+        checks["report_no_duplicate_figures"] = has_report and all(
+            n == 1 for n in fig_counts.values()
+        )
+
+        insights = html.find("<h2>Biological insights</h2>")
+        end = html.rfind("</body>")
+        checks["report_figures_are_inline"] = (
+            has_report
+            and insights != -1
+            and "<figure" in html[insights:end if end != -1 else len(html)]
+        )
+
+        cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", html, re.S)
+        cell_text = [re.sub(r"<[^>]+>", "", c) for c in cells]
+        checks["report_cells_bounded"] = has_report and all(
+            len(t) <= 400 for t in cell_text
+        )
 
     return checks
 
