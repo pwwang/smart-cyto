@@ -16,8 +16,15 @@ The table is written to `enrichment-output/<geneset>.csv` (default name
 `enrichment.csv`). The object is not modified; the run is recorded as
 `RunEnrichment` in `commands`.
 
-biopipen ships no gene sets: `dbs` must come from a gene-set function
-(`list_enrichment_gene_sets`) or a local gene-set file.
+Gene sets come from a `biopipen.utils` gene-set function
+(`list_enrichment_gene_sets`), an `enrichit` built-in database name (or a
+list of names), any Enrichr library name, or a local `.gmt` file.
+
+`enrichit` ships these offline databases (no download): `BioCarta_2016`,
+`GO_Biological_Process_2025`, `GO_Cellular_Component_2025`,
+`GO_Molecular_Function_2025`, `KEGG_2021_Human`, `MSigDB_Hallmark_2020`,
+`Reactome_Pathways_2024`, `WikiPathways_2024_Human`. Any other plain name
+is fetched from Enrichr on demand.
 
 ## Arguments
 
@@ -25,10 +32,20 @@ biopipen ships no gene sets: `dbs` must come from a gene-set function
 
 - **userlist** (REQUIRED) — The genes to test. In `params`: a JSON array of
   gene names, `"from:<geneset>"` (the gene list `run_de` wrote for that
-  group), or `"file:<path>"` (one gene per line).
+  group), `"file:<path>"` (one gene per line), or
+  `"de:<csv_filename>"` for a `differential-output` DE table. Add `:up` or
+  `:down` to keep only up- or down-regulated genes:
+  `"de:de.Olg@A_vs_B.csv:down"`. A `de:` input keeps significant DEGs
+  (`p_val_adj < 0.05` and `abs(avg_log2FC) > 0.5`; `:up` uses
+  `avg_log2FC > 0.5`, `:down` uses `avg_log2FC < -0.5`), sorted by
+  `p_val_adj` ascending, and extracts the `gene` column. The filename is a
+  plain name inside `differential-output` — no path components.
 
 - **dbs** (REQUIRED) — The gene sets: a JSON object of `term -> [genes]`,
-  or a list of such objects = several collections (each must be named). Or
+  a list of such objects = several collections (each must be named); a
+  built-in database name such as `"GO_Biological_Process_2025"` or
+  `"KEGG_2021_Human"`, a list of names
+  (`["GO_Biological_Process_2025", "KEGG_2021_Human"]`), or
   `"file:<path>"` for a `.gmt` file (term TAB gene TAB gene …, one term per
   line); the collection is named after the file.
 
@@ -54,6 +71,9 @@ biopipen ships no gene sets: `dbs` must come from a gene-set function
 
 The **`top_n`** tool argument (not in `params`) keeps only the first N
 genes of `userlist` — useful for a full marker table, e.g. the top 100.
+It applies to every `userlist` source (JSON array, `from:`, `file:` and
+`de:`); a `de:` list is ordered by `p_val_adj` before the cutoff, so
+`top_n` selects the most significant DEGs.
 
 ## Returns
 

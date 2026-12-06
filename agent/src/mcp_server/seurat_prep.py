@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -745,6 +746,20 @@ def _r_lit(value) -> str:
     return json.dumps(str(value))
 
 
+def _read_scratch(var: str) -> str:
+    """Read a per-call R result and best-effort remove its scratch name.
+
+    The read and the ``rm`` are one daemon evaluation, so concurrent calls
+    cannot interleave between reading their result and clearing it. Each
+    call uses its own name, so one call never clobbers another's result.
+    """
+    return (
+        f"r:local({{ .smartcyto_res <- {var}; "
+        f"try(rm(list = {_r_str(var)}, envir = .GlobalEnv), silent = TRUE); "
+        f".smartcyto_res }})"
+    )
+
+
 def _analysis_setup(qs2_file: Path, code: str = "") -> str:
     """R setup for the analysis tools: the helpers, then the call.
 
@@ -780,6 +795,20 @@ def _stage_error(tool: str, e: Exception) -> dict:
 
 _SEURAT_FUNCTIONS = Path(__file__).parent / "seurat" / "functions.json"
 
+# enrichit::FetchGMT ships these offline libraries; any other plain name is an
+# Enrichr library fetched on demand. A "file:<path>" value is passed through
+# as a path instead (RunEnrichment treats a character vector as GMT locations).
+_ENRICHIT_DATABASES = (
+    "BioCarta_2016",
+    "GO_Biological_Process_2025",
+    "GO_Cellular_Component_2025",
+    "GO_Molecular_Function_2025",
+    "KEGG_2021_Human",
+    "MSigDB_Hallmark_2020",
+    "Reactome_Pathways_2024",
+    "WikiPathways_2024_Human",
+)
+
 
 @mcp.tool()
 def get_de_args() -> str:
@@ -809,23 +838,24 @@ def get_de_args() -> str:
 def list_enrichment_gene_sets() -> list[str]:
     """List the gene-set collections this server can use for ``run_enrichment``.
 
-    Each is a ``biopipen.utils`` function that returns a gene set on the
-    session's object. The result of the listed function (obtained with
-    ``call_seurat_function`` on the main server) is passed to
-    ``run_enrichment``'s ``dbs``. biopipen ships no gene sets of its own, so
-    a gene-set file (e.g. a `.gmt`: term TAB gene TAB gene ...) can be used
-    instead — see ``get_enrichment_args``.
+    Each is either a ``biopipen.utils`` function that returns a gene set on
+    the session's object, an ``enrichit`` built-in database (offline, no
+    download), or any other Enrichr library name. The result of a gene-set
+    function (obtained with ``call_seurat_function`` on the main server) is
+    passed to ``run_enrichment``'s ``dbs``; a built-in database name (or a
+    list of names) can be passed directly.
 
     Returns:
-        The function names available as gene-set sources.
+        The gene-set sources available to ``run_enrichment``.
     """
-    if not _SEURAT_FUNCTIONS.exists():
-        return []
-    with _SEURAT_FUNCTIONS.open() as fh:
-        return sorted(
-            name for name in json.load(fh)
-            if "geneset" in name.lower() or "msig" in name.lower()
-        )
+    names = set(_ENRICHIT_DATABASES)
+    if _SEURAT_FUNCTIONS.exists():
+        with _SEURAT_FUNCTIONS.open() as fh:
+            names.update(
+                name for name in json.load(fh)
+                if "geneset" in name.lower() or "msig" in name.lower()
+            )
+    return sorted(names)
 
 
 @mcp.tool()
@@ -990,7 +1020,14 @@ async def run_de(
         + [f"{k} = {_r_lit(v)}" for k, v in r_args.items() if k != "group_by"]
         + ([f"selection = {_r_str(geneset)}"] if geneset else [])
     )
-    code = f"de_result <- smartcyto_de(\n  seurat_obj, {_r_str(qs2_file)},\n    {call}\n)\n"
+    # A per-call name: parallel contrasts share this daemon's .GlobalEnv, so
+    # a fixed `de_result` let the last-started call overwrite the summary
+    # every other call read back.
+    res_var = f".smartcyto_de_res_{uuid.uuid4().hex[:12]}"
+    code = (
+        f"{res_var} <- smartcyto_de(\n"
+        f"  seurat_obj, {_r_str(qs2_file)},\n    {call}\n)\n"
+    )
 
     try:
         # `.setup` evaluates the code and returns NULL, so the summary the
@@ -1006,7 +1043,7 @@ async def run_de(
         )
         result = await call_rfunction(
             rfunction="identity",
-            args={"x": "r:de_result"},
+            args={"x": _read_scratch(res_var)},
             tag="seurat_analysis",
             session_id=session_id,
         )
@@ -1057,19 +1094,24 @@ async def run_enrichment(
     Args:
         session_id: Session ID provided in your task description.
         params: JSON string of the enrichment arguments:
-            - ``userlist`` (required) — the genes to test: a JSON array, or
+            - ``userlist`` (required) — the genes to test: a JSON array,
               ``"from:<geneset>"`` for ``enrichment-input/<geneset>.csv``
-              from ``run_de``, or ``"file:<path>"`` for a one-gene-per-line
-              file.
+              from ``run_de``, ``"file:<path>"`` for a one-gene-per-line
+              file, or ``"de:<csv_filename>[:up|:down]"`` for a
+              ``differential-output`` contrast table (significant DEGs,
+              optionally up- or down-regulated only).
             - ``dbs`` (required) — the gene sets: a JSON object of term ->
-              genes (a list of such objects = several collections), or
-              ``"file:<path>"`` for a ``.gmt``.
+              genes (a list of such objects = several collections), a
+              built-in database name from ``list_enrichment_gene_sets`` (or
+              a list of names), or ``"file:<path>"`` for a ``.gmt``.
             - ``style`` (``"enrichr"`` default, or ``"clusterProfiler"``),
               ``method``, ``padjust_method``, ``background``.
         geneset: Short name of the analysis (default ``enrichment``); names
             ``enrichment-output/<geneset>.csv``.
         top_n: Number of leading genes of ``userlist`` to test — useful
-            after a full marker table, e.g. the top 200. 0: all genes.
+            after a full marker table, e.g. the top 200. Applies to every
+            ``userlist`` source; ``de:`` lists are ranked by ``p_val_adj``.
+            0: all genes.
 
     Returns:
         Dict with status and content keys. ``content`` carries
@@ -1112,34 +1154,83 @@ async def run_enrichment(
         return _no_seurat_object(session_id, "run_enrichment")
 
     def _r_value(key: str) -> str:
-        """R code producing the argument: a JSON value, or a file (from:
-        = the gene column of a run_de output; file: = one gene per line).
+        """R code producing the argument: a JSON value, a gene-list source
+        (``from:``, ``file:``, ``de:``), or a database name/GMT path.
 
         JSON is not R syntax (``{`` does not start an object), so the JSON
         text is decoded by jsonlite: a JSON array becomes a character
         vector (``userlist``) and an object of term -> genes a named list
-        (``dbs``).
+        (``dbs``). ``top_n`` slices the resulting ``userlist`` vector —
+        jsonlite has no ``top_n`` argument, and the limit applies to every
+        source, not just JSON arrays.
         """
         value = r_args[key]
+        limit = key == "userlist" and top_n > 0
+
+        def head(expr: str) -> str:
+            return f"utils::head({expr}, {int(top_n)})" if limit else expr
+
         if isinstance(value, str) and value.startswith("from:"):
             path = wdir / "enrichment-input" / f"{value[len('from:'):]}.csv"
-            return f"read.csv({_r_str(path)})$gene"
+            return head(f"read.csv({_r_str(path)})$gene")
         if isinstance(value, str) and value.startswith("file:"):
-            return f"readLines({_r_str(value[len('file:'):])})"
-        top = f", top_n = {int(top_n)}" if key == "userlist" and top_n else ""
-        return (
+            path = value[len("file:"):]
+            # RunEnrichment treats a character vector as GMT locations, so a
+            # database file stays a path; a userlist file is gene lines.
+            if key == "dbs":
+                return _r_str(path)
+            return head(f"readLines({_r_str(path)})")
+        if (
+            isinstance(value, str)
+            and key == "userlist"
+            and value.startswith("de:")
+        ):
+            spec = value[len("de:"):]
+            direction = ""
+            if spec.endswith(":up"):
+                direction, spec = "up", spec[:-3]
+            elif spec.endswith(":down"):
+                direction, spec = "down", spec[:-5]
+            parts = Path(spec.replace("\\", "/"))
+            if parts.name in ("", ".", "..") or len(parts.parts) != 1:
+                raise ValueError(
+                    "`userlist` `de:` input must name a file in "
+                    "`differential-output` (no path components)."
+                )
+            path = wdir / "differential-output" / parts.name
+            if direction == "up":
+                significant = "x$p_val_adj < 0.05 & x$avg_log2FC > 0.5"
+            elif direction == "down":
+                significant = "x$p_val_adj < 0.05 & x$avg_log2FC < -0.5"
+            else:
+                significant = "x$p_val_adj < 0.05 & abs(x$avg_log2FC) > 0.5"
+            expr = (
+                f"local({{ x <- read.csv({_r_str(path)}, check.names = FALSE); "
+                f"x <- x[{significant}, , drop = FALSE]; "
+                f"x <- x[order(x$p_val_adj), , drop = FALSE]; "
+                f"x$gene }})"
+            )
+            return head(expr)
+        return head(
             f"jsonlite::fromJSON({_r_str(json.dumps(value))}, "
-            f"simplifyVector = TRUE{top})"
+            f"simplifyVector = TRUE)"
         )
 
     out_csv = wdir / "enrichment-output" / f"{name}.csv"
-    call = ",\n    ".join(
-        [f"out_csv = {_r_str(out_csv)}"]
-        + [f"{k} = {_r_value(k)}" for k in ("userlist", "dbs")]
-        + [f"{k} = {_r_lit(v)}" for k, v in r_args.items() if k not in ("userlist", "dbs")]
-    )
+    try:
+        call = ",\n    ".join(
+            [f"out_csv = {_r_str(out_csv)}"]
+            + [f"{k} = {_r_value(k)}" for k in ("userlist", "dbs")]
+            + [f"{k} = {_r_lit(v)}" for k, v in r_args.items() if k not in ("userlist", "dbs")]
+        )
+    except ValueError as e:
+        return {"status": "error", "content": str(e)}
+
+    # Per-call name so parallel enrichment calls cannot clobber each other's
+    # result in the shared daemon .GlobalEnv (same race as run_de).
+    res_var = f".smartcyto_enrich_res_{uuid.uuid4().hex[:12]}"
     code = (
-        f"enrichment_result <- smartcyto_enrichment(\n"
+        f"{res_var} <- smartcyto_enrichment(\n"
         f"  seurat_obj, {_r_str(qs2_file)},\n    {call}\n)\n"
     )
 
@@ -1155,7 +1246,7 @@ async def run_enrichment(
         )
         result = await call_rfunction(
             rfunction="identity",
-            args={"x": "r:enrichment_result"},
+            args={"x": _read_scratch(res_var)},
             tag="seurat_analysis",
             session_id=session_id,
         )
