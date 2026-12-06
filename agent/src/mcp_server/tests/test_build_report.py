@@ -9,6 +9,8 @@ missing artifact is reported rather than failing the call.
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -483,3 +485,124 @@ async def test_missing_artifacts_are_reported_not_fatal(session_id):
     assert any("cell_types.json" in name for name in missing)
     assert any("de.csv" in name for name in missing)
     assert (root / "seurat_analysis-output" / "report.html").exists()
+
+
+# -- Figures ---------------------------------------------------------------
+
+CALLS_SCHEMA = """
+CREATE TABLE calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    function TEXT NOT NULL,
+    args TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    result TEXT
+)
+"""
+
+
+def seed_figures(root: Path, names: list[str]) -> None:
+    out = root / "seurat_analysis-output"
+    out.mkdir(exist_ok=True)
+    for name in names:
+        (out / name).write_bytes(b"\x89PNG")
+
+
+def seed_plot_calls(root: Path, calls: list[tuple[int, str, dict]]) -> None:
+    """Create the daemon's calls DB with the given (id, function, args) rows."""
+    conn = sqlite3.connect(root / "seurat_analysis.db")
+    conn.execute(CALLS_SCHEMA)
+    conn.executemany(
+        "INSERT INTO calls (id, function, args, status, result)"
+        " VALUES (?, ?, ?, 'done', ?)",
+        [(call_id, fn, json.dumps(args), "plot:///x.png")
+         for call_id, fn, args in calls],
+    )
+    conn.commit()
+    conn.close()
+
+
+def figure_names(html: str) -> list[str]:
+    return re.findall(r'<img src="[^"]*/([^/"]+)"', html)
+
+
+@pytest.mark.asyncio
+async def test_figures_are_embedded_in_numeric_call_id_order(session_id):
+    root = await workdir(session_id)
+    seed_figures(root, ["2.png", "10.png", "119.png"])
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    # HEAD's ``sorted()`` orders strings: 10, 119, 2.
+    assert figure_names(html) == ["2.png", "10.png", "119.png"]
+
+
+@pytest.mark.asyncio
+async def test_non_numeric_figure_name_sorts_after_numeric_ones(session_id):
+    root = await workdir(session_id)
+    seed_figures(root, ["2.png", "10.png", "qc_summary.png"])
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert figure_names(html) == ["2.png", "10.png", "qc_summary.png"]
+
+
+@pytest.mark.asyncio
+async def test_only_plot_calls_recorded_in_the_db_are_embedded(session_id):
+    root = await workdir(session_id)
+    seed_figures(root, ["2.png", "10.png", "119.png"])
+    seed_plot_calls(root, [
+        (10, "scplotter::CellDimPlot",
+         {"reduction": "umap", "group_by": "celltype"}),
+        (119, "scplotter::EnrichmentPlot", {"data": "r:read.csv('x.csv')"}),
+    ])
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert figure_names(html) == ["10.png", "119.png"]
+    assert "2.png" not in html
+    assert "may include intermediate renders" not in html
+
+
+@pytest.mark.asyncio
+async def test_replot_keeps_only_the_latest_render(session_id):
+    root = await workdir(session_id)
+    seed_figures(root, ["10.png", "11.png", "12.png"])
+    seed_plot_calls(root, [
+        (10, "scplotter::EnrichmentPlot",
+         {"data": "r:read.csv('x.csv')", "devpars": {"width": 9}}),
+        (11, "scplotter::MarkersPlot", {"markers": "r:read.csv('de.csv')"}),
+        (12, "scplotter::EnrichmentPlot",
+         {"data": "r:read.csv('x.csv')", "devpars": {"width": 12}}),
+    ])
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    # The same figure re-rendered at id 12 supersedes id 10.
+    assert figure_names(html) == ["11.png", "12.png"]
+    assert "10.png" not in html
+
+
+@pytest.mark.asyncio
+async def test_unreadable_db_falls_back_to_all_figures(session_id):
+    root = await workdir(session_id)
+    seed_figures(root, ["2.png", "10.png"])
+    (root / "seurat_analysis.db").write_bytes(b"not a database")
+
+    result = await main.build_report(session_id=session_id)
+
+    assert result["status"] == "success"
+    html = (root / "seurat_analysis-output" / "report.html").read_text()
+    assert figure_names(html) == ["2.png", "10.png"]
+    assert "may include intermediate renders" in html

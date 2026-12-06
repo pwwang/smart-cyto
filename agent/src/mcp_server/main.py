@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 from pathlib import Path
 from functools import lru_cache
 
@@ -1437,6 +1438,78 @@ def _report_source(path: Path | str) -> str:
     return f'<p class="src">Source: <code>{html_lib.escape(str(path))}</code></p>'
 
 
+# Arguments that determine *what* a plot shows. Everything else the daemon
+# records (devpars, palette, labels, cutoffs, …) only changes its rendering,
+# so two calls with the same content arguments are one figure re-plotted.
+_PLOT_CONTENT_ARGS = (
+    "data", "markers", "features", "ident", "group_by", "reduction", "frac",
+    "code",
+)
+
+
+def _report_figure_key(path: Path) -> tuple:
+    """Numeric call-id PNGs first (2 < 10), named PNGs after, by name."""
+    stem = path.stem
+    return (0, int(stem), "") if stem.isdigit() else (1, 0, stem)
+
+
+def _report_plot_signature(function: str, args_json: str) -> tuple:
+    try:
+        args = json.loads(args_json)
+    except (TypeError, json.JSONDecodeError):
+        return (function, args_json)
+    if not isinstance(args, dict):
+        return (function, args_json)
+    content = {key: args[key] for key in _PLOT_CONTENT_ARGS if key in args}
+    if not content:
+        return (function, args_json)
+    return (function, json.dumps(content, sort_keys=True, default=str))
+
+
+def _report_plot_call_ids(wdir: Path) -> list[int] | None:
+    """The final plot-render call ids from the daemon DB, or ``None``.
+
+    Each plot call writes ``<call_id>.png``. Re-plots share a content
+    signature, so only the highest id of each signature is kept. ``None``
+    means the DB could not be read; an empty list means it recorded no plots.
+    Either way the caller falls back to every PNG rather than dropping
+    figures.
+    """
+    db_path = wdir / "seurat_analysis.db"
+    try:
+        conn = sqlite3.connect(
+            db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5
+        )
+        try:
+            rows = conn.execute(
+                "SELECT id, function, args FROM calls"
+                " WHERE status = 'done' AND result LIKE '%plot://%'"
+                " ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+
+    latest: dict[tuple, int] = {}
+    for call_id, function, args_json in rows:
+        latest[_report_plot_signature(function, args_json)] = int(call_id)
+    return sorted(latest.values())
+
+
+def _report_figures(out_dir: Path, wdir: Path) -> tuple[list[Path], bool]:
+    """Select the final figure set; second item says whether it fell back."""
+    figures = sorted(out_dir.glob("*.png"), key=_report_figure_key)
+    call_ids = _report_plot_call_ids(wdir)
+    if not call_ids:
+        return figures, True
+    by_id = {int(path.stem): path for path in figures if path.stem.isdigit()}
+    selected = [by_id[call_id] for call_id in call_ids if call_id in by_id]
+    if not selected:
+        return figures, True
+    return selected, False
+
+
 _STAGE_COMMAND_HINTS = {
     "qc": ("PerformSeuratQC",),
     "contamination": ("Contamination",),
@@ -1775,9 +1848,14 @@ async def build_report(
             missing.append("enrichment-output/*.csv")
 
     # -- Figures and the QC report ------------------------------------------
-    figures = sorted(out_dir.glob("*.png"))
+    figures, figure_fallback = _report_figures(out_dir, wdir)
     if figures:
         body.append("<h2>Figures</h2>")
+        if figure_fallback:
+            body.append(
+                '<p class="note">Figure selection fell back to every PNG in '
+                "the output directory; it may include intermediate renders.</p>"
+            )
         for path in figures:
             url = _report_resource_url(path, wdir, session_id)
             body.append(
@@ -1785,7 +1863,8 @@ async def build_report(
                 f'alt="{html_lib.escape(path.name)}">'
                 f"<figcaption>{html_lib.escape(path.name)}</figcaption></figure>"
             )
-        body.append(_report_source(out_dir / "*.png"))
+        selected = ", ".join(path.name for path in figures)
+        body.append(_report_source(out_dir / f"{{{selected}}}"))
         sections.append("figures")
     else:
         missing.append("seurat_analysis-output/*.png")
