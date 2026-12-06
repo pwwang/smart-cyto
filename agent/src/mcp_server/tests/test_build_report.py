@@ -606,3 +606,322 @@ async def test_unreadable_db_falls_back_to_all_figures(session_id):
     html = (root / "seurat_analysis-output" / "report.html").read_text()
     assert figure_names(html) == ["2.png", "10.png"]
     assert "may include intermediate renders" in html
+
+
+# -- Inline artifact directives in the narrative ---------------------------
+
+def read_report(root: Path) -> str:
+    return (root / "seurat_analysis-output" / "report.html").read_text()
+
+
+def section_after(html: str, heading: str) -> str:
+    """The HTML between ``<h2>{heading}</h2>`` and the next ``<h2>``."""
+    _, rest = html.split(f"<h2>{heading}</h2>", 1)
+    return rest.split("<h2>", 1)[0]
+
+
+@pytest.mark.asyncio
+async def test_inline_figure_renders_where_the_narrative_mentions_it(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    seed_figures(root, ["173.png"])
+
+    narrative = (
+        "Before the figure.\n\n"
+        "![Fig 1a](figure:173.png)\n\n"
+        "After the figure."
+    )
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    figure = re.search(
+        r'<figure><img src="[^"]*173\.png"[^>]*>.*?</figure>', html, re.S
+    )
+    assert figure, "the inline figure was not rendered"
+    block = figure.group(0)
+    assert 'src="/resource/.smart-cyto/' in block
+    assert "<figcaption>Fig 1a</figcaption>" in block
+    # Positioned between the two paragraphs that surround it, not appended.
+    assert html.index("Before the figure.") < figure.start()
+    assert figure.end() < html.index("After the figure.")
+
+
+@pytest.mark.asyncio
+async def test_inline_de_table_is_not_repeated_in_the_trailing_section(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    (root / "differential-output" / "de.X@A_vs_B.csv").write_text(DE)
+
+    narrative = "Intro.\n\n![DE](de:de.X@A_vs_B.csv)\n\nOutro."
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    narrative_section = section_after(html, "Biological insights")
+    assert "<table>" in narrative_section
+    assert "differential-output/de.X@A_vs_B.csv" in narrative_section
+    # The referenced contrast is not repeated in the trailing section.
+    trailing = section_after(html, "Differential expression")
+    assert "de.X@A_vs_B.csv" not in trailing
+    assert "de.csv" in trailing
+
+
+@pytest.mark.asyncio
+async def test_inline_de_reference_leaves_other_de_files_listed(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    de_dir = root / "differential-output"
+    (de_dir / "de.A_vs_B.csv").write_text(DE)
+    (de_dir / "de.C_vs_D.csv").write_text(DE)
+
+    narrative = "![DE](de:de.A_vs_B.csv)"
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    trailing = section_after(read_report(root), "Differential expression")
+    assert "de.A_vs_B.csv" not in trailing
+    assert "de.C_vs_D.csv" in trailing
+    assert "de.csv" in trailing
+
+
+@pytest.mark.asyncio
+async def test_inline_artifacts_can_empty_a_trailing_section(session_id):
+    root = await workdir(session_id)
+    seed_session(root, full=False)
+    (root / "differential-output").mkdir()
+    (root / "differential-output" / "de.only.csv").write_text(DE)
+
+    result = await main.build_report(
+        narrative="![DE](de:de.only.csv)", session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    assert "<h2>Differential expression</h2>" not in html
+    assert "differential" not in result["content"]["sections"]
+    # The referenced artifact was not misreported as missing.
+    assert "differential-output/de.csv" not in result["content"]["missing"]
+
+
+@pytest.mark.asyncio
+async def test_unsafe_artifact_references_are_rejected_not_read(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    narrative = (
+        "![x](figure:../seurat_object.qs2)\n\n"
+        "![x](figure:/etc/passwd)\n\n"
+        "![x](de:..%2F..%2Ffoo.csv)"
+    )
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    assert html.count('<p class="note">Missing artifact: ') == 3
+    assert "root:x:" not in html
+    assert 'alt="x"' not in html
+
+
+@pytest.mark.asyncio
+async def test_missing_inline_figure_yields_note_not_error(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    narrative = "Before.\n\n![x](figure:99999.png)\n\nAfter."
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    assert '<p class="note">Missing artifact: figure:99999.png</p>' in html
+    assert html.index("Before.") < html.index('Missing artifact: figure:99999.png')
+    assert html.index('Missing artifact: figure:99999.png') < html.index("After.")
+
+
+def test_report_markdown_without_resolver_is_unchanged():
+    text = "Before.\n\n![x](figure:1.png)\n\nAfter."
+    rendered = main._report_markdown(text)
+    assert rendered == main._report_markdown(text, resolver=None)
+    # With no resolver the directive is ordinary narrative text, escaped.
+    assert "![x](figure:1.png)" in rendered
+
+
+def test_mid_sentence_directive_is_dropped_without_splitting_the_paragraph():
+    calls = []
+
+    def resolver(scheme, name):
+        calls.append((scheme, name))
+        return "<figure></figure>"
+
+    html = main._report_markdown(
+        "As shown ![x](figure:1.png) above.", resolver=resolver
+    )
+    assert "<p>" in html and "As shown" in html and "above." in html
+    assert "<br>" not in html
+    assert "figure:1.png" not in html
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_directives_lists_every_artifact_as_before(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    de_dir = root / "differential-output"
+    (de_dir / "de.A_vs_B.csv").write_text(DE)
+    (de_dir / "de.C_vs_D.csv").write_text(DE)
+    enrichment_dir = root / "enrichment-output"
+    enrichment_dir.mkdir()
+    (enrichment_dir / "sig.csv").write_text("term,p\nx,1\n")
+
+    result = await main.build_report(
+        narrative="Plain narrative.", session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    trailing = section_after(html, "Differential expression")
+    for name in ("de.A_vs_B.csv", "de.C_vs_D.csv", "de.csv"):
+        assert name in trailing
+    assert "sig.csv" in section_after(html, "Enrichment")
+    assert "<h2>Figures</h2>" in html
+
+
+def missing_artifact_notes(html: str) -> list[str]:
+    return re.findall(r'<p class="note">Missing artifact: .*?</p>', html)
+
+
+@pytest.mark.asyncio
+async def test_missing_inline_reference_is_noted_once(session_id):
+    """One failed reference is one note: the inline note, not also the footer."""
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative="Before.\n\n![x](figure:99999.png)\n\nAfter.",
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    notes = [note for note in missing_artifact_notes(html) if "99999.png" in note]
+    assert len(notes) == 1
+    narrative = section_after(html, "Biological insights")
+    assert "Unreadable artifacts" not in narrative
+    assert "artifact reference not found: figure:99999.png" not in html
+
+
+@pytest.mark.asyncio
+async def test_two_missing_inline_references_yield_two_notes_not_four(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative=(
+            "![a](figure:11111.png)\n\n![b](de:missing.csv)"
+        ),
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    notes = missing_artifact_notes(html)
+    assert len(notes) == 2
+    assert any("11111.png" in note for note in notes)
+    assert any("de:missing.csv" in note for note in notes)
+    assert "Unreadable artifacts" not in section_after(
+        html, "Biological insights"
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheme_less_traversal_is_a_note_not_literal_markdown(session_id):
+    """``![escape](../seurat_object.qs2)`` has no artifact scheme and used to
+    fall through to the paragraph branch, leaking the raw directive."""
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative="Before.\n\n![escape](../seurat_object.qs2)\n\nAfter.",
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    narrative = section_after(html, "Biological insights")
+    assert missing_artifact_notes(narrative)
+    assert "![" not in narrative
+    # The object was never opened as an image.
+    assert 'alt="escape"' not in html
+
+
+@pytest.mark.asyncio
+async def test_scheme_less_absolute_path_is_a_note_and_is_never_read(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative="Before.\n\n![absolute](/etc/passwd)\n\nAfter.",
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    narrative = section_after(html, "Biological insights")
+    assert missing_artifact_notes(narrative)
+    assert "![" not in narrative
+    assert "root:" not in html
+
+
+@pytest.mark.asyncio
+async def test_scheme_directive_traversal_is_a_note_and_is_never_read(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative="Before.\n\n![x](figure:../../etc/passwd)\n\nAfter.",
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success"
+    html = read_report(root)
+    narrative = section_after(html, "Biological insights")
+    assert missing_artifact_notes(narrative)
+    assert "![" not in narrative
+    assert "root:" not in html
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["../seurat_object.qs2", "/etc/passwd", "a\\b.png", "~/secrets"],
+)
+@pytest.mark.asyncio
+async def test_unsafe_scheme_less_targets_are_notes_not_literal(session_id, target):
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative=f"Before.\n\n![x]({target})\n\nAfter.", session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    narrative = section_after(read_report(root), "Biological insights")
+    assert missing_artifact_notes(narrative)
+    assert "![" not in narrative
+    assert "root:" not in narrative
+
+
+@pytest.mark.asyncio
+async def test_plain_markdown_image_is_not_an_artifact_directive(session_id):
+    """A scheme-less, safe filename is ordinary Markdown: escaped text, no note."""
+    root = await workdir(session_id)
+    seed_session(root)
+
+    result = await main.build_report(
+        narrative="Before.\n\n![alt](foo.png)\n\nAfter.", session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    narrative = section_after(read_report(root), "Biological insights")
+    assert "<p>![alt](foo.png)</p>" in narrative
+    assert not missing_artifact_notes(narrative)
+

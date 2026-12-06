@@ -1370,6 +1370,18 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 
+# ``![caption](scheme:name)`` — the schemes map to the session's artifact
+# directories. ``fig``/``enr`` are short aliases.
+_ARTIFACT_RE = re.compile(
+    r"!\[([^\]]*)\]\((figure|fig|de|enrichment|enr):([^)]+)\)"
+)
+# Any standalone image line, with the scheme parsed separately. A scheme-less
+# target that names a filesystem path (``../x``, ``/etc/passwd``, ``~/x``) is a
+# refused artifact reference, not prose, and must never reach the page raw.
+_ARTIFACT_LINE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)$")
+_ARTIFACT_TARGET_RE = re.compile(r"^(figure|fig|de|enrichment|enr):(.*)$")
+_FIGURE_SCHEMES = frozenset({"figure", "fig"})
+
 
 def _report_inline(text: str) -> str:
     """Inline Markdown for one line of narrative: ``code`` and ``**bold**``.
@@ -1391,7 +1403,7 @@ def _report_inline(text: str) -> str:
     return _BOLD_RE.sub(bold, escaped)
 
 
-def _report_markdown(text: str) -> str:
+def _report_markdown(text: str, resolver=None) -> str:
     """Escape the narrative and give it paragraph, list and heading structure.
 
     Headings keep their level, clamped to ``h2``-``h6``: the report already
@@ -1399,6 +1411,13 @@ def _report_markdown(text: str) -> str:
     ``h3`` and ``###`` becomes an ``h5``. Every level is rendered — an
     unhandled level falls through to a paragraph, which is how ``### Dataset-
     derived results`` reached the page as literal text beside a stray ``<br>``.
+
+    ``resolver``, when given, takes ``(scheme, name)`` and returns the HTML
+    for an artifact directive (``![caption](figure:119.png)``, ``fig:``,
+    ``de:``, ``enrichment:``/``enr:``) or ``None``. A directive that is the
+    whole paragraph becomes that HTML; one embedded in a sentence is dropped
+    so the surrounding text still reads as one paragraph. Without a resolver
+    no directive is recognised, so rendering is unchanged.
     """
     blocks = re.split(r"\n\s*\n", text.strip())
     out = []
@@ -1406,6 +1425,56 @@ def _report_markdown(text: str) -> str:
         lines = [line.strip() for line in block.splitlines() if line.strip()]
         if not lines:
             continue
+        if resolver is not None:
+            if len(lines) == 1:
+                directive = _ARTIFACT_LINE_RE.match(lines[0])
+                if directive:
+                    alt, target = directive.groups()
+                    scheme_directive = _ARTIFACT_TARGET_RE.match(target)
+                    if scheme_directive:
+                        scheme, name = scheme_directive.groups()
+                        resolved = resolver(scheme, name)
+                        label = f"{scheme}:{name}"
+                    elif _report_unsafe_target(target):
+                        # No artifact scheme, but the target is a filesystem
+                        # path. Render a note: emitting the line literally
+                        # would leak the raw directive into the page.
+                        scheme = name = None
+                        resolved, label = None, target
+                    else:
+                        # A plain image with a safe filename is ordinary
+                        # Markdown, not an artifact directive.
+                        resolved = label = None
+                    if label is not None:
+                        if resolved is None:
+                            out.append(
+                                '<p class="note">Missing artifact: '
+                                + html_lib.escape(label)
+                                + "</p>"
+                            )
+                        else:
+                            if scheme in _FIGURE_SCHEMES and resolved.endswith(
+                                "</figure>"
+                            ):
+                                caption = alt.strip() or name
+                                resolved = (
+                                    resolved[: -len("</figure>")]
+                                    + f"<figcaption>{html_lib.escape(caption)}"
+                                    "</figcaption></figure>"
+                                )
+                            out.append(resolved)
+                        continue
+            # A directive mid-sentence resolves to nothing; splitting the
+            # paragraph around it would break the prose.
+            lines = [
+                line
+                for line in (
+                    _ARTIFACT_RE.sub("", line).strip() for line in lines
+                )
+                if line
+            ]
+            if not lines:
+                continue
         if all(line.startswith(("- ", "* ")) for line in lines):
             items = "".join(
                 f"<li>{_report_inline(line[2:])}</li>" for line in lines
@@ -1553,6 +1622,31 @@ def _report_resource_url(path: Path, wdir: Path, session_id: str) -> str:
     return "/resource/.smart-cyto/" + session_id + "/" + rel.as_posix()
 
 
+def _report_safe_name(name: str) -> bool:
+    """Whether a directive may name a file directly inside its scheme's dir."""
+    if not name or ".." in name or "~" in name:
+        return False
+    if name.startswith(("/", "\\")) or "/" in name or "\\" in name:
+        return False
+    return not re.match(r"^[A-Za-z]:", name)
+
+
+def _report_unsafe_target(target: str) -> bool:
+    """Whether a scheme-less image target names a filesystem path.
+
+    ``![alt](foo.png)`` is ordinary Markdown. ``../x``, ``/etc/passwd``,
+    ``a\\b.png`` and ``~/x`` are refused artifact references: rendering them
+    as prose would leak the path into the report.
+    """
+    return (
+        target.startswith(("/", "\\", "~", "./", "../"))
+        or ".." in target
+        or "\\" in target
+        or "~" in target
+        or bool(re.match(r"^[A-Za-z]:", target))
+    )
+
+
 def _report_de_label(name: str) -> str:
     """Human label for a DE result filename (the filename only, never the CSV).
 
@@ -1652,6 +1746,65 @@ async def build_report(
     problems: list[str] = []
     body: list[str] = []
     heading = html_lib.escape(title or "Smart-Cyto analysis report")
+
+    # Inline artifacts the narrative pulls into its own flow. Resolving the
+    # narrative first records which artifacts it consumed, so the trailing
+    # Sections below can leave those out. The rendered narrative is appended
+    # later, at its usual place in the page.
+    artifact_dirs = {
+        "figure": out_dir,
+        "fig": out_dir,
+        "de": wdir / "differential-output",
+        "enrichment": wdir / "enrichment-output",
+        "enr": wdir / "enrichment-output",
+    }
+    consumed_artifacts: set[Path] = set()
+
+    def resolve_artifact(scheme: str, name: str) -> str | None:
+        """HTML for one inline artifact directive, or ``None`` when unusable.
+
+        An unresolved directive is reported once, in the narrative, by
+        ``_report_markdown`` — never also through ``problems``, which is for
+        genuinely unrelated failures (unreadable sidecars and CSVs).
+        """
+        directory = artifact_dirs.get(scheme)
+        if directory is None or not _report_safe_name(name):
+            return None
+        try:
+            path = (directory / name).resolve()
+            path.relative_to(directory.resolve())
+        except (OSError, ValueError):
+            return None
+        if not path.is_file():
+            return None
+
+        consumed_artifacts.add(path)
+        if scheme in _FIGURE_SCHEMES:
+            url = _report_resource_url(path, wdir, session_id)
+            return (
+                f'<figure><img src="{html_lib.escape(url)}" '
+                f'alt="{html_lib.escape(name)}"></figure>'
+            )
+        try:
+            all_rows = _report_rows(path)
+        except Exception:
+            return None
+        if scheme == "de":
+            rows = sorted(all_rows, key=_report_sort_key)[:10]
+            headers = list(rows[0].keys()) if rows else []
+            return _report_table(headers, rows) + "\n" + _report_source(path)
+        rows = all_rows[:10]
+        headers = list(rows[0].keys()) if rows else []
+        return (
+            _report_table(headers, rows)
+            + "\n"
+            + _report_source(path)
+            + f"<p>{len(all_rows)} row(s); top 10 shown.</p>"
+        )
+
+    narrative_html = ""
+    if narrative.strip():
+        narrative_html = _report_markdown(narrative, resolver=resolve_artifact)
 
     # -- Object overview and the commands timeline (the provenance) ----------
     sidecar_path = active_sidecar_path(wdir)
@@ -1789,7 +1942,7 @@ async def build_report(
 
     # -- Differential expression and enrichment: top rows only --------------
     de_dir = wdir / "differential-output"
-    de_files = sorted(
+    de_candidates = sorted(
         (
             path
             for path in de_dir.glob("de*.csv")
@@ -1800,7 +1953,11 @@ async def build_report(
     )
     # The shared "latest run" copy goes last so it does not lead the section.
     if (de_dir / "de.csv").exists():
-        de_files.append(de_dir / "de.csv")
+        de_candidates.append(de_dir / "de.csv")
+    # Artifacts the narrative already rendered inline are not repeated here.
+    de_files = [
+        path for path in de_candidates if path.resolve() not in consumed_artifacts
+    ]
     if de_files:
         body.append("<h2>Differential expression</h2>")
         for path in de_files:
@@ -1817,14 +1974,19 @@ async def build_report(
             except Exception as e:
                 problems.append(f"differential-output/{path.name} unreadable: {e}")
         sections.append("differential")
-    else:
+    elif not de_candidates:
         # The tool creates this directory when it runs, so its absence means
         # differential expression was never attempted — not that it is missing.
         if de_dir.exists():
             missing.append("differential-output/de.csv")
 
     enrichment_dir = wdir / "enrichment-output"
-    enrichment_files = sorted(enrichment_dir.glob("*.csv"))
+    enrichment_candidates = sorted(enrichment_dir.glob("*.csv"))
+    enrichment_files = [
+        path
+        for path in enrichment_candidates
+        if path.resolve() not in consumed_artifacts
+    ]
     if enrichment_files:
         body.append("<h2>Enrichment</h2>")
         for path in enrichment_files:
@@ -1841,14 +2003,17 @@ async def build_report(
             except Exception as e:
                 problems.append(f"{path.name} unreadable: {e}")
         sections.append("enrichment")
-    else:
+    elif not enrichment_candidates:
         # Same rule as DE: a directory that was never created means the
         # analysis was not requested.
         if enrichment_dir.exists():
             missing.append("enrichment-output/*.csv")
 
     # -- Figures and the QC report ------------------------------------------
-    figures, figure_fallback = _report_figures(out_dir, wdir)
+    all_figures, figure_fallback = _report_figures(out_dir, wdir)
+    figures = [
+        path for path in all_figures if path.resolve() not in consumed_artifacts
+    ]
     if figures:
         body.append("<h2>Figures</h2>")
         if figure_fallback:
@@ -1866,7 +2031,7 @@ async def build_report(
         selected = ", ".join(path.name for path in figures)
         body.append(_report_source(out_dir / f"{{{selected}}}"))
         sections.append("figures")
-    else:
+    elif not all_figures:
         missing.append("seurat_analysis-output/*.png")
 
     qc_path = out_dir / "qc_report.html"
@@ -1978,7 +2143,7 @@ async def build_report(
         )
     if narrative.strip():
         body.append("<h2>Biological insights</h2>")
-        body.append(_report_markdown(narrative))
+        body.append(narrative_html)
         sections.append("narrative")
 
     if missing:
