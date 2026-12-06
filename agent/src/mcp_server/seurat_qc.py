@@ -31,7 +31,7 @@ from src.mcp_server import http
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
-    samples_table_path, call_rfunction, workdir, is_remote_rna,
+    active_qs2_path, samples_table_path, call_rfunction, workdir, is_remote_rna,
 )
 
 mcp = FastMCP(
@@ -345,6 +345,15 @@ async def load_seurat(
 
     persisted = qs2_file.exists()
     if persisted:
+        # Remove any stale subset artifacts so a fresh load is never shadowed.
+        for stale in (
+            wdir / "seurat_object_subset.qs2",
+            wdir / "seurat_object_subset.json",
+        ):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         note = (
             f"The loaded Seurat object ({result['n_samples']} sample(s), "
             f"{result['n_cells']} cells) was saved to seurat_object.qs2 "
@@ -408,7 +417,7 @@ async def run_qc(
     if rejection:
         return rejection
 
-    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    qs2_file = active_qs2_path(await workdir(session_id))
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "run_qc")
     r_args["object"] = "r:seurat_obj"
@@ -466,7 +475,7 @@ async def run_contam_correction(
     if rejection:
         return rejection
 
-    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    qs2_file = active_qs2_path(await workdir(session_id))
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "run_contam_correction")
     r_args["object"] = "r:seurat_obj"
@@ -524,7 +533,7 @@ async def run_doublet_detection(
     if rejection:
         return rejection
 
-    qs2_file = (await workdir(session_id)) / "seurat_object.qs2"
+    qs2_file = active_qs2_path(await workdir(session_id))
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "run_doublet_detection")
     r_args["object"] = "r:seurat_obj"
@@ -652,7 +661,7 @@ async def run_qc_report(
     qc_report_r = Path(__file__).parent / "qc_report.R"
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     # Resolve the grouping once and use it everywhere below — table, plots
     # and HTML header must never disagree about how the data is grouped.
     group = group_by or "Sample"

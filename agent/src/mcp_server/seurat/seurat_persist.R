@@ -73,6 +73,11 @@ smartcyto_save_seurat <- function(qs2_file, stage = "modified") {
     file.info(qs2_file)$mtime,
     envir = .GlobalEnv
   )
+  assign(
+    ".smartcyto_loaded_qs2_file",
+    qs2_file,
+    envir = .GlobalEnv
+  )
   smartcyto_write_stage_sidecar(qs2_file, stage)
   invisible(TRUE)
 }
@@ -216,14 +221,18 @@ smartcyto_reload_seurat <- function(qs2_file) {
   if (!file.exists(qs2_file)) {
     return(invisible(FALSE))
   }
+  loaded_file <- get0(
+    ".smartcyto_loaded_qs2_file", envir = .GlobalEnv, ifnotfound = ""
+  )
   fresh <- !exists("seurat_obj", envir = .GlobalEnv) ||
     !exists(".smartcyto_seurat_loaded_at", envir = .GlobalEnv) ||
+    !identical(loaded_file, qs2_file) ||
     file.info(qs2_file)$mtime > get(".smartcyto_seurat_loaded_at", envir = .GlobalEnv)
   if (fresh) {
     # The daemon's stdout/stderr go to DEVNULL; its own log lives next to
     # the SQLite DB as {tag}.log. Append the reload line there (tag is
     # "seurat_analysis" for every caller of these helpers).
-    .log_path <- sub("seurat_object\\.qs2$", "seurat_analysis.log", qs2_file)
+    .log_path <- sub("seurat_object(_subset)?\\.qs2$", "seurat_analysis.log", qs2_file)
     write(
       sprintf(
         "[persist] reloading seurat_obj from %s (mtime %s)",
@@ -241,6 +250,11 @@ smartcyto_reload_seurat <- function(qs2_file) {
     assign(
       ".smartcyto_seurat_loaded_at",
       file.info(qs2_file)$mtime,
+      envir = .GlobalEnv
+    )
+    assign(
+      ".smartcyto_loaded_qs2_file",
+      qs2_file,
       envir = .GlobalEnv
     )
   }

@@ -110,7 +110,7 @@ async def get_insight_context(session_id: str = "") -> dict:
     content: dict = {}
     available: list[str] = []
 
-    sidecar_path = root / "seurat_object.json"
+    sidecar_path = utils.active_sidecar_path(root)
     if sidecar_path.exists():
         sidecar = json.loads(sidecar_path.read_text())
         content["sidecar"] = {

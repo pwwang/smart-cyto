@@ -37,7 +37,7 @@ from src.mcp_server import http
 
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
-from src.mcp_server.utils import call_rfunction, workdir
+from src.mcp_server.utils import active_qs2_path, call_rfunction, workdir
 
 # LLMCelltype's standing caveat, carried verbatim into the tool docs and the
 # instructions returned to the agent — the annotation is a model proposal.
@@ -175,7 +175,7 @@ async def run_seurat_prep(
 
     # The prep needs a persisted Seurat object to build on
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return {
             "status": "error",
@@ -313,7 +313,7 @@ async def run_seurat_clustering(
 
     # Clustering builds on the persisted (prepared) Seurat object
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return {
             "status": "error",
@@ -464,7 +464,7 @@ async def get_cluster_markers(
         }
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "get_cluster_markers")
 
@@ -637,7 +637,7 @@ async def set_cell_types(
     celltypes = [parsed[k].strip() for k in cluster_ids]
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "set_cell_types")
 
@@ -961,7 +961,7 @@ async def run_de(
             }
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "run_de")
 
@@ -1107,7 +1107,7 @@ async def run_enrichment(
         }
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "run_enrichment")
 

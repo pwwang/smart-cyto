@@ -38,6 +38,42 @@ def session_dir(session_id: str) -> Path:
     return identity.user_root(uid) / ".smart-cyto" / session_id
 
 
+def active_qs2_path(wdir: Path) -> Path:
+    """Return the active Seurat object qs2 path in ``wdir``.
+
+    Prefers ``seurat_object_subset.qs2`` when it exists and is at least as new
+    as ``seurat_object.qs2`` (or when the full file is absent); otherwise
+    returns ``seurat_object.qs2``.
+    """
+    full = wdir / "seurat_object.qs2"
+    sub = wdir / "seurat_object_subset.qs2"
+    if sub.exists() and (
+        not full.exists() or sub.stat().st_mtime >= full.stat().st_mtime
+    ):
+        return sub
+    return full
+
+
+def active_sidecar_path(wdir: Path) -> Path:
+    """Return the active Seurat object JSON sidecar path in ``wdir``.
+
+    Follows ``active_qs2_path(wdir)`` when that qs2 file exists. When no qs2
+    file is present (e.g. sidecar-only test fixtures), applies the same mtime
+    preference between ``seurat_object_subset.json`` and ``seurat_object.json``.
+    """
+    qs2 = active_qs2_path(wdir)
+    if qs2.exists():
+        return qs2.with_suffix(".json")
+    full_json = wdir / "seurat_object.json"
+    sub_json = wdir / "seurat_object_subset.json"
+    if sub_json.exists() and (
+        not full_json.exists()
+        or sub_json.stat().st_mtime >= full_json.stat().st_mtime
+    ):
+        return sub_json
+    return full_json
+
+
 async def samples_table_path(session_id: str) -> Path:
     """Return the path to the samples.tsv for a given session."""
     wd = await workdir(session_id)

@@ -22,6 +22,7 @@ from mcp.server.fastmcp import FastMCP
 from src.mcp_server import artifacts, http, identity, literature, stage_summaries
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
+    active_qs2_path, active_sidecar_path,
     samples_table_path, write_samples_table, build_samples_table_preview,
     call_rfunction, workdir,
 )
@@ -247,7 +248,7 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         }
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return {
             "status": "not_found",
@@ -258,6 +259,8 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
             ),
         }
     stat = qs2_file.stat()
+    is_subset = qs2_file.name == "seurat_object_subset.qs2"
+    active_file = qs2_file.name
 
     # The sidecar written by smartcyto_save_seurat records what the object
     # contains; without it (older session, or an unreadable file) the stage
@@ -265,6 +268,7 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     sidecar = qs2_file.with_suffix(".json")
     stage, saved_at, has_clusters, reductions = "unknown", "", None, []
     has_celltype, n_celltypes = None, 0
+    n_cells, n_features = None, None
     commands: list[str] = []
     try:
         meta = json.loads(sidecar.read_text())
@@ -275,10 +279,25 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         reductions = meta.get("reductions", [])
         has_celltype = meta.get("has_celltype")
         n_celltypes = meta.get("n_celltypes", 0)
+        n_cells = meta.get("n_cells")
+        n_features = meta.get("n_features")
     except Exception:
         pass
 
     # No sidecar ⇒ keep today's message exactly; the stage is simply unknown.
+    subset_msg = ""
+    if is_subset:
+        full_note = (
+            " (full seurat_object.qs2 is preserved on disk)."
+            if (wdir / "seurat_object.qs2").exists()
+            else "."
+        )
+        subset_msg = f" Active object is the subset{full_note}"
+    dims_msg = ""
+    if n_cells is not None and n_features is not None:
+        dims_msg = f" Dimensions: {n_cells:,} cells x {n_features:,} features."
+    elif n_cells is not None:
+        dims_msg = f" Cells: {n_cells:,}."
     stage_msg = ""
     if stage != "unknown":
         stage_msg = f" Stage: {stage} (clusters: {'yes' if has_clusters else 'no'}"
@@ -298,9 +317,9 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     return {
         "status": "found",
         "content": (
-            f"seurat_object.qs2 exists ({stat.st_size / 1e6:.1f} MB, updated "
+            f"{active_file} exists ({stat.st_size / 1e6:.1f} MB, updated "
             f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()})."
-            f"{stage_msg}{commands_msg}{celltype_msg} "
+            f"{subset_msg}{dims_msg}{stage_msg}{commands_msg}{celltype_msg} "
             "The Seurat object is prepared — analysis can start directly."
         ),
         "stage": stage,
@@ -310,6 +329,10 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         "reductions": reductions,
         "has_celltype": has_celltype,
         "n_celltypes": n_celltypes,
+        "n_cells": n_cells,
+        "n_features": n_features,
+        "is_subset": is_subset,
+        "active_file": active_file,
     }
 
 
@@ -395,7 +418,7 @@ async def call_seurat_function(
 
     wdir = await workdir(session_id)
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     setup = (
         f"library(Seurat)\n"
         f"source('{persist_r}')\n"
@@ -777,7 +800,7 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
     # plus the run_code helper itself.
     wdir = await workdir(session_id)
     seurat_dir = Path(__file__).parent / "seurat"
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     setup = (
         f"library(Seurat)\n"
         f"source('{seurat_dir / 'seurat_persist.R'}')\n"
@@ -1018,7 +1041,7 @@ async def mutate_meta(mutaters: str = "{}", session_id: str = "") -> dict:
         }
 
     wdir = await workdir(session_id)
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return {
             "status": "error",
@@ -1219,7 +1242,7 @@ async def call_scplotter_function(
     # seurat_analysis daemon and must see the latest persisted object too.
     wdir = await workdir(session_id)
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
-    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file = active_qs2_path(wdir)
     setup = (
         f"library(scplotter)\n"
         f"source('{persist_r}')\n"
@@ -1558,7 +1581,7 @@ async def build_report(
     heading = html_lib.escape(title or "Smart-Cyto analysis report")
 
     # -- Object overview and the commands timeline (the provenance) ----------
-    sidecar_path = wdir / "seurat_object.json"
+    sidecar_path = active_sidecar_path(wdir)
     sidecar: dict = {}
     if sidecar_path.exists():
         try:

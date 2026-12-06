@@ -72,9 +72,10 @@ smartcyto_subset_seurat <- function(
     SeuratObject::LogSeuratCommand(subset_obj)
   )
 
-  subset_file <- sub("\\.qs2$", "_subset.qs2", qs2_file)
+  subset_file <- sub("(_subset)?\\.qs2$", "_subset.qs2", qs2_file)
   assign("seurat_obj", subset_obj, envir = .GlobalEnv)
   smartcyto_save_seurat(subset_file, stage = "subset")
+  smartcyto_register_qs2(subset_file)
 
   list(
     subset = TRUE,

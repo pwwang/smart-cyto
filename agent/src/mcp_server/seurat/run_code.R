@@ -68,7 +68,7 @@ smartcyto_run_code <- function(code) {
     if (is.null(qs2_file) || !nzchar(qs2_file)) {
       return(NULL)
     }
-    sub("seurat_object\\.qs2$", "seurat_analysis.log", qs2_file)
+    sub("seurat_object(_subset)?\\.qs2$", "seurat_analysis.log", qs2_file)
   })
   audit <- function(outcome) {
     if (is.null(log_path)) {
