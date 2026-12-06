@@ -1352,15 +1352,32 @@ def _report_rows(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+_REPORT_CELL_MAX = 160
+_REPORT_TITLE_MAX = 2000
+
+
+def _report_cell(value) -> str:
+    """One escaped ``<td>``, truncating an over-long cell to a hover title.
+
+    The raw value is cut first and escaped after, so a truncated entity is
+    never left half-written. Exactly-at-the-limit values are left alone.
+    """
+    raw = "" if value is None else str(value)
+    if len(raw) <= _REPORT_CELL_MAX:
+        return f"<td>{html_lib.escape(raw)}</td>"
+    title = html_lib.escape(raw[:_REPORT_TITLE_MAX])
+    return (
+        f'<td title="{title}">{html_lib.escape(raw[:_REPORT_CELL_MAX])}&#8230;</td>'
+    )
+
+
 def _report_table(headers: list[str], rows: list[dict]) -> str:
     out = ["<table><thead><tr>"]
     out += [f"<th>{html_lib.escape(h)}</th>" for h in headers]
     out.append("</tr></thead><tbody>")
     for row in rows:
         out.append("<tr>")
-        out += [
-            f"<td>{html_lib.escape(str(row.get(h, '')))}</td>" for h in headers
-        ]
+        out += [_report_cell(row.get(h, "")) for h in headers]
         out.append("</tr>")
     out.append("</tbody></table>")
     return "\n".join(out)

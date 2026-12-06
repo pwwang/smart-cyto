@@ -8,6 +8,7 @@ missing artifact is reported rather than failing the call.
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import sqlite3
@@ -924,4 +925,80 @@ async def test_plain_markdown_image_is_not_an_artifact_directive(session_id):
     narrative = section_after(read_report(root), "Biological insights")
     assert "<p>![alt](foo.png)</p>" in narrative
     assert not missing_artifact_notes(narrative)
+
+
+# -- Oversized table cells --------------------------------------------------
+
+def _tds(markup: str) -> list[re.Match]:
+    return list(re.finditer(r"<td([^>]*)>(.*?)</td>", markup, re.S))
+
+
+def _visible(markup: str) -> str:
+    return html_lib.unescape(re.sub(r"<[^>]+>", "", markup))
+
+
+def _title(attrs: str) -> str | None:
+    match = re.search(r'\btitle="([^"]*)"', attrs)
+    return None if match is None else html_lib.unescape(match.group(1))
+
+
+def test_oversized_cell_is_truncated_but_keeps_the_full_title():
+    value = "RPS8;" * 89  # exactly 445 characters, like an enrichment Genes cell
+    assert len(value) == 445
+
+    table = main._report_table(["Genes"], [{"Genes": value}])
+    (cell,) = _tds(table)
+
+    text = _visible(cell.group(2))
+    assert len(text) <= main._REPORT_CELL_MAX + 1
+    assert text.endswith("…")
+    assert _title(cell.group(1)) == value
+
+
+def test_short_cell_is_unchanged_without_a_title():
+    value = "RPS8;RPL21"  # 10 characters
+    table = main._report_table(["Genes"], [{"Genes": value}])
+    (cell,) = _tds(table)
+
+    assert _visible(cell.group(2)) == value
+    assert _title(cell.group(1)) is None
+
+
+def test_cell_exactly_at_the_limit_is_not_truncated():
+    value = "A" * main._REPORT_CELL_MAX
+    table = main._report_table(["Genes"], [{"Genes": value}])
+    (cell,) = _tds(table)
+
+    assert _visible(cell.group(2)) == value
+    assert _title(cell.group(1)) is None
+
+
+def test_truncated_cell_stays_escaped():
+    value = "<script>alert(1)</script>" + "A" * 200
+    table = main._report_table(["Genes"], [{"Genes": value}])
+
+    assert "<script>" not in table
+    (cell,) = _tds(table)
+    assert _title(cell.group(1)) == value
+    assert "<script>" not in cell.group(1)
+
+
+@pytest.mark.asyncio
+async def test_inline_enrichment_table_bounds_its_longest_cell(session_id):
+    root = await workdir(session_id)
+    seed_session(root)
+    enrichment = root / "enrichment-output"
+    enrichment.mkdir()
+    genes = "RPS8;" * 89
+    (enrichment / "sig.csv").write_text(f"term,p,Genes\nGO:1,1e-5,{genes}\n")
+
+    narrative = "Intro.\n\n![Enrichment](enrichment:sig.csv)\n\nOutro."
+    result = await main.build_report(narrative=narrative, session_id=session_id)
+
+    assert result["status"] == "success"
+    inline = section_after(read_report(root), "Biological insights")
+    assert "<table>" in inline
+    texts = [_visible(cell.group(2)) for cell in _tds(inline)]
+    assert max(map(len, texts)) <= main._REPORT_CELL_MAX + 1
+    assert any(text.endswith("…") for text in texts)
 
