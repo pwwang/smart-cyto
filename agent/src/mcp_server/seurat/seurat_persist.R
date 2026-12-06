@@ -260,3 +260,17 @@ smartcyto_reload_seurat <- function(qs2_file) {
   }
   invisible(fresh)
 }
+
+# The loaded object's reduction names, for the Python tools' case-insensitive
+# `reduction` resolution. NULL when no Seurat object is in memory — the
+# caller then leaves the value alone and R reports whatever is wrong.
+smartcyto_reduction_names <- function() {
+  if (!exists("seurat_obj", envir = .GlobalEnv)) {
+    return(NULL)
+  }
+  object <- get("seurat_obj", envir = .GlobalEnv)
+  if (!inherits(object, "Seurat")) {
+    return(NULL)
+  }
+  SeuratObject::Reductions(object)
+}

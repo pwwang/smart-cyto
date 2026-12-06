@@ -51,6 +51,12 @@ _QUOTED_NAME = re.compile(
 # self-correct from, short enough to read in a tool result.
 _MAX_LISTED = 30
 
+# Arguments the *tool* accepts for every function in a catalog even though the
+# R function does not document them. `devpars` (device size/resolution) is
+# consumed and stripped by daemon.R for every scplotter plot, so treating it
+# as an unknown R argument would warn on every scplotter call.
+_TOOL_ARGS = {"scplotter": {"devpars"}, "seurat": set()}
+
 # An undocumented argument is occasionally the right call (the docs are not
 # exhaustive); say so, so a rejection is not a dead end.
 ESCAPE_HATCH = (
@@ -173,10 +179,16 @@ def check_params(catalog: str, function_name: str, params) -> dict:
     if not documented or not isinstance(params, dict):
         return {"errors": [], "warnings": []}
     passthrough = passthrough_args(catalog, function_name)
+    tool_args = _TOOL_ARGS.get(catalog, set())
 
     errors, warnings = [], []
     for key in params:
-        if not isinstance(key, str) or key in documented or key in passthrough:
+        if (
+            not isinstance(key, str)
+            or key in documented
+            or key in passthrough
+            or key in tool_args
+        ):
             continue
 
         suggestion = _wrong_spelling(key, documented)

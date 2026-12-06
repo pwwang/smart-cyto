@@ -131,6 +131,13 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   The report tools do NOT return the plot images — they are only inside the
   report page, so there is nothing to embed inline. If the user wants QC
   grouped by a column other than `Sample`, include it in the task description.
+- **Put report figures and tables where you discuss them.** When a
+  `build_report` narrative talks about a specific figure or DE/enrichment
+  table that exists in the session, cite it on its own line so the report
+  renders it at that point instead of only in the trailing block:
+  `![caption](figure:<file>.png)`, `![caption](de:<file>.csv)` or
+  `![caption](enrichment:<file>.csv)`. Cited artifacts are omitted from the
+  trailing sections; anything you do not cite still appears there.
 - **Run analysis steps** using `call_seurat_function` tool. This calls Seurat
   functions on the in-memory object via the R daemon. Use `list_seurat_functions`
   to see available functions and `get_seurat_function_args` to check their

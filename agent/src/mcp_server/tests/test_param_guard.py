@@ -348,3 +348,37 @@ async def test_documented_call_runs_and_undocumented_one_only_warns(session_id):
 
     # The object survived both plots — nothing was modified or lost.
     assert qs2_file.exists()
+
+
+# -- tool-level arguments ---------------------------------------------------
+
+
+def test_devpars_is_accepted_by_every_scplotter_function():
+    """`devpars` is a tool argument (daemon.R honours it), not an R one.
+
+    It is documented in the tool's footnote, consumed by the daemon and
+    removed before the R call — so it must be neither an error nor a warning.
+    """
+    for function_name in ("CellStatPlot", "MarkersPlot", "CellDimPlot"):
+        assert check_params(
+            "scplotter", function_name, {"devpars": {"width": 8, "height": 5}}
+        ) == {"errors": [], "warnings": []}, function_name
+
+
+def test_unknown_scplotter_argument_still_warns():
+    result = check_params("scplotter", "CellStatPlot", {"palettez": "x"})
+
+    assert result["errors"] == []
+    assert len(result["warnings"]) == 1
+    assert "palettez" in result["warnings"][0]
+
+
+def test_devpars_is_not_a_seurat_tool_argument():
+    """The special case is scplotter-only: Seurat functions never see it."""
+    result = check_params(
+        "seurat", "FindAllMarkers", {"devpars": {"width": 8, "height": 5}}
+    )
+
+    assert result["errors"] == []
+    assert len(result["warnings"]) == 1
+    assert "devpars" in result["warnings"][0]

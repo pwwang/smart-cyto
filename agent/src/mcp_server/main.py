@@ -427,6 +427,10 @@ async def call_seurat_function(
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 
+    reduction_rejection = await _resolve_reduction(r_args, tag, setup, session_id)
+    if reduction_rejection:
+        return reduction_rejection
+
     try:
         result = await call_rfunction(
             rfunction=function_name,
@@ -564,6 +568,67 @@ async def _missing_features(
     if not isinstance(missing, list):
         return []
     return [str(f) for f in missing]
+
+
+_REDUCTION_PROBE = "smartcyto_reduction_names"
+
+
+async def _reduction_names(tag: str, setup: str, session_id: str) -> list[str]:
+    """The loaded object's ``Reductions()``; [] when it cannot be read.
+
+    One daemon call, and a failure here must never fail the plotting call —
+    no object loaded (or a non-Seurat object) simply yields nothing, and R
+    reports whatever is actually wrong.
+    """
+    try:
+        names = await call_rfunction(
+            rfunction=_REDUCTION_PROBE,
+            args={},
+            tag=tag,
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=60,
+        )
+    except Exception:
+        return []
+    # `auto_unbox = TRUE` turns a one-reduction object into a bare string.
+    if isinstance(names, str):
+        return [names]
+    if not isinstance(names, list):
+        return []
+    return [str(n) for n in names]
+
+
+async def _resolve_reduction(
+    r_args: dict, tag: str, setup: str, session_id: str
+) -> dict | None:
+    """Rewrite a case-variant ``reduction`` to its canonical name.
+
+    ``CellDimPlot(reduction = "UMAP")`` failed although ``Reductions()``
+    returns ``umap``. Returns an error response when nothing matches, and
+    None when the value is canonical, ambiguous (R reports that), an ``r:``
+    expression, or the lookup could not run. Only letter case may change.
+    """
+    requested = r_args.get("reduction")
+    if not isinstance(requested, str) or requested.startswith("r:"):
+        return None
+    available = await _reduction_names(tag, setup, session_id)
+    if not available or requested in available:
+        return None
+    matches = [name for name in available if name.lower() == requested.lower()]
+    if len(matches) == 1:
+        r_args["reduction"] = matches[0]
+        return None
+    if matches:
+        return None  # ambiguous — let R report it
+    return {
+        "status": "error",
+        "content": (
+            f"reduction '{requested}' not found; available: "
+            f"{', '.join(available)}"
+        ),
+    }
 
 
 def _resource_url(result):
@@ -1251,6 +1316,10 @@ async def call_scplotter_function(
         f"smartcyto_reload_seurat('{qs2_file}')\n"
     )
 
+    reduction_rejection = await _resolve_reduction(r_args, tag, setup, session_id)
+    if reduction_rejection:
+        return reduction_rejection
+
     try:
         result = await call_rfunction(
             rfunction=function_name,
@@ -1741,7 +1810,16 @@ async def build_report(
 
     Args:
         narrative: The insights text to include (plain text / light
-            markdown). It is HTML-escaped, never injected raw.
+            markdown). It is HTML-escaped, never injected raw. A line that is
+            only an artifact directive embeds that session artifact at that
+            point: ``![caption](figure:<file>.png)`` (or ``fig:``) for a
+            figure, ``![caption](de:<file>.csv)`` for a DE table and
+            ``![caption](enrichment:<file>.csv)`` (or ``enr:``) for an
+            enrichment table. Each must be alone on its own line; a figure's
+            caption becomes its caption. Cited artifacts are omitted from the
+            trailing Figures / Differential expression / Enrichment sections
+            (uncited ones still appear). A directive that names a missing
+            artifact renders a visible note instead of failing the report.
         title: Report title. Defaults to ``Smart-Cyto analysis report``.
         session_id: Session ID provided in your task description.
 
