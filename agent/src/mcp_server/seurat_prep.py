@@ -56,6 +56,43 @@ TISSUE_PLACEHOLDER = (
 # The catalog's celltype column — what downstream plotting groups by.
 CELLTYPE_COLUMN = "celltype"
 
+# smartcyto_seurat_cluster()'s R default.
+DEFAULT_RESOLUTIONS = [0.5]
+
+
+def _as_floats(value) -> list[float] | None:
+    """Normalize a resolutions value (scalar or JSON array) to floats.
+
+    ``None`` when the value is not numeric, so the caller falls through to R
+    rather than guessing.
+    """
+    if value is None:
+        return None
+    items = value if isinstance(value, (list, tuple)) else [value]
+    try:
+        return [float(item) for item in items]
+    except (TypeError, ValueError):
+        return None
+
+
+def _recorded_resolutions(qs2_file: Path) -> list[float]:
+    """Resolutions the persisted object was last clustered at, or ``[]``.
+
+    Reads the stage sidecar next to the qs2 file; a missing/unreadable
+    sidecar means "unknown", which must not block the run.
+    """
+    try:
+        data = json.loads(qs2_file.with_suffix(".json").read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    return _as_floats(data.get("resolutions")) or []
+
+
+def _format_resolutions(values) -> str:
+    return ", ".join(f"{value:g}" for value in sorted(set(values)))
+
 
 def build_celltype_prompt(tissue: str, clusters: list[dict]) -> str:
     """Build the cell-type annotation prompt from per-cluster marker sets.
@@ -268,6 +305,11 @@ async def run_seurat_clustering(
     preparation already computed, so calling it again at new resolutions
     re-runs neither normalize/scale nor PCA.
 
+    A request for only resolutions the persisted object was already clustered
+    at is refused before any R work — it would reproduce the same partition.
+    If the identical re-run is genuinely wanted, pass ``"force_rerun": true``
+    in ``params``.
+
     **IMPORTANT:** Call ``get_seurat_prep_args`` FIRST to see the full list
     of available parameters. Requires a *prepared* persisted Seurat object —
     delegate the ``preprocessing_agent`` (load_seurat, then
@@ -279,7 +321,8 @@ async def run_seurat_clustering(
         params: JSON string of keyword arguments forwarded to
             ``smartcyto_seurat_cluster()``. Use ``get_seurat_prep_args``
             to discover valid argument names and their meanings.
-            Common example: ``{"resolutions": [0.5, 1]}``
+            Common example: ``{"resolutions": [0.5, 1]}``. Add
+            ``"force_rerun": true`` to re-run a resolution already applied.
 
     Returns:
         Dict with status and content keys. ``content`` carries one entry per
@@ -328,6 +371,43 @@ async def run_seurat_clustering(
 
     prep_r = Path(__file__).parent / "seurat" / "prep.R"
     persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+
+    # A resolution the persisted object was already clustered at would
+    # reproduce the same partition, so refuse the identical re-run before
+    # spending any compute. `force_rerun` is the deliberate escape hatch, and
+    # it is the tool's own argument — never forwarded to R.
+    requested = _as_floats(r_args.get("resolutions", DEFAULT_RESOLUTIONS))
+    recorded = _recorded_resolutions(qs2_file)
+    force_rerun = bool(r_args.pop("force_rerun", False))
+    if (
+        not force_rerun
+        and requested
+        and recorded
+        and set(requested) <= set(recorded)
+        and r_args.get("run_umap") is not False
+    ):
+        applied = _format_resolutions(set(requested) & set(recorded))
+        alternatives = [
+            value for value in (0.2, 0.5, 1.0, 1.5)
+            if value not in set(recorded)
+        ]
+        suggestion = alternatives[0] if alternatives else max(recorded) * 2
+        forced = json.dumps(
+            {"resolutions": sorted(set(requested)), "force_rerun": True}
+        )
+        return {
+            "status": "error",
+            "guard": "duplicate-clustering",
+            "content": (
+                f"Clustering already ran at resolution(s) {applied}, recorded "
+                f"on the persisted object — an identical re-run would "
+                f"reproduce the same partition, so nothing was dispatched. "
+                f"Either pick a different resolution, e.g. "
+                f"params={{\"resolutions\": [{suggestion:g}]}}, or, if you "
+                f"really do want the deterministic re-run, pass "
+                f"params={forced}."
+            ),
+        }
 
     # The persisted Seurat object is the primary input; qs2_file tells the
     # function where to write the clustered object.

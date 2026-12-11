@@ -8,9 +8,11 @@ owning tool.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from src.mcp_server import main
+from src.mcp_server import main, seurat_prep
 
 pytestmark = pytest.mark.asyncio
 
@@ -93,3 +95,108 @@ async def test_free_form_function_still_reaches_the_daemon(
 
     assert result["status"] == "success"
     assert calls == ["subset"]
+
+
+# ---------------------------------------------------------------------------
+# Duplicate clustering guard (run_seurat_clustering)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cluster_session(tmp_path, session_id):
+    """A session dir with a persisted object; returns (session_id, qs2 path)."""
+    wdir = tmp_path / ".smart-cyto" / session_id
+    wdir.mkdir(parents=True)
+    qs2_file = wdir / "seurat_object.qs2"
+    qs2_file.write_bytes(b"not a real qs2 file")
+    return session_id, qs2_file
+
+
+@pytest.fixture
+def spy_r(monkeypatch):
+    """Record calls to the R bridge and return a cluster summary."""
+    calls = []
+
+    async def _fake(*args, **kwargs):
+        calls.append(kwargs)
+        return {"0.8": {"n_clusters": 2, "cells_per_cluster": [3, 3]}}
+
+    monkeypatch.setattr(seurat_prep, "call_rfunction", _fake)
+    return calls
+
+
+def _write_sidecar(qs2_file, resolutions):
+    qs2_file.with_suffix(".json").write_text(
+        json.dumps({"resolutions": resolutions})
+    )
+
+
+async def test_duplicate_resolution_is_refused_before_the_daemon(
+    cluster_session, spy_r
+):
+    """The object already ran 0.8 — the identical re-run costs no compute."""
+    session_id, qs2_file = cluster_session
+    _write_sidecar(qs2_file, [0.8])
+
+    result = await seurat_prep.run_seurat_clustering(
+        session_id=session_id, params='{"resolutions": [0.8]}'
+    )
+
+    assert result["status"] == "error"
+    assert result["guard"] == "duplicate-clustering"
+    assert "0.8" in result["content"]
+    assert "force_rerun" in result["content"]
+    assert spy_r == []
+
+
+async def test_force_rerun_bypasses_the_guard(cluster_session, spy_r):
+    """The escape hatch keeps the legitimate 'I know it is the same' case."""
+    session_id, qs2_file = cluster_session
+    _write_sidecar(qs2_file, [0.8])
+
+    result = await seurat_prep.run_seurat_clustering(
+        session_id=session_id,
+        params='{"resolutions": [0.8], "force_rerun": true}',
+    )
+
+    assert result["status"] == "success"
+    assert len(spy_r) == 1
+    # `force_rerun` is the tool's own argument, never forwarded to R.
+    assert "force_rerun" not in spy_r[0]["args"]
+    assert spy_r[0]["args"]["resolutions"] == [0.8]
+
+
+async def test_different_resolution_reaches_the_daemon(
+    cluster_session, spy_r
+):
+    session_id, qs2_file = cluster_session
+    _write_sidecar(qs2_file, [0.8])
+
+    result = await seurat_prep.run_seurat_clustering(
+        session_id=session_id, params='{"resolutions": [0.2]}'
+    )
+
+    assert result["status"] == "success"
+    assert len(spy_r) == 1
+    assert spy_r[0]["args"]["resolutions"] == [0.2]
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [None, "{not json", '{"stage": "prepared"}'],
+    ids=["missing", "corrupt", "no-resolutions"],
+)
+async def test_unreadable_sidecar_falls_through(
+    cluster_session, spy_r, sidecar
+):
+    """No (readable) record means no guard — the R bridge still runs."""
+    session_id, qs2_file = cluster_session
+    if sidecar is not None:
+        qs2_file.with_suffix(".json").write_text(sidecar)
+
+    result = await seurat_prep.run_seurat_clustering(
+        session_id=session_id, params='{"resolutions": [0.8]}'
+    )
+
+    assert result["status"] == "success"
+    assert len(spy_r) == 1

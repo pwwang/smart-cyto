@@ -22,26 +22,40 @@ smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
     # The annotated column is written by smartcyto_set_cell_types (celltype.R);
     # its presence is what tells the agent an object has LLM-derived cell types.
     has_celltype <- "celltype" %in% colnames(meta)
+    payload <- list(
+      stage = stage,
+      saved_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+      n_cells = ncol(seurat_obj),
+      n_features = nrow(seurat_obj),
+      reductions = as.list(names(seurat_obj@reductions)),
+      # The stage history — authoritative (DESIGN.md, "Status-first
+      # planning"). Every object-returning biopipen stage writes its name
+      # here, so this is what tells a QC'd object from a clustered one.
+      commands = smartcyto_commands(),
+      has_clusters = length(cluster_cols) > 0L,
+      has_celltype = has_celltype,
+      n_celltypes = if (has_celltype) {
+        length(unique(as.character(meta[["celltype"]])))
+      } else {
+        0L
+      },
+      size_bytes = unname(file.info(qs2_file)$size)
+    )
+    # Which resolutions clustering ran at (written by
+    # smartcyto_seurat_cluster). Omitted before clustering has run.
+    resolutions <- seurat_obj@misc$smartcyto$resolutions
+    if (!is.null(resolutions)) {
+      payload$resolutions <- as.list(as.numeric(resolutions))
+      clustered_at <- seurat_obj@misc$smartcyto$clustered_at
+      if (!is.null(clustered_at)) {
+        payload$clustered_at <- clustered_at
+      }
+      if ("seurat_clusters" %in% colnames(meta)) {
+        payload$n_clusters <- length(unique(as.character(meta[["seurat_clusters"]])))
+      }
+    }
     jsonlite::write_json(
-      list(
-        stage = stage,
-        saved_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
-        n_cells = ncol(seurat_obj),
-        n_features = nrow(seurat_obj),
-        reductions = as.list(names(seurat_obj@reductions)),
-        # The stage history — authoritative (DESIGN.md, "Status-first
-        # planning"). Every object-returning biopipen stage writes its name
-        # here, so this is what tells a QC'd object from a clustered one.
-        commands = smartcyto_commands(),
-        has_clusters = length(cluster_cols) > 0L,
-        has_celltype = has_celltype,
-        n_celltypes = if (has_celltype) {
-          length(unique(as.character(meta[["celltype"]])))
-        } else {
-          0L
-        },
-        size_bytes = unname(file.info(qs2_file)$size)
-      ),
+      payload,
       sub("\\.qs2$", ".json", qs2_file),
       auto_unbox = TRUE
     )

@@ -160,7 +160,60 @@ def _wrap_tool(tool: Any) -> Any:
     # flag on the launch tool so the turn ends after the task is registered.
     if getattr(tool, "name", None) == "start_async_task":
         tool.return_direct = True
+        # The parent (not the subagent) is where a duplicate clustering
+        # request is decided, so the guard runs here on the launch itself.
+        if getattr(tool, "func", None) is not None:
+            tool.func = _guard_async_dispatch(tool.func)
+        if getattr(tool, "coroutine", None) is not None:
+            tool.coroutine = _guard_async_dispatch(tool.coroutine)
     return tool
+
+
+def _guard_async_dispatch(fn: Any) -> Any:
+    """Wrap ``start_async_task`` so a duplicate clustering dispatch is refused.
+
+    The underlying launch is never called when the guard blocks — the parent
+    gets the tool-shaped error instead, and no subagent run is created.
+    """
+    if getattr(fn, "_smart_cyto_dispatch_guarded", False):
+        return fn
+
+    def _blocked(args: tuple, kwargs: dict) -> dict | None:
+        from src.mcp_server.clustering_dispatch import duplicate_clustering_dispatch
+
+        runtime = _find_runtime(args, kwargs)
+        if runtime is None:
+            return None
+        description = kwargs.get("description") or (args[0] if args else "")
+        subagent_type = kwargs.get("subagent_type") or (
+            args[1] if len(args) > 1 else ""
+        )
+        if not isinstance(description, str) or not isinstance(subagent_type, str):
+            return None
+        thread_id, _ = _extract_context_ids(runtime)
+        return duplicate_clustering_dispatch(subagent_type, description, thread_id)
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            blocked = _blocked(args, kwargs)
+            if blocked is not None:
+                return blocked
+            return await fn(*args, **kwargs)
+
+        _async_wrapper._smart_cyto_dispatch_guarded = True  # type: ignore[attr-defined]
+        return _async_wrapper
+
+    @functools.wraps(fn)
+    def _sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        blocked = _blocked(args, kwargs)
+        if blocked is not None:
+            return blocked
+        return fn(*args, **kwargs)
+
+    _sync_wrapper._smart_cyto_dispatch_guarded = True  # type: ignore[attr-defined]
+    return _sync_wrapper
 
 
 def _wrap_with_session_ctx(fn: Any) -> Any:

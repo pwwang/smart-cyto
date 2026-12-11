@@ -163,7 +163,10 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   `reduction = "umap"` directly instead of running `RunUMAP` first.
   Clustering is **re-runnable and cheap**: another resolution, or a corrected
   parameter, is another `clustering_agent` task — the preparation is not
-  redone. Re-clustering replaces the clusters, so the cell-type labels are
+  redone. If the user asks for a resolution already recorded on the object
+  (`get_seurat_object_status` reports `resolutions`), ask with
+  `ask_user_question` which they mean instead of dispatching. Re-clustering
+  replaces the clusters, so the cell-type labels are
   stale afterwards and annotation must be re-run. The clustering tools exist
   ONLY on that subagent — you cannot call them yourself. **After launching,
   ALWAYS return control to the user immediately — never poll the task on

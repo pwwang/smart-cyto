@@ -21,6 +21,10 @@ automatically on its next call.
 | `npcs` | integer | `30` | Number of principal components for `FindNeighbors` (`dims = 1:npcs`); must match the preparation's |
 | `seed` | integer | `42` | Random seed for reproducibility |
 | `run_umap` | boolean | `TRUE` | Compute the UMAP embedding with `dims = 1:npcs`. Set to `false` to skip it (the object then has no `umap` reduction) |
+| `force_rerun` | boolean | `FALSE` | Re-run even when every requested resolution was already applied to the persisted object. Without it, an identical re-run is refused before any R work (it would reproduce the same partition) |
+
+A re-run whose `resolutions` are all already recorded on the object is
+rejected with `guard: "duplicate-clustering"` unless `force_rerun` is `TRUE`.
 
 ## Returns
 

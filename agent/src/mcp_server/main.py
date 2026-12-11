@@ -240,7 +240,8 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     Returns:
         Dict with status and content keys. On ``found``, also ``stage``,
         ``saved_at``, ``commands``, ``has_clusters``, ``reductions``,
-        ``has_celltype`` and ``n_celltypes``.
+        ``has_celltype`` and ``n_celltypes``; when clustering has run, also
+        ``resolutions`` (and ``clustered_at`` when recorded).
     """
     if not session_id:
         return {
@@ -270,6 +271,9 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
     stage, saved_at, has_clusters, reductions = "unknown", "", None, []
     has_celltype, n_celltypes = None, 0
     n_cells, n_features = None, None
+    resolutions: list[float] = []
+    clustered_at = ""
+    n_clusters = None
     commands: list[str] = []
     try:
         meta = json.loads(sidecar.read_text())
@@ -282,6 +286,15 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         n_celltypes = meta.get("n_celltypes", 0)
         n_cells = meta.get("n_cells")
         n_features = meta.get("n_features")
+        clustered_at = meta.get("clustered_at", "")
+        n_clusters = meta.get("n_clusters")
+        raw = meta.get("resolutions") or []
+        try:
+            resolutions = [float(v) for v in (
+                raw if isinstance(raw, (list, tuple)) else [raw]
+            )]
+        except (TypeError, ValueError):
+            resolutions = []
     except Exception:
         pass
 
@@ -314,13 +327,29 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
             f" Cell types: annotated ({n_celltypes} in the `celltype` column) —"
             " the annotation is an LLM-derived proposal, not ground truth."
         )
+    # Clustering is cheap to re-run and deterministic at a fixed resolution,
+    # so the parent can see — before deciding to delegate — that an identical
+    # re-run would reproduce the same partition.
+    clustered_msg = ""
+    if resolutions:
+        at = ", ".join(f"{value:g}" for value in sorted(set(resolutions)))
+        counted = f" ({n_clusters} clusters)" if isinstance(n_clusters, int) else ""
+        repeat = (
+            f"Re-clustering at {at} reproduces the identical partition; ask "
+            "the user before doing so."
+            if len(set(resolutions)) == 1
+            else "Re-clustering at those resolutions reproduces the identical "
+            "partition; ask the user before doing so."
+        )
+        clustered_msg = f" Clustered at resolution(s) {at}{counted}. {repeat}"
 
-    return {
+    response = {
         "status": "found",
         "content": (
             f"{active_file} exists ({stat.st_size / 1e6:.1f} MB, updated "
             f"{datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()})."
-            f"{subset_msg}{dims_msg}{stage_msg}{commands_msg}{celltype_msg} "
+            f"{subset_msg}{dims_msg}{stage_msg}{commands_msg}{celltype_msg}"
+            f"{clustered_msg} "
             "The Seurat object is prepared — analysis can start directly."
         ),
         "stage": stage,
@@ -335,6 +364,11 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
         "is_subset": is_subset,
         "active_file": active_file,
     }
+    if resolutions:
+        response["resolutions"] = resolutions
+        if clustered_at:
+            response["clustered_at"] = clustered_at
+    return response
 
 
 @mcp.tool()

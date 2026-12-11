@@ -82,6 +82,14 @@ smartcyto_seurat_cluster <- function(
     object <- Seurat::RunUMAP(object, dims = seq_len(npcs), verbose = FALSE)
   }
 
+  # Record which resolutions actually ran on the object itself, so it
+  # survives the qs2 round trip. run_seurat_clustering reads it back from the
+  # sidecar to refuse an identical re-run before spending any compute.
+  object@misc$smartcyto$resolutions <- as.numeric(resolutions)
+  object@misc$smartcyto$clustered_at <- format(
+    Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"
+  )
+
   # The stage dependency table reads this name, so clustering has to record it.
   object <- biopipen.utils::AddSeuratCommand(object, "RunSeuratClustering")
 
