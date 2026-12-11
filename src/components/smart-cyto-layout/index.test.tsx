@@ -18,14 +18,27 @@ function renderLayout() {
 }
 
 describe("SmartCytoLayout sidebar stack", () => {
-  it("keeps the pinned bottom slot outside the scrollable sessions area", () => {
+  it("renders the sidebar content node", () => {
+    renderLayout();
+    expect(screen.getByTestId("sessions")).toBeTruthy();
+  });
+
+  it("clips the sidebar content instead of scrolling it", () => {
+    renderLayout();
+    const sessions = screen.getByTestId("sessions");
+
+    expect(sessions.closest(".overflow-hidden")).toBeTruthy();
+    expect(sessions.closest(".overflow-y-auto")).toBeNull();
+  });
+
+  it("keeps the pinned bottom slot outside the clipping content box", () => {
     renderLayout();
     const sessions = screen.getByTestId("sessions");
     const monitor = screen.getByTestId("monitor");
     const footer = screen.getByTestId("footer");
 
-    expect(sessions.closest(".overflow-y-auto")).toBeTruthy();
-    expect(monitor.closest(".overflow-y-auto")).toBeNull();
+    expect(sessions.closest(".overflow-hidden")).toBeTruthy();
+    expect(monitor.closest(".overflow-hidden")).toBeNull();
 
     // Pinned after the list, before the footer.
     expect(

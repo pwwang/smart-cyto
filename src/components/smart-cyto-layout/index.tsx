@@ -8,14 +8,14 @@ import {
   type ReactNode,
 } from "react";
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
-import { clampWidth, shouldShowMore } from "./geometry";
+import { clampWidth } from "./geometry";
 
 interface SmartCytoLayoutProps {
   chatContent: ReactNode;
   sidebarContent?: ReactNode;
   /**
-   * Pinned above the footer, outside the sidebar's scrollable region (the
-   * async subagent monitor). Stays visible while the sessions list scrolls.
+   * Pinned above the footer, outside the sidebar's clipping region (the
+   * async subagent monitor). Stays visible whatever the sessions list holds.
    */
   sidebarBottom?: ReactNode;
   /** Rendered at the foot of the left sidebar (the sign-out control). */
@@ -141,35 +141,6 @@ export function SmartCytoLayout({
     }
   }
 
-  // --- "More ..." overflow affordance --------------------------------------
-
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const [showMore, setShowMore] = useState(false);
-
-  function measureMore() {
-    const el = scrollRef.current;
-    if (!el) return;
-    setShowMore(shouldShowMore(el.clientHeight, el.scrollHeight, el.scrollTop));
-  }
-
-  useEffect(() => {
-    measureMore();
-    if (typeof ResizeObserver === "undefined") return;
-    // The scroller's box changes when the window does; the content's box
-    // changes when the sessions list grows. Both can turn overflow on/off.
-    const observer = new ResizeObserver(measureMore);
-    if (scrollRef.current) observer.observe(scrollRef.current);
-    if (contentRef.current) observer.observe(contentRef.current);
-    return () => observer.disconnect();
-  }, []);
-
-  function scrollToBottom() {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }
-
   return (
     <div className={`h-full flex flex-row ${resizing ? "select-none" : ""}`}>
       {/* Left Sidebar — hidden on small screens (the resizable default exceeds
@@ -191,32 +162,14 @@ export function SmartCytoLayout({
           </div>
         </div>
 
-        {/* Sessions area — scrollable, fills the space the pinned bottom slot
-            leaves. The "More ..." pill marks content below the fold. */}
+        {/* Sessions area — fills the space the pinned bottom slot leaves.
+            Content never scrolls: it is clipped to the available height and
+            the sidebar content's own "More" pill opens the All-Sessions
+            popup. */}
         <div className="relative flex-1 min-h-0 flex flex-col">
-          <div
-            ref={scrollRef}
-            onScroll={measureMore}
-            className="flex-1 min-h-0 overflow-y-auto"
-          >
-            <div ref={contentRef} className="flex flex-col pb-16">
-              {sidebarContent}
-            </div>
+          <div className="flex-1 min-h-0 overflow-hidden">
+            <div className="flex h-full min-h-0 flex-col">{sidebarContent}</div>
           </div>
-          {showMore && (
-            // A fade under the pill, so the row it sits above reads as
-            // continuing past the fold instead of as a row the pill covers.
-            // The matching bottom padding on the content keeps the last row
-            // reachable when the list is scrolled to the end.
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center bg-gradient-to-t from-[var(--secondary)] via-[var(--secondary)] to-transparent pb-2 pt-6">
-              <button
-                onClick={scrollToBottom}
-                className="pointer-events-auto rounded-full border border-[var(--border)] bg-[var(--secondary)] px-3 py-1 text-xs text-stone-500 shadow-sm hover:bg-stone-100 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-stone-700 dark:hover:text-stone-200"
-              >
-                More ...
-              </button>
-            </div>
-          )}
         </div>
 
         {/* Pinned bottom slot: subagent monitor, fixed height, never scrolls */}

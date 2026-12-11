@@ -1,77 +1,10 @@
 "use client";
 
-import { useState } from "react";
-import { Plus, X, MessageSquare, Ellipsis } from "lucide-react";
-import { useSessionContext, type SessionData } from "@/hooks/use-session-context";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Plus, ChevronDown } from "lucide-react";
+import { useSessionContext } from "@/hooks/use-session-context";
 import { SessionPopup } from "./session-popup";
-
-function relativeTime(iso: string): string {
-  const seconds = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (seconds < 60) return "just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
-  return new Date(iso).toLocaleDateString();
-}
-
-function SessionItem({
-  session,
-  isActive,
-  onClick,
-  onDelete,
-}: {
-  session: SessionData;
-  isActive: boolean;
-  onClick: () => void;
-  onDelete: () => void;
-}) {
-  const [hovered, setHovered] = useState(false);
-
-  return (
-    <button
-      onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className={`w-full flex items-center gap-2 px-3 py-2 text-left text-sm rounded-md transition-colors group ${
-        isActive
-          ? "bg-stone-200 dark:bg-stone-700 text-stone-900 dark:text-stone-100"
-          : "text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800"
-      }`}
-    >
-      <MessageSquare
-        className={`w-3.5 h-3.5 shrink-0 ${
-          isActive
-            ? "text-stone-700 dark:text-stone-300"
-            : "text-stone-400 dark:text-stone-500"
-        }`}
-      />
-      <span className="truncate flex-1 text-left">
-        {session.name || "New Session"}
-      </span>
-      <span className="text-[10px] text-stone-400 dark:text-stone-500 shrink-0 tabular-nums">
-        {/* No thread left to load a transcript from — only its artifacts. */}
-        {session.thread_exists === false
-          ? "artifacts only"
-          : relativeTime(session.updated_at)}
-      </span>
-      {hovered && (
-        <span
-          onClick={(e) => {
-            e.stopPropagation();
-            onDelete();
-          }}
-          className="shrink-0 p-0.5 rounded hover:bg-stone-300 dark:hover:bg-stone-600 transition-colors"
-          title="Delete session"
-        >
-          <X className="w-3 h-3" />
-        </span>
-      )}
-    </button>
-  );
-}
+import { SessionRow } from "./session-row";
 
 function Skeleton() {
   return (
@@ -91,19 +24,48 @@ export function SessionList() {
     sessions,
     currentSessionId,
     isLoading,
+    hasMoreSessions,
     createSession,
     switchSession,
     deleteSession,
+    renameSession,
+    archiveSession,
   } = useSessionContext();
   const [showPopup, setShowPopup] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [clipped, setClipped] = useState(false);
 
-  const recentSessions = sessions.slice(0, 10);
-  const hasMore = sessions.length > 10;
+  const measure = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    // Sub-pixel layout maths makes exact equality unreliable.
+    setClipped(el.scrollHeight - el.clientHeight > 1);
+  }, []);
+
+  useEffect(() => {
+    measure();
+  }, [measure, sessions]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const el = listRef.current;
+    if (!el) return;
+    // The sidebar is resizable and rows change height; re-measure both the
+    // list's box and its content.
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [measure, sessions]);
+
+  // No pill while loading, and an empty list has nothing below the fold.
+  const showButton =
+    !isLoading && sessions.length > 0 && (clipped || hasMoreSessions);
 
   return (
-    <div className="flex flex-col shrink-0">
+    <div className="flex h-full min-h-0 flex-col">
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between px-4 py-3">
         <span className="text-xs font-semibold text-stone-500 dark:text-stone-400 uppercase tracking-wider">
           Sessions
         </span>
@@ -116,36 +78,46 @@ export function SessionList() {
         </button>
       </div>
 
-      {/* Session list */}
+      {/* Session list — clipped, never scrolled. The More pill below is the
+          only way past the fold. */}
       {isLoading ? (
         <Skeleton />
-      ) : recentSessions.length === 0 ? (
+      ) : sessions.length === 0 ? (
         <p className="px-4 py-3 text-xs text-stone-400 dark:text-stone-500">
           No sessions yet. Start a new chat.
         </p>
       ) : (
-        <div className="px-2 space-y-0.5">
-          {recentSessions.map((session) => (
-            <SessionItem
+        <div
+          ref={listRef}
+          className="flex-1 min-h-0 overflow-hidden px-2 space-y-0.5"
+        >
+          {sessions.map((session) => (
+            <SessionRow
               key={session.thread_id}
               session={session}
               isActive={session.thread_id === currentSessionId}
-              onClick={() => switchSession(session.thread_id)}
+              onSelect={() => switchSession(session.thread_id)}
               onDelete={() => deleteSession(session.thread_id)}
+              onRename={(name) => renameSession(session.thread_id, name)}
+              onArchiveToggle={() => archiveSession(session.thread_id)}
             />
           ))}
         </div>
       )}
 
-      {/* More... button */}
-      {hasMore && (
-        <button
-          onClick={() => setShowPopup(true)}
-          className="w-full cursor-pointer flex items-center gap-2 px-5 py-2 mb-1 text-xs text-stone-500 hover:text-stone-700 dark:hover:text-stone-300 text-left hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors rounded-md"
+      {showButton && (
+        <div
+          data-testid="more-sticky"
+          className="shrink-0 bg-[var(--secondary)] pt-1 border-t border-[var(--border)]"
         >
-          <Ellipsis className="w-3.5 h-3.5 shrink-0 text-stone-400 dark:text-stone-500" />
-          <span className="italic">More...</span>
-        </button>
+          <button
+            onClick={() => setShowPopup(true)}
+            className="mx-auto my-1 flex w-auto cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--background)] px-3 py-1 text-xs font-medium text-stone-500 shadow-sm transition-colors hover:bg-stone-100 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
+          >
+            <ChevronDown className="w-3 h-3" />
+            More
+          </button>
+        </div>
       )}
 
       {/* Session popup */}

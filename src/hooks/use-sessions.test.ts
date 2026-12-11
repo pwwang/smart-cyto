@@ -154,8 +154,8 @@ describe("useSessions", () => {
     });
 
     expect(createdId).toBe("t-empty");
-    // Mount fetch + reuse check only — no POST.
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Mount fetch + archived seed + reuse check only — no POST.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.some(([url, init]) =>
       url === "/api/sessions" && init?.method === "POST"
     )).toBe(false);
@@ -284,5 +284,197 @@ describe("useSessions", () => {
     act(() => result.current.switchSession("t-other"));
 
     expect(localStorage.getItem("smart-cyto:current-session")).toBe("t-other");
+  });
+
+  it("requests 31 sessions and reports hasMoreSessions when the 31st exists", async () => {
+    const many = Array.from({ length: 31 }, (_, i) =>
+      session({ thread_id: `t-${i}`, has_files: true })
+    );
+    fetchMock.mockResolvedValue(respond(many));
+
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/sessions?limit=31");
+    // The archived seed page is unchanged by the smaller preload.
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContain(
+      "/api/sessions?archived=1&limit=50"
+    );
+    expect(result.current.hasMoreSessions).toBe(true);
+    // 30 kept: the 31st row is only the continuation probe.
+    expect(result.current.sessions).toHaveLength(30);
+  });
+
+  it("reports hasMoreSessions false when 30 or fewer sessions exist", async () => {
+    const thirty = Array.from({ length: 30 }, (_, i) =>
+      session({ thread_id: `t-${i}`, has_files: true })
+    );
+    fetchMock.mockResolvedValue(respond(thirty));
+
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    expect(result.current.hasMoreSessions).toBe(false);
+    expect(result.current.sessions).toHaveLength(30);
+  });
+
+  it("loadMoreSessions fetches the next page and reports continuation", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    const page = Array.from({ length: 50 }, (_, i) =>
+      session({ thread_id: `p-${i}`, has_files: true })
+    );
+    fetchMock.mockResolvedValue(respond(page));
+
+    let res!: { page: SessionData[]; hasMore: boolean };
+    await act(async () => {
+      res = await result.current.loadMoreSessions(50);
+    });
+
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/sessions?limit=50&offset=50");
+    expect(res.hasMore).toBe(true);
+    expect(res.page).toHaveLength(50);
+    // The preloaded sidebar list is untouched by the popup's paging.
+    expect(result.current.sessions).toEqual([NON_EMPTY]);
+  });
+
+  it("loadMoreSessions reports no continuation on a short page", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+
+    let res!: { page: SessionData[]; hasMore: boolean };
+    await act(async () => {
+      res = await result.current.loadMoreSessions(50);
+    });
+
+    expect(res.hasMore).toBe(false);
+    expect(res.page).toHaveLength(1);
+  });
+});
+
+describe("useSessions archived sessions", () => {
+  const ARCHIVED = session({
+    thread_id: "t-arch",
+    name: "Old analysis",
+    archived: true,
+    updated_at: "2026-08-03T00:00:00Z",
+  });
+
+  it("keeps archived rows out of the active list", async () => {
+    fetchMock.mockResolvedValue(respond([ARCHIVED, NON_EMPTY]));
+
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    expect(result.current.sessions.map((s) => s.thread_id)).toEqual(["t-used"]);
+    expect(result.current.archivedSessions.map((s) => s.thread_id)).toEqual([
+      "t-arch",
+    ]);
+  });
+
+  it("archives the open session without switching away from it", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.currentSessionId).toBe("t-used");
+
+    fetchMock.mockResolvedValue(respond({}));
+    await act(async () => result.current.archiveSession("t-used"));
+
+    expect(result.current.sessions).toEqual([]);
+    expect(result.current.archivedSessions).toEqual([
+      { ...NON_EMPTY, archived: true },
+    ]);
+    // Archiving is not deleting — the open chat stays put.
+    expect(result.current.currentSessionId).toBe("t-used");
+
+    const patch = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        url === "/api/sessions/t-used" && init?.method === "PATCH"
+    );
+    expect(JSON.parse(patch![1].body)).toEqual({ archived: true });
+  });
+
+  it("unarchives a row back into the active list", async () => {
+    fetchMock.mockResolvedValue(respond([ARCHIVED]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.sessions).toEqual([]);
+    expect(result.current.archivedSessions).toHaveLength(1);
+
+    fetchMock.mockResolvedValue(respond({}));
+    await act(async () => result.current.unarchiveSession("t-arch"));
+
+    expect(result.current.archivedSessions).toEqual([]);
+    expect(result.current.sessions).toEqual([
+      { ...ARCHIVED, archived: false },
+    ]);
+
+    const patch = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        url === "/api/sessions/t-arch" && init?.method === "PATCH"
+    );
+    expect(JSON.parse(patch![1].body)).toEqual({ archived: false });
+  });
+
+  it("loads archived rows lazily from the archived query", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    fetchMock.mockResolvedValue(respond([ARCHIVED]));
+    await act(async () => result.current.loadArchivedSessions());
+
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/sessions?archived=1&limit=50");
+    expect(result.current.archivedSessions.map((s) => s.thread_id)).toEqual([
+      "t-arch",
+    ]);
+  });
+
+  it("seeds the archived list on mount, outside the preload window", async () => {
+    // The preload window holds active rows only; the archived row is older
+    // than the 51-row page and must still surface in the collapsed section.
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === "/api/sessions?archived=1&limit=50") return respond([ARCHIVED]);
+      return respond([NON_EMPTY]);
+    });
+
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    await waitFor(() =>
+      expect(result.current.archivedSessions.map((s) => s.thread_id)).toEqual([
+        "t-arch",
+      ])
+    );
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContain(
+      "/api/sessions?archived=1&limit=50"
+    );
+  });
+
+  it("drops archived rows from a popup page", async () => {
+    fetchMock.mockResolvedValue(respond([NON_EMPTY]));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    const live = session({
+      thread_id: "p-live",
+      has_files: true,
+      updated_at: "2026-08-04T00:00:00Z",
+    });
+    const arch = session({ thread_id: "p-arch", has_files: true, archived: true });
+    fetchMock.mockResolvedValue(respond([live, arch]));
+
+    let res!: { page: SessionData[]; hasMore: boolean };
+    await act(async () => {
+      res = await result.current.loadMoreSessions(50);
+    });
+
+    expect(res.page.map((s) => s.thread_id)).toEqual(["p-live"]);
   });
 });

@@ -180,4 +180,72 @@ describe("SubAgentMonitor", () => {
     // Polled status overrides the agent-state status.
     await waitFor(() => expect(screen.getByText("Running")).toBeTruthy());
   });
+
+  it("sizes the list body the same with 0 tasks and with 8", () => {
+    mocks.tasks = {};
+    render(<SubAgentMonitor threadId="thread-1" />);
+    const empty = screen.getByText("No active subagents").parentElement as HTMLElement;
+    expect(empty.className).toContain("h-40");
+    cleanup();
+
+    mocks.tasks = Object.fromEntries(
+      Array.from({ length: 8 }, (_, i) => [
+        `task-${i}`,
+        task({ task_id: `task-${i}`, thread_id: `thread-${i}`, status: "completed" }),
+      ])
+    );
+    render(<SubAgentMonitor threadId="thread-1" />);
+    const body = screen
+      .getAllByText("seurat_qc_agent")[0]
+      .closest(".h-40") as HTMLElement;
+    expect(body).toBeTruthy();
+  });
+
+  it("delegates anchor jumps to onJumpToAnchor with the subagent anchor id", async () => {
+    mocks.tasks = { "task-1": task({ status: "completed" }) };
+    const onJumpToAnchor = vi.fn().mockResolvedValue(true);
+
+    render(
+      <SubAgentMonitor threadId="thread-1" onJumpToAnchor={onJumpToAnchor} />
+    );
+
+    // No transcript anchor in the document yet — the row says so.
+    fireEvent.click(
+      screen.getByTitle("Not loaded yet — click to load and scroll")
+    );
+
+    await waitFor(() =>
+      expect(onJumpToAnchor).toHaveBeenCalledWith("subagent-thread-1")
+    );
+  });
+
+  it("dims an agent whose transcript anchor is not loaded", () => {
+    mocks.tasks = { "task-1": task({ status: "completed" }) };
+
+    render(<SubAgentMonitor threadId="thread-1" />);
+
+    const name = screen.getByText("seurat_qc_agent");
+    expect(name.className).toContain("text-stone-400");
+    expect(name.className).toContain("font-medium");
+    expect(
+      screen.getByTitle("Not loaded yet — click to load and scroll")
+    ).toBeTruthy();
+  });
+
+  it("highlights an agent whose transcript anchor is rendered", () => {
+    mocks.tasks = { "task-1": task({ status: "completed" }) };
+    const anchor = document.createElement("div");
+    anchor.id = "subagent-thread-1";
+    document.body.appendChild(anchor);
+
+    try {
+      render(<SubAgentMonitor threadId="thread-1" />);
+
+      const name = screen.getByText("seurat_qc_agent");
+      expect(name.className).toContain("text-stone-700");
+      expect(screen.getByTitle("Scroll to chat")).toBeTruthy();
+    } finally {
+      anchor.remove();
+    }
+  });
 });

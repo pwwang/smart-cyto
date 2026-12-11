@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { X, ChevronRight, Anchor } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
@@ -125,9 +125,14 @@ interface SubAgentMonitorProps {
    * get the per-thread agent clone rather than the shared registry agent
    * (which only reflects the last run on any thread). */
   threadId?: string | null;
+  /** Page the transcript back until the anchor exists, then scroll to it. */
+  onJumpToAnchor?: (anchorId: string) => Promise<boolean> | boolean | void;
 }
 
-export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
+export function SubAgentMonitor({
+  threadId,
+  onJumpToAnchor,
+}: SubAgentMonitorProps) {
   // CopilotKit 1.71 narrowed useAgent's contract: a bare `threadId` is no
   // longer accepted, and the thread-scoped shape registers a PRIVATE agent
   // instance that the chat does not run on — this panel would then read a
@@ -182,6 +187,34 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
   // sends current data, avoiding stale closures when tasks change.
   const runningTasksRef = useRef(runningTasks);
   runningTasksRef.current = runningTasks;
+
+  // Which `subagent-*` transcript anchors are rendered right now. Anchors in
+  // the unloaded (paged) part of the transcript are absent from the DOM, so
+  // the dimmed/idle styling is refreshed on each poll tick.
+  const [loadedAnchors, setLoadedAnchors] = useState<Set<string>>(new Set());
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+
+  const refreshLoadedAnchors = useCallback(() => {
+    const next = new Set<string>();
+    for (const [, task] of tasksRef.current) {
+      const id = `subagent-${task.thread_id}`;
+      if (document.getElementById(id)) next.add(id);
+    }
+    setLoadedAnchors((prev) => {
+      if (prev.size === next.size && Array.from(next).every((id) => prev.has(id))) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const taskSignature = tasks.map(([, t]) => t.thread_id).join("|");
+  useEffect(() => {
+    refreshLoadedAnchors();
+    const timer = setInterval(refreshLoadedAnchors, POLL_INTERVAL);
+    return () => clearInterval(timer);
+  }, [refreshLoadedAnchors, taskSignature]);
 
   // Poll for status updates while any task is non-terminal
   useEffect(() => {
@@ -292,8 +325,19 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
     setResultError(null);
   }
 
-  function scrollToChat(task: AsyncTask) {
-    const el = document.getElementById(`subagent-${task.thread_id}`);
+  async function scrollToChat(task: AsyncTask) {
+    const anchorId = `subagent-${task.thread_id}`;
+
+    if (onJumpToAnchor) {
+      // The transcript may not have paged far enough for the anchor to exist;
+      // the page owns that paging (it holds the cursor and the message list).
+      await onJumpToAnchor(anchorId);
+      refreshLoadedAnchors();
+      return;
+    }
+
+    // Fallback when no pager is wired: only scroll if already rendered.
+    const el = document.getElementById(anchorId);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
       // Brief highlight pulse
@@ -338,7 +382,7 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
       </button>
 
       {!collapsed && (
-        <div className="max-h-[min(16rem,35vh)] overflow-y-auto">
+        <div className="h-40 overflow-y-auto">
           {tasks.length === 0 ? (
             <p className="px-4 py-3 text-xs text-stone-400 dark:text-stone-500">
               No active subagents
@@ -346,6 +390,8 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
           ) : (
             tasks.map(([taskId, task]) => {
               const terminal = isTerminal(task.status);
+              const anchorId = `subagent-${task.thread_id}`;
+              const anchorLoaded = loadedAnchors.has(anchorId);
               return (
                 <div
                   key={taskId}
@@ -362,7 +408,13 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${statusColor(task.status)}`}
                   />
-                  <span className="font-medium text-stone-700 dark:text-stone-300 truncate">
+                  <span
+                    className={`font-medium truncate ${
+                      anchorLoaded
+                        ? "text-stone-700 dark:text-stone-300"
+                        : "text-stone-400 dark:text-stone-500"
+                    }`}
+                  >
                     {task.agent_name}
                   </span>
                   <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
@@ -373,10 +425,14 @@ export function SubAgentMonitor({ threadId }: SubAgentMonitorProps) {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        scrollToChat(task);
+                        void scrollToChat(task);
                       }}
                       className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-stone-700 transition-colors cursor-pointer"
-                      title="Scroll to chat"
+                      title={
+                        anchorLoaded
+                          ? "Scroll to chat"
+                          : "Not loaded yet — click to load and scroll"
+                      }
                     >
                       <Anchor className="w-3 h-3" />
                     </button>

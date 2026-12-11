@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
+import { ArchivedSessions } from "@/components/archived-sessions";
 import { ArtifactPanel } from "@/components/artifact-panel";
 import { LoginGate } from "@/components/auth/login-gate";
 import { LogoutButton } from "@/components/auth/logout-button";
@@ -17,10 +18,22 @@ import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
 import {
+  AssistantMarkdown,
+  AssistantMessageShell,
+  UserMarkdown,
+  UserMessageShell,
+} from "@/components/message-content";
+import { Spinner } from "@/components/ui/spinner";
+import {
   EmptyChatState,
   shouldShowEmptyState,
 } from "@/components/empty-chat-state";
 import { isStale, shouldReplace, SYNC_INTERVAL_MS } from "@/lib/session-sync";
+
+const MESSAGE_PAGE_LIMIT = 30;
+const MAX_JUMP_PAGES = 40;
+const COMPACTED_NOTICE =
+  "Earlier messages were compacted; showing the most recent saved transcript.";
 
 /**
  * CopilotKit renders an assistant message's toolbar — the copy button — *after*
@@ -36,68 +49,24 @@ import { isStale, shouldReplace, SYNC_INTERVAL_MS } from "@/lib/session-sync";
  *
  * A `children` override replaces the message's wrapper as well — CopilotKit
  * renders that branch inside a `display: contents` div — so the wrapper is
- * reproduced here. The message list is a flex column, and without the box the
- * message's own elements become flex items of it, which silently re-spaces the
- * whole transcript.
+ * reproduced in the shells (src/components/message-content.tsx). The message
+ * list is a flex column, and without the box the message's own elements become
+ * flex items of it, which silently re-spaces the whole transcript.
+ *
+ * The markdown slots are overridden too: the transcript displays repo paths
+ * relative and renders `@url:` image directives, without touching stored
+ * messages — see src/lib/message-display.ts.
  *
  * Module-level so the object identity is stable across renders.
  */
 const MESSAGE_VIEW = {
-  /**
-   * Requests carry the hook the sticky stack measures: `data-request-id` is
-   * the message id, and the stack reads each request's position from the DOM
-   * order of these elements. The slot's render props carry `message` but no
-   * index (CopilotChatUserMessageProps), so an index attribute could not be
-   * filled in here anyway; the stack derives "3 of 7" from the order instead.
-   * See src/components/sticky-requests/index.tsx.
-   *
-   * The wrapper is reproduced — same classes as CopilotKit's default, since
-   * `children` replaces it (as in the assistant branch above). One thing the
-   * default does that this cannot: it renders message attachments, which this
-   * app disables (see the CopilotChat below).
-   */
   userMessage: {
-    children: ({ messageRenderer, toolbar, message }: {
-      messageRenderer: ReactNode;
-      toolbar: ReactNode;
-      message: { id: string };
-    }) => (
-      <div
-        className="copilotKitMessage copilotKitUserMessage cpk:flex cpk:flex-col cpk:items-end cpk:group cpk:pt-10"
-        data-testid="copilot-user-message"
-        data-message-id={message.id}
-        data-request-id={message.id}
-      >
-        {messageRenderer}
-        {toolbar}
-      </div>
-    ),
+    messageRenderer: UserMarkdown,
+    children: UserMessageShell,
   },
   assistantMessage: {
-    children: ({
-      markdownRenderer,
-      toolbar,
-      toolCallsView,
-      toolbarVisible,
-      message,
-    }: {
-      markdownRenderer: ReactNode;
-      toolbar: ReactNode;
-      toolCallsView: ReactNode;
-      /** The slot's own gate: false for a message with no text (or a running one). */
-      toolbarVisible?: boolean;
-      message: { id: string };
-    }) => (
-      <div
-        className="copilotKitMessage copilotKitAssistantMessage"
-        data-testid="copilot-assistant-message"
-        data-message-id={message.id}
-      >
-        {markdownRenderer}
-        {toolbarVisible && toolbar}
-        {toolCallsView}
-      </div>
-    ),
+    markdownRenderer: AssistantMarkdown,
+    children: AssistantMessageShell,
   },
 };
 
@@ -158,6 +127,24 @@ export default function HomePage() {
 
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
+  // Mirror of lastLoadedRef as React state so the loading indicator swaps out
+  // as soon as the session's initial page lands.
+  const [loadedSessionId, setLoadedSessionId] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [, setNextBefore] = useState<string | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [compactedNotice, setCompactedNotice] = useState(false);
+  const [userMessages, setUserMessages] = useState<Array<{ id: string; text: string }>>([]);
+  const [scrollToId, setScrollToId] = useState<string | null>(null);
+  const [jumpTargetId, setJumpTargetId] = useState<string | null>(null);
+  const hasMoreRef = useRef(false);
+  const nextBeforeRef = useRef<string | null>(null);
+  const loadingEarlierRef = useRef(false);
+  const pendingJumpRef = useRef<string | null>(null);
+  const pendingAnchorJumpRef = useRef<string | null>(null);
+  const hasLoadedEarlierRef = useRef(false);
+  const currentSessionIdRef = useRef(currentSessionId);
+  currentSessionIdRef.current = currentSessionId;
 
   // Keep a stable ref to the agent so effects don't depend on the unstable
   // CopilotKit proxy reference (which changes on every streaming update).
@@ -216,40 +203,119 @@ export default function HomePage() {
     const timers: ReturnType<typeof setTimeout>[] = [];
     const intervals: ReturnType<typeof setInterval>[] = [];
 
-    // Fetch the checkpointer's state and reconcile the client with it.
-    // `force` replaces the client list whatever its length — used for a
-    // session switch, and by the watchdog when the stream is presumed dead.
-    // Otherwise only a longer server list wins, so a live stream is never
-    // fought.
+    // Reset per-session paging & compaction state on session switch
+    if (lastLoadedRef.current !== currentSessionId) {
+      hasLoadedEarlierRef.current = false;
+      hasMoreRef.current = false;
+      nextBeforeRef.current = null;
+      loadingEarlierRef.current = false;
+      pendingJumpRef.current = null;
+      pendingAnchorJumpRef.current = null;
+      setHasMore(false);
+      setNextBefore(null);
+      setLoadingEarlier(false);
+      setCompactedNotice(false);
+      setUserMessages([]);
+      setScrollToId(null);
+      setJumpTargetId(null);
+    }
+
+    // Fetch the newest page of the checkpointer's state and reconcile the
+    // client with it. `force` replaces the client list whatever its length —
+    // used for a session switch, and by the watchdog when the stream is
+    // presumed dead. Otherwise only new/longer server messages win, so a live
+    // stream (or already-prepended older pages) is never clobbered.
     async function syncFromServer({ force = false }: { force?: boolean } = {}) {
       if (syncing || cancelled) return;
       syncing = true;
       try {
         const res = await fetch(
-          `/api/sessions/${currentSessionId}/state`
+          `/api/sessions/${currentSessionId}/state?limit=${MESSAGE_PAGE_LIMIT}`
         );
         if (!res.ok || cancelled) return;
-        const { messages, async_tasks } = await res.json();
+        const {
+          messages,
+          user_messages,
+          async_tasks,
+          next_before,
+          has_more,
+          stale,
+          summarized,
+        } = await res.json();
         if (cancelled) return;
-        const clientCount = ag.messages?.length ?? 0;
-        if (
-          messages.length > 0 &&
-          (force || shouldReplace(clientCount, messages.length))
-        ) {
-          ag.setMessages(messages);
-          // The CopilotKit runner replays compacted historic run events on
-          // agent connect, which can replace the client message list with a
-          // lossy version right after we set the correct one (runs recorded
-          // before the corrected final snapshot was added). Re-assert the
-          // correct list shortly after if it shrank — a longer list means a
-          // new run has legitimately added messages.
-          const reassert = setTimeout(() => {
-            if (!cancelled && (ag.messages?.length ?? 0) < messages.length) {
-              ag.setMessages(messages);
+
+        const existing = (ag.messages ?? []) as Array<{ id?: string }>;
+        const clientCount = existing.length;
+        const serverMsgs = (Array.isArray(messages) ? messages : []) as Array<{
+          id?: string;
+        }>;
+        const newestServerId = serverMsgs[serverMsgs.length - 1]?.id;
+        const hasNewTail =
+          Boolean(newestServerId) &&
+          !existing.some((m) => m.id === newestServerId);
+
+        if (serverMsgs.length > 0) {
+          let nextList: Array<{ id?: string }> | null = null;
+          if (!hasLoadedEarlierRef.current) {
+            if (
+              force ||
+              shouldReplace(clientCount, serverMsgs.length) ||
+              hasNewTail
+            ) {
+              nextList = serverMsgs;
             }
-          }, 1500);
-          timers.push(reassert);
+          } else if (force || hasNewTail) {
+            // Preserve any older pages already prepended ahead of the newest page.
+            const anchorId = serverMsgs[0]?.id;
+            const anchorIdx = anchorId
+              ? existing.findIndex((m) => m.id === anchorId)
+              : -1;
+            if (anchorIdx > 0) {
+              nextList = [...existing.slice(0, anchorIdx), ...serverMsgs];
+            } else {
+              const seen = new Set(existing.map((m) => m.id).filter(Boolean));
+              const appended = serverMsgs.filter(
+                (m) => !m.id || !seen.has(m.id)
+              );
+              if (appended.length > 0) {
+                nextList = [...existing, ...appended];
+              }
+            }
+          }
+
+          if (nextList) {
+            ag.setMessages(nextList as Parameters<typeof ag.setMessages>[0]);
+            // The CopilotKit runner replays compacted historic run events on
+            // agent connect, which can replace the client message list with a
+            // lossy version right after we set the correct one (runs recorded
+            // before the corrected final snapshot was added). Re-assert the
+            // correct list shortly after if it shrank — a longer list means a
+            // new run has legitimately added messages.
+            const asserted = nextList;
+            const reassert = setTimeout(() => {
+              if (!cancelled && (ag.messages?.length ?? 0) < asserted.length) {
+                ag.setMessages(asserted as Parameters<typeof ag.setMessages>[0]);
+              }
+            }, 1500);
+            timers.push(reassert);
+          }
         }
+
+        if (!hasLoadedEarlierRef.current) {
+          const nextHasMore = Boolean(has_more);
+          const nextCursor = typeof next_before === "string" ? next_before : null;
+          hasMoreRef.current = nextHasMore;
+          nextBeforeRef.current = nextCursor;
+          setHasMore(nextHasMore);
+          setNextBefore(nextCursor);
+        }
+        if (Array.isArray(user_messages)) {
+          setUserMessages(user_messages);
+        }
+        if (stale || summarized) {
+          setCompactedNotice(true);
+        }
+
         if (async_tasks && Object.keys(async_tasks).length > 0) {
           // A redundant setState would fire onStateChanged and make a dead
           // stream look alive to the watchdog — only write a real change.
@@ -263,6 +329,7 @@ export default function HomePage() {
         // Mode double-invocation from skipping the real load.
         if (!cancelled) {
           lastLoadedRef.current = currentSessionId;
+          setLoadedSessionId(currentSessionId);
         }
       } catch (err) {
         console.warn("Failed to load thread history:", err);
@@ -301,6 +368,244 @@ export default function HomePage() {
       for (const t of intervals) clearInterval(t);
     };
   }, [currentSessionId]);
+
+  const fetchEarlierPage = useCallback(
+    async (
+      sessionId: string,
+      cursor: string
+    ): Promise<{
+      messages: Array<{ id?: string }>;
+      nextBefore: string | null;
+      hasMore: boolean;
+    } | null> => {
+      const ag = agentRef.current;
+      if (!ag) return null;
+
+      const res = await fetch(
+        `/api/sessions/${sessionId}/state?limit=${MESSAGE_PAGE_LIMIT}&before=${encodeURIComponent(cursor)}`
+      );
+      if (!res.ok || currentSessionIdRef.current !== sessionId) return null;
+      const { messages, user_messages, next_before, has_more, stale, summarized } =
+        await res.json();
+      if (currentSessionIdRef.current !== sessionId) return null;
+
+      const older = (Array.isArray(messages) ? messages : []) as Array<{
+        id?: string;
+      }>;
+      const existing = (ag.messages ?? []) as Array<{ id?: string }>;
+      const seen = new Set(existing.map((m) => m.id).filter(Boolean));
+      const fresh = older.filter((m) => !m.id || !seen.has(m.id));
+      if (fresh.length > 0) {
+        hasLoadedEarlierRef.current = true;
+        ag.setMessages([
+          ...fresh,
+          ...existing,
+        ] as Parameters<typeof ag.setMessages>[0]);
+      }
+
+      const nextHasMore = Boolean(has_more);
+      const nextCursor = typeof next_before === "string" ? next_before : null;
+      hasMoreRef.current = nextHasMore;
+      nextBeforeRef.current = nextCursor;
+      setHasMore(nextHasMore);
+      setNextBefore(nextCursor);
+      if (Array.isArray(user_messages)) {
+        setUserMessages(user_messages);
+      }
+      if (stale || summarized) {
+        setCompactedNotice(true);
+      }
+
+      return { messages: older, nextBefore: nextCursor, hasMore: nextHasMore };
+    },
+    []
+  );
+
+  const loadEarlierMessages = useCallback(async () => {
+    const sessionId = currentSessionIdRef.current;
+    const cursor = nextBeforeRef.current;
+    if (!sessionId || !agentRef.current || !cursor || loadingEarlierRef.current) {
+      return;
+    }
+
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    try {
+      await fetchEarlierPage(sessionId, cursor);
+    } catch (err) {
+      console.warn("Failed to load earlier messages:", err);
+    } finally {
+      if (currentSessionIdRef.current === sessionId) {
+        loadingEarlierRef.current = false;
+        setLoadingEarlier(false);
+      }
+    }
+  }, [fetchEarlierPage]);
+
+  const loadUntilMessage = useCallback(
+    async (targetId: string) => {
+      const sessionId = currentSessionIdRef.current;
+      const ag = agentRef.current;
+      if (!sessionId || !ag) return;
+
+      const hasMessage = () =>
+        ((agentRef.current?.messages ?? []) as Array<{ id?: string }>).some(
+          (m) => m.id === targetId
+        );
+
+      if (hasMessage()) {
+        setScrollToId(targetId);
+        return;
+      }
+
+      if (loadingEarlierRef.current) {
+        pendingJumpRef.current = targetId;
+        return;
+      }
+
+      loadingEarlierRef.current = true;
+      setLoadingEarlier(true);
+      setJumpTargetId(targetId);
+      try {
+        let pages = 0;
+        while (
+          !hasMessage() &&
+          hasMoreRef.current &&
+          nextBeforeRef.current &&
+          pages < MAX_JUMP_PAGES
+        ) {
+          const cursor = nextBeforeRef.current;
+          const result = await fetchEarlierPage(sessionId, cursor);
+          if (!result || currentSessionIdRef.current !== sessionId) break;
+          pages += 1;
+          if (
+            result.messages.some((m) => m.id === targetId) ||
+            result.nextBefore === cursor
+          ) {
+            break;
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to load target message:", err);
+      } finally {
+        if (currentSessionIdRef.current === sessionId) {
+          setJumpTargetId(null);
+          loadingEarlierRef.current = false;
+          setLoadingEarlier(false);
+          setScrollToId(targetId);
+        }
+      }
+    },
+    [fetchEarlierPage]
+  );
+
+  // Start a queued jump as soon as the in-flight load finishes.
+  useEffect(() => {
+    if (loadingEarlier) return;
+    const pending = pendingJumpRef.current;
+    if (!pending) return;
+    pendingJumpRef.current = null;
+    void loadUntilMessage(pending);
+  }, [loadingEarlier, loadUntilMessage]);
+
+  const flashAnchor = useCallback((el: HTMLElement) => {
+    // Smooth scrolling is paused while the tab is hidden, so a jump started
+    // just before switching tabs would land nowhere. Jump instantly then.
+    const behavior: ScrollBehavior =
+      document.visibilityState === "visible" ? "smooth" : "auto";
+    el.scrollIntoView({ behavior, block: "center" });
+    // Brief highlight pulse — the same one the subagent monitor used to apply.
+    el.style.transition = "background-color 0.3s ease";
+    const origBg = el.style.backgroundColor;
+    el.style.backgroundColor = "var(--primary)";
+    el.style.setProperty("--tw-bg-opacity", "0.15");
+    setTimeout(() => {
+      el.style.backgroundColor = origBg;
+    }, 1500);
+  }, []);
+
+  // Scroll the transcript to a DOM anchor (a subagent's tool row), paging
+  // earlier messages in until the anchor exists. Complements loadUntilMessage,
+  // which only knows MESSAGE ids; transcript anchors live on tool rows that
+  // may sit in the not-yet-loaded part of the history.
+  const jumpToAnchor = useCallback(
+    async (anchorId: string): Promise<boolean> => {
+      const findAnchor = () => document.getElementById(anchorId);
+
+      const existing = findAnchor();
+      if (existing) {
+        flashAnchor(existing);
+        return true;
+      }
+
+      const sessionId = currentSessionIdRef.current;
+      if (!sessionId || !agentRef.current) return false;
+
+      // Never run two page loads at once — the settle effect below runs a
+      // queued jump once the in-flight load finishes.
+      if (loadingEarlierRef.current) {
+        pendingAnchorJumpRef.current = anchorId;
+        return false;
+      }
+
+      loadingEarlierRef.current = true;
+      setLoadingEarlier(true);
+      try {
+        let pages = 0;
+        while (
+          !findAnchor() &&
+          hasMoreRef.current &&
+          nextBeforeRef.current &&
+          pages < MAX_JUMP_PAGES
+        ) {
+          const cursor = nextBeforeRef.current;
+          const result = await fetchEarlierPage(sessionId, cursor);
+          if (!result || currentSessionIdRef.current !== sessionId) break;
+          pages += 1;
+          // Let React commit the prepended page before re-checking the DOM.
+          // A timer, not requestAnimationFrame: rAF never fires in a hidden
+          // tab, which would hang a jump the user started before switching
+          // tabs and leave loadingEarlierRef stuck true.
+          await new Promise<void>((resolve) =>
+            setTimeout(() => resolve(), 16)
+          );
+          // A page that did not advance the cursor would loop forever.
+          if (result.nextBefore === cursor && !findAnchor()) break;
+        }
+
+        const el = findAnchor();
+        if (!el) return false;
+        flashAnchor(el);
+        // A page committed after this scroll shifts the transcript down by its
+        // own height, so re-assert once the layout has settled.
+        window.setTimeout(() => {
+          const again = findAnchor();
+          if (again) flashAnchor(again);
+        }, 300);
+        return true;
+      } catch (err) {
+        console.warn("Failed to jump to anchor:", err);
+        return false;
+      } finally {
+        if (currentSessionIdRef.current === sessionId) {
+          loadingEarlierRef.current = false;
+          setLoadingEarlier(false);
+        }
+      }
+    },
+    [fetchEarlierPage, flashAnchor]
+  );
+
+  // Start a queued anchor jump as soon as the in-flight load finishes.
+  useEffect(() => {
+    if (loadingEarlier) return;
+    const pending = pendingAnchorJumpRef.current;
+    if (!pending) return;
+    pendingAnchorJumpRef.current = null;
+    void jumpToAnchor(pending);
+  }, [loadingEarlier, jumpToAnchor]);
+
+  const handleScrollToHandled = useCallback(() => setScrollToId(null), []);
 
   // After the first exchange completes, refresh the session list so the
   // auto-generated title appears in the sidebar. The title middleware runs
@@ -406,14 +711,36 @@ export default function HomePage() {
               // logo and tip on top of a full conversation. The render props
               // carry only messageView/input/scrollView/suggestionView.
               const transcript = (agent as { messages?: unknown[] }).messages;
+              const loaded = loadedSessionId === currentSessionId;
               return (
                 <ChatLayout
                   {...props}
                   emptyState={
-                    shouldShowEmptyState(transcript) ? <EmptyChatState /> : null
+                    !loaded ? (
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        className="flex items-center gap-2 text-sm text-stone-400"
+                      >
+                        <Spinner size="sm" />
+                        <span>Loading messages…</span>
+                      </div>
+                    ) : shouldShowEmptyState(transcript) ? (
+                      <EmptyChatState />
+                    ) : null
                   }
                   mode={mode}
                   onModeChange={setMode}
+                  hasMore={hasMore}
+                  loadingEarlier={loadingEarlier}
+                  onLoadEarlier={loadEarlierMessages}
+                  notice={compactedNotice ? COMPACTED_NOTICE : null}
+                  userMessages={userMessages}
+                  stickyEnabled={loaded}
+                  loadingTargetId={jumpTargetId}
+                  onJumpToRequest={loadUntilMessage}
+                  scrollToId={scrollToId}
+                  onScrollToHandled={handleScrollToHandled}
                 />
               );
             }}
@@ -429,9 +756,17 @@ export default function HomePage() {
         )
       }
       sidebarContent={<SessionList />}
-      // Pinned above the footer: the monitor must not scroll away with the
-      // sessions list, and its fixed height keeps the list's room stable.
-      sidebarBottom={<SubAgentMonitor threadId={currentSessionId} />}
+      // Pinned above the footer: neither section must scroll away with the
+      // sessions list, and their fixed heights keep the list's room stable.
+      sidebarBottom={
+        <>
+          <ArchivedSessions />
+          <SubAgentMonitor
+            threadId={currentSessionId}
+            onJumpToAnchor={jumpToAnchor}
+          />
+        </>
+      }
       sidebarFooter={
         // A reload, not a state reset: the session list, the CopilotKit
         // agent binding and the artifact panel are all scoped to the account

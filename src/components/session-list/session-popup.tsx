@@ -1,8 +1,12 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { X, Search, MessageSquare } from "lucide-react";
+import { X, Search } from "lucide-react";
 import { useSessionContext, type SessionData } from "@/hooks/use-session-context";
+import { visibleSessions, mergeSessions } from "@/hooks/use-sessions";
+import { SessionRow } from "./session-row";
+
+const PRELOADED = 50;
 
 interface SessionPopupProps {
   onClose: () => void;
@@ -14,8 +18,15 @@ export function SessionPopup({ onClose }: SessionPopupProps) {
     currentSessionId,
     switchSession,
     deleteSession,
+    renameSession,
+    archiveSession,
+    hasMoreSessions,
+    loadMoreSessions,
   } = useSessionContext();
   const [search, setSearch] = useState("");
+  const [extra, setExtra] = useState<SessionData[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [unloaded, setUnloaded] = useState(hasMoreSessions);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Focus search input on mount
@@ -32,11 +43,45 @@ export function SessionPopup({ onClose }: SessionPopupProps) {
     return () => window.removeEventListener("keydown", handleKey);
   }, [onClose]);
 
+  // Fetch the remainder of the server list, one page at a time, until
+  // exhausted. A failure leaves `unloaded` true so the note below still
+  // tells the user search only covers what is loaded.
+  useEffect(() => {
+    if (!hasMoreSessions) return;
+    let cancelled = false;
+    async function loadAll() {
+      setLoadingMore(true);
+      let offset = PRELOADED;
+      try {
+        while (!cancelled) {
+          const { page, hasMore } = await loadMoreSessions(offset);
+          if (cancelled) return;
+          setExtra((prev) => mergeSessions(prev, page));
+          offset += page.length;
+          if (!hasMore) {
+            setUnloaded(false);
+            break;
+          }
+        }
+      } catch {
+        // Keep `unloaded` true.
+      } finally {
+        if (!cancelled) setLoadingMore(false);
+      }
+    }
+    loadAll();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasMoreSessions, loadMoreSessions]);
+
+  const all = visibleSessions(mergeSessions(sessions, extra), currentSessionId);
+
   const filtered = search
-    ? sessions.filter((s) =>
+    ? all.filter((s) =>
         (s.name || "").toLowerCase().includes(search.toLowerCase())
       )
-    : sessions;
+    : all;
 
   function handleSelect(threadId: string) {
     switchSession(threadId);
@@ -45,6 +90,7 @@ export function SessionPopup({ onClose }: SessionPopupProps) {
 
   return (
     <div
+      data-testid="session-popup"
       className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh]"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -96,14 +142,27 @@ export function SessionPopup({ onClose }: SessionPopupProps) {
             </p>
           ) : (
             filtered.map((session) => (
-              <SessionPopupItem
+              <SessionRow
                 key={session.thread_id}
                 session={session}
+                variant="popup"
                 isActive={session.thread_id === currentSessionId}
                 onSelect={() => handleSelect(session.thread_id)}
                 onDelete={() => deleteSession(session.thread_id)}
+                onRename={(name) => renameSession(session.thread_id, name)}
+                onArchiveToggle={() => archiveSession(session.thread_id)}
               />
             ))
+          )}
+          {loadingMore && (
+            <p className="px-3 py-2 text-xs text-stone-400 dark:text-stone-500 text-center">
+              Loading more sessions…
+            </p>
+          )}
+          {unloaded && !loadingMore && (
+            <p className="px-3 py-2 text-xs text-stone-400 dark:text-stone-500 text-center">
+              More sessions remain unloaded.
+            </p>
           )}
         </div>
       </div>
@@ -111,51 +170,3 @@ export function SessionPopup({ onClose }: SessionPopupProps) {
   );
 }
 
-function SessionPopupItem({
-  session,
-  isActive,
-  onSelect,
-  onDelete,
-}: {
-  session: SessionData;
-  isActive: boolean;
-  onSelect: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <div
-      onClick={onSelect}
-      className={`flex items-center gap-3 px-3 py-2.5 rounded-md cursor-pointer transition-colors group ${
-        isActive
-          ? "bg-stone-200 dark:bg-stone-700"
-          : "hover:bg-stone-100 dark:hover:bg-stone-800"
-      }`}
-    >
-      <MessageSquare
-        className={`w-4 h-4 shrink-0 ${
-          isActive
-            ? "text-stone-600 dark:text-stone-300"
-            : "text-stone-400 dark:text-stone-500"
-        }`}
-      />
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-stone-700 dark:text-stone-300 truncate">
-          {session.name || "New Session"}
-        </p>
-        <p className="text-[10px] text-stone-400 dark:text-stone-500">
-          {new Date(session.created_at).toLocaleDateString()}
-        </p>
-      </div>
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-        className="shrink-0 p-1 rounded opacity-0 group-hover:opacity-100 hover:bg-stone-300 dark:hover:bg-stone-600 transition-all"
-        title="Delete session"
-      >
-        <X className="w-3.5 h-3.5 text-stone-500 dark:text-stone-400" />
-      </button>
-    </div>
-  );
-}
