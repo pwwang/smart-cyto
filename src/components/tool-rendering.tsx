@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Copy } from "lucide-react";
 import { Streamdown } from "streamdown";
+import { displayPaths, formatMessageText } from "@/lib/message-display";
 
 /** How long the copy button wears its "Copied" tick. */
 const COPIED_MS = 1500;
@@ -64,7 +65,7 @@ function summarizeArgs(entries: [string, unknown][]): string {
       if (typeof value === "object" && value !== null) {
         return `${Object.keys(value).length} ${key}`;
       }
-      const text = String(value);
+      const text = displayPaths(String(value));
       return `${key} ${text.length > 48 ? `${text.slice(0, 47)}…` : text}`;
     })
     .join(" · ");
@@ -83,13 +84,16 @@ function summarizeResult(result?: string): string {
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       for (const key of ["content", "message", "status"]) {
-        if (typeof parsed[key] === "string") return parsed[key];
+        const value = parsed[key];
+        if (typeof value === "string") return displayPaths(value);
       }
     } catch {
       // Not JSON — fall through to the raw first line.
     }
   }
-  return text.split("\n").find((line) => line.trim() !== "") ?? "";
+  return displayPaths(
+    text.split("\n").find((line) => line.trim() !== "") ?? ""
+  );
 }
 
 /**
@@ -278,7 +282,7 @@ export function ToolReasoning({ name, args, status, result, anchorId }: ToolReas
                   : typeof value === "object" && value !== null
                     ? `{${Object.keys(value).length} keys}`
                     : typeof value === "string"
-                      ? `"${value}"`
+                      ? `"${displayPaths(value)}"`
                       : String(value)}
               </span>
             </div>
@@ -303,13 +307,13 @@ function ToolResult({ result, markdown }: { result: string; markdown?: boolean }
   if (markdown) {
     return (
       <div className="prose dark:prose-invert max-h-48 max-w-none overflow-y-auto text-xs [&_blockquote]:text-xs [&_code]:text-xs [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_li]:text-xs [&_p]:text-xs [&_pre]:text-xs [&_td]:text-xs [&_th]:text-xs">
-        <Streamdown>{result}</Streamdown>
+        <Streamdown>{formatMessageText(result)}</Streamdown>
       </div>
     );
   }
   return (
     <div className="max-h-48 overflow-y-auto text-xs break-words whitespace-pre-wrap text-[var(--foreground)]">
-      {result}
+      {displayPaths(result)}
     </div>
   );
 }

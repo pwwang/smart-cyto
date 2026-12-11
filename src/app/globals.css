@@ -3,6 +3,11 @@
 
 @import "tailwindcss";
 
+/* Streamdown ships class names but no stylesheet, so Tailwind must scan its
+   bundle or its own controls (the image download button, the table's copy and
+   download buttons) render with no position at all. */
+@source "../../node_modules/streamdown/dist";
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
@@ -298,4 +303,24 @@ html {
   border-radius: calc(var(--radius) * 0.5);
   font-size: unset;
   line-height: unset;
+}
+
+/* Streamdown's table controls sit above the table. Put the copy and download
+   buttons at the bottom right instead by reordering the wrapper's two children
+   (the control row and the scroll container). Only `order` and alignment are
+   set here: CopilotKit already makes the wrapper a column flex box, and
+   changing the <table>'s own display breaks its column sizing. */
+div[data-streamdown="table-wrapper"] > div:first-child {
+  order: 2;
+  justify-content: flex-end;
+  padding-top: 0.25rem;
+}
+
+/* The image download button is bottom-right inside the image by its own
+   classes; the rule above is why those classes exist at all. Keep it visible
+   on touch devices, where there is no hover to reveal it. */
+@media (hover: none) {
+  [data-streamdown="image-wrapper"] > button[title="Download image"] {
+    opacity: 1;
+  }
 }
