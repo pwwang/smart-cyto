@@ -62,7 +62,7 @@ with open(dst, "w") as f:
 PY
 
 cd "$REPO/agent"
-nohup setsid .venv/bin/langgraph dev --config langgraph.e2e.json --port "$PORT" --no-browser --no-reload > "$TMP_DIR/suite-server.log" 2>&1 &
+nohup setsid .venv/bin/langgraph dev --config langgraph.e2e.json --port "$PORT" --no-browser --no-reload --n-jobs-per-worker 4 > "$TMP_DIR/suite-server.log" 2>&1 &
 SRV=$!
 echo "$SRV" > "$TMP_DIR/suite.pid"
 cd "$REPO"
@@ -78,14 +78,18 @@ cleanup() {
 trap cleanup EXIT
 
 ready=0
-for _ in $(seq 1 45); do
+# Under load the custom checkpointer can take well over a minute to answer /ok
+# (55s measured standalone, longer with a dev stack running beside it), so the
+# default window is 3 minutes and can be raised with E2E_READY_TRIES.
+tries=${E2E_READY_TRIES:-90}
+for _ in $(seq 1 "$tries"); do
   if [ "$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$PORT/ok")" = "200" ]; then
     ready=1
     break
   fi
   sleep 2
 done
-echo "server ready=$ready pid=$SRV port=$PORT"
+echo "server ready=$ready pid=$SRV port=$PORT (waited up to $((tries * 2))s)"
 [ "$ready" = "1" ] || { tail -40 "$TMP_DIR/suite-server.log"; exit 1; }
 
 SC_AGENT_URL="http://127.0.0.1:$PORT" \
