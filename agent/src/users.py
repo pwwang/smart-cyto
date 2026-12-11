@@ -125,13 +125,13 @@ def ensure_local_user() -> dict:
     """Create the anonymous/legacy ``local`` user idempotently (no usable password)."""
     with _lock:
         conn = _get_conn()
-        conn.execute(
-            "INSERT OR IGNORE INTO users "
-            "(id, username, password_hash, salt, role, created_at, disabled) "
-            "VALUES (?, ?, '', '', 'user', ?, 0)",
-            (LOCAL_USER_ID, LOCAL_USER_ID, _utcnow()),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO users "
+                "(id, username, password_hash, salt, role, created_at, disabled) "
+                "VALUES (?, ?, '', '', 'user', ?, 0)",
+                (LOCAL_USER_ID, LOCAL_USER_ID, _utcnow()),
+            )
         row = conn.execute(
             "SELECT id, username, role, created_at, disabled FROM users WHERE id = ?",
             (LOCAL_USER_ID,),
@@ -162,9 +162,11 @@ def create_user(username: str, password: str, role: str = "user") -> dict:
                 "VALUES (?, ?, ?, ?, ?, ?, 0)",
                 (user_id, clean, pw_hash, salt, role, now),
             )
-            conn.commit()
         except sqlite3.IntegrityError as exc:
+            conn.rollback()
             raise ValueError(f"Username already exists: {clean}") from exc
+        else:
+            conn.commit()
 
     return {
         "id": user_id,
@@ -204,12 +206,12 @@ def issue_token(user_id: str, label: str | None = None) -> str:
         if row is None or row[1]:
             raise ValueError(f"Cannot issue token for unknown or disabled user: {user_id}")
         raw = f"sc_{secrets.token_urlsafe(32)}"
-        conn.execute(
-            "INSERT INTO api_tokens (token_hash, user_id, label, created_at, last_used_at) "
-            "VALUES (?, ?, ?, ?, NULL)",
-            (_sha256_hex(raw), user_id, label, _utcnow()),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                "INSERT INTO api_tokens (token_hash, user_id, label, created_at, last_used_at) "
+                "VALUES (?, ?, ?, ?, NULL)",
+                (_sha256_hex(raw), user_id, label, _utcnow()),
+            )
     return raw
 
 
@@ -219,12 +221,12 @@ def revoke_token(token: str) -> bool:
         return False
     with _lock:
         conn = _get_conn()
-        cur = conn.execute(
-            "DELETE FROM api_tokens WHERE token_hash = ?",
-            (_sha256_hex(token),),
-        )
-        conn.commit()
-        return cur.rowcount > 0
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM api_tokens WHERE token_hash = ?",
+                (_sha256_hex(token),),
+            )
+    return cur.rowcount > 0
 
 
 def resolve_token(token: str) -> dict | None:
@@ -242,11 +244,11 @@ def resolve_token(token: str) -> dict | None:
         ).fetchone()
         if row is None or row[4]:
             return None
-        conn.execute(
-            "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
-            (_utcnow(), token_hash),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
+                (_utcnow(), token_hash),
+            )
     return _row_to_user(row)
 
 
@@ -274,19 +276,19 @@ def set_user_disabled(user_id: str, disabled: bool) -> bool:
     """Enable or disable a user. Returns True if the user existed."""
     with _lock:
         conn = _get_conn()
-        cur = conn.execute(
-            "UPDATE users SET disabled = ? WHERE id = ?",
-            (1 if disabled else 0, user_id),
-        )
-        conn.commit()
-        return cur.rowcount > 0
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET disabled = ? WHERE id = ?",
+                (1 if disabled else 0, user_id),
+            )
+    return cur.rowcount > 0
 
 
 def delete_user(user_id: str) -> bool:
     """Delete a user and all of their API tokens. Returns True if the user existed."""
     with _lock:
         conn = _get_conn()
-        conn.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
-        cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-        conn.commit()
-        return cur.rowcount > 0
+        with conn:
+            conn.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
+            cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    return cur.rowcount > 0
