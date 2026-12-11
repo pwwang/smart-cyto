@@ -197,7 +197,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     name TEXT,
     user_id TEXT NOT NULL DEFAULT 'local',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    archived INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -209,6 +210,16 @@ def _ensure_user_id_column(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'"
         )
+
+
+def _ensure_archived_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add ``archived`` to pre-existing ``sessions`` tables."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "archived" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+        )
+
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -229,6 +240,7 @@ def _get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute(_SCHEMA_SQL)
     _ensure_user_id_column(conn)
+    _ensure_archived_column(conn)
     conn.commit()
     _conn_local.path = path
     _conn_local.conn = conn
@@ -242,6 +254,7 @@ def _row_to_session(row: tuple) -> dict:
         "created_at": row[2],
         "updated_at": row[3],
         "user_id": row[4],
+        "archived": bool(row[5]),
     }
 
 
@@ -265,20 +278,20 @@ def touch_session_activity(thread_id: str) -> None:
 
 
 def get_session(thread_id: str, user_id: str | None = None) -> dict | None:
-    """Return {thread_id, name, created_at, updated_at, user_id} or None.
+    """Return the session row (including ``archived``) or None.
 
     When ``user_id`` is provided, only returns the row if owned by that user.
     """
     conn = _get_conn()
     if user_id is not None:
         row = conn.execute(
-            "SELECT thread_id, name, created_at, updated_at, user_id "
+            "SELECT thread_id, name, created_at, updated_at, user_id, archived "
             "FROM sessions WHERE thread_id = ? AND user_id = ?",
             (thread_id, user_id),
         ).fetchone()
     else:
         row = conn.execute(
-            "SELECT thread_id, name, created_at, updated_at, user_id "
+            "SELECT thread_id, name, created_at, updated_at, user_id, archived "
             "FROM sessions WHERE thread_id = ?",
             (thread_id,),
         ).fetchone()
@@ -289,17 +302,24 @@ def list_sessions(
     limit: int = 50,
     offset: int = 0,
     user_id: str = "local",
+    archived: bool | None = None,
 ) -> list[dict]:
-    """List sessions for ``user_id`` ordered by updated_at desc."""
-    rows = (
-        _get_conn()
-        .execute(
-            "SELECT thread_id, name, created_at, updated_at, user_id "
-            "FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            (user_id, limit, offset),
-        )
-        .fetchall()
+    """List sessions for ``user_id`` ordered by updated_at desc.
+
+    ``archived`` filters the listing when given; ``None`` returns both active
+    and archived rows. Every row carries ``archived`` as a boolean.
+    """
+    query = (
+        "SELECT thread_id, name, created_at, updated_at, user_id, archived "
+        "FROM sessions WHERE user_id = ?"
     )
+    params: list[object] = [user_id]
+    if archived is not None:
+        query += " AND archived = ?"
+        params.append(1 if archived else 0)
+    query += " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
+    rows = _get_conn().execute(query, params).fetchall()
     return [_row_to_session(r) for r in rows]
 
 
@@ -337,10 +357,12 @@ def upsert_session(
     thread_id: str,
     name: str | None = None,
     user_id: str = "local",
+    archived: bool | None = None,
 ) -> dict:
     """Insert or update a session row scoped to ``user_id``.
 
-    Raises ``PermissionError`` if ``thread_id`` already belongs to a different user.
+    ``archived=None`` leaves an existing row's flag untouched. Raises
+    ``PermissionError`` if ``thread_id`` already belongs to a different user.
     """
     now = _utcnow()
     conn = _get_conn()
@@ -352,16 +374,31 @@ def upsert_session(
         if existing[3] != user_id:
             raise PermissionError("Session belongs to another user")
         conn.execute(
-            "UPDATE sessions SET name = COALESCE(?, name), updated_at = ? "
+            "UPDATE sessions SET name = COALESCE(?, name), "
+            "archived = COALESCE(?, archived), updated_at = ? "
             "WHERE thread_id = ? AND user_id = ?",
-            (name, now, thread_id, user_id),
+            (
+                name,
+                None if archived is None else (1 if archived else 0),
+                now,
+                thread_id,
+                user_id,
+            ),
         )
     else:
         created = _thread_created_at(conn, thread_id) or now
         conn.execute(
-            "INSERT INTO sessions (thread_id, name, user_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (thread_id, name, user_id, created, now),
+            "INSERT INTO sessions "
+            "(thread_id, name, user_id, created_at, updated_at, archived) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                thread_id,
+                name,
+                user_id,
+                created,
+                now,
+                1 if archived else 0,
+            ),
         )
     conn.commit()
     return get_session(thread_id, user_id=user_id)  # type: ignore[return-value]

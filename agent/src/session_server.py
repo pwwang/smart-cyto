@@ -865,15 +865,25 @@ async def handle_list_sessions(request: Request):
     limit = int(request.query_params.get("limit", 50))
     offset = int(request.query_params.get("offset", 0))
     user_id = _request_user_id(request)
+    archived_param = request.query_params.get("archived")
+    archived = (
+        None
+        if archived_param is None
+        else archived_param.lower() not in ("0", "false", "no")
+    )
 
     def _list() -> list[dict]:
         # A session driven straight through the platform API never bumps
         # updated_at, so its row alone can't say whether it is empty. The
         # filesystem can — and the UI needs that to tell an unused row from
         # a real session whose transcript it cannot load.
-        if "user_id" in inspect.signature(list_sessions).parameters:
-            return list_sessions(limit=limit, offset=offset, user_id=user_id)
-        return list_sessions(limit=limit, offset=offset)
+        kwargs: dict = {"limit": limit, "offset": offset}
+        params = inspect.signature(list_sessions).parameters
+        if "user_id" in params:
+            kwargs["user_id"] = user_id
+        if "archived" in params:
+            kwargs["archived"] = archived
+        return list_sessions(**kwargs)
 
     rows = await asyncio.to_thread(_list)
     for row in rows:
@@ -929,13 +939,18 @@ async def handle_get_session(thread_id: str, request: Request):
 async def handle_update_session(thread_id: str, request: Request):
     body = await request.json() if await request.body() else {}
     name = _extract_name(body)
+    archived = body.get("archived")
+    if archived is not None:
+        archived = bool(archived)
     user_id = _request_user_id(request)
 
     def _update():
         existing = get_session(thread_id, user_id=user_id)
         if existing is None:
             return None
-        return upsert_session(thread_id, name=name, user_id=user_id)
+        return upsert_session(
+            thread_id, name=name, user_id=user_id, archived=archived
+        )
 
     session = await asyncio.to_thread(_update)
     if session is None:

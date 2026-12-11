@@ -107,9 +107,10 @@ async function proxyToAgent(
  */
 export async function fetchThreadState(
   threadId: string,
-  authHeaders: Record<string, string> = {}
+  authHeaders: Record<string, string> = {},
+  query = ""
 ): Promise<Response> {
-  const path = `/threads/${threadId}/state`;
+  const path = `/threads/${threadId}/state${query}`;
   const first = await proxyToAgent(path, {}, authHeaders);
   if (first.status !== 404) return first;
 
@@ -130,6 +131,144 @@ export async function fetchThreadState(
   return retry.ok ? retry : first;
 }
 
+const DEFAULT_PAGE_LIMIT = 30;
+const MAX_PAGE_LIMIT = 500;
+const USER_MESSAGE_TEXT_MAX = 300;
+const HISTORY_BATCH = 20;
+const MAX_HISTORY_CHECKPOINTS = 400;
+const HISTORY_BUDGET_MS = 10_000;
+
+function extractUserMessages(
+  allMessages: Array<Record<string, unknown>>
+): Array<{ id: string; text: string }> {
+  return allMessages
+    .filter((m) => m.role === "user")
+    .map((m) => {
+      const collapsed = String(m.content ?? "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const text =
+        collapsed.length > USER_MESSAGE_TEXT_MAX
+          ? `${collapsed.slice(0, USER_MESSAGE_TEXT_MAX - 1)}…`
+          : collapsed;
+      return { id: typeof m.id === "string" ? m.id : "", text };
+    });
+}
+
+function extractRawMessages(state: Record<string, unknown> | null | undefined): Array<Record<string, unknown>> {
+  const values = state?.values as Record<string, unknown> | undefined;
+  return Array.isArray(values?.messages) ? (values.messages as Array<Record<string, unknown>>) : [];
+}
+
+function checkpointIdOf(state: Record<string, unknown> | null | undefined): string | null {
+  const cp = state?.checkpoint as Record<string, unknown> | undefined;
+  const id = cp?.checkpoint_id ?? state?.checkpoint_id;
+  return typeof id === "string" && id ? id : null;
+}
+
+/**
+ * Walk LangGraph thread history backwards (bounded by checkpoint count and
+ * wall-clock budget) to find the newest checkpoint that carries messages.
+ */
+async function findNewestCheckpointWithMessages(
+  threadId: string,
+  authHeaders: Record<string, string>
+): Promise<{
+  checkpoint: Record<string, unknown> | null;
+  scanned: number;
+  exhausted: boolean;
+  summarized: boolean;
+}> {
+  let scanned = 0;
+  let beforeId: string | null = null;
+  let summarized = false;
+  const deadline = Date.now() + HISTORY_BUDGET_MS;
+
+  while (scanned < MAX_HISTORY_CHECKPOINTS && Date.now() < deadline) {
+    const remaining = MAX_HISTORY_CHECKPOINTS - scanned;
+    const batchLimit = Math.min(HISTORY_BATCH, remaining);
+    const body: Record<string, unknown> = { limit: batchLimit };
+    if (beforeId) body.before = { checkpoint_id: beforeId };
+
+    const histRes = await proxyToAgent(
+      `/threads/${threadId}/history`,
+      { method: "POST", body: JSON.stringify(body) },
+      authHeaders
+    );
+    if (!histRes.ok) {
+      return { checkpoint: null, scanned, exhausted: false, summarized };
+    }
+
+    const batch = (await histRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (!Array.isArray(batch) || batch.length === 0) {
+      return { checkpoint: null, scanned, exhausted: false, summarized };
+    }
+
+    for (const cp of batch) {
+      scanned += 1;
+      const vals = cp?.values as Record<string, unknown> | undefined;
+      if (vals?._summarization_event) summarized = true;
+      if (extractRawMessages(cp).length > 0) {
+        return { checkpoint: cp, scanned, exhausted: false, summarized };
+      }
+    }
+
+    if (batch.length < batchLimit) {
+      return { checkpoint: null, scanned, exhausted: false, summarized };
+    }
+
+    const lastId = checkpointIdOf(batch[batch.length - 1]);
+    if (!lastId || lastId === beforeId) {
+      return { checkpoint: null, scanned, exhausted: false, summarized };
+    }
+    beforeId = lastId;
+  }
+
+  return { checkpoint: null, scanned, exhausted: scanned > 0, summarized };
+}
+
+/**
+ * Slice chronological messages newest-first using an opaque `before` cursor.
+ * Returns messages oldest-first within the page so the client can prepend.
+ */
+function paginateMessages(
+  allMessages: Array<Record<string, unknown>>,
+  limit: number,
+  before: string | null
+): {
+  messages: Array<Record<string, unknown>>;
+  next_before: string | null;
+  has_more: boolean;
+} {
+  let endIdx = allMessages.length;
+  if (before) {
+    if (before.startsWith("idx:")) {
+      const parsed = Number.parseInt(before.slice(4), 10);
+      endIdx = Number.isFinite(parsed)
+        ? Math.max(0, Math.min(allMessages.length, parsed))
+        : 0;
+    } else {
+      const found = allMessages.findIndex((m) => m.id === before);
+      if (found === -1) {
+        return { messages: [], next_before: null, has_more: false };
+      }
+      endIdx = found;
+    }
+  }
+
+  const startIdx = Math.max(0, endIdx - limit);
+  const page = allMessages.slice(startIdx, endIdx);
+  const has_more = startIdx > 0;
+  const oldestId = page[0]?.id;
+  const next_before = has_more
+    ? typeof oldestId === "string" && oldestId
+      ? oldestId
+      : `idx:${startIdx}`
+    : null;
+
+  return { messages: page, next_before, has_more };
+}
+
 /** Extract a clean session object from a LangGraph thread */
 function threadToSession(thread: Record<string, unknown>) {
   const metadata = (thread.metadata as Record<string, unknown>) || {};
@@ -138,6 +277,8 @@ function threadToSession(thread: Record<string, unknown>) {
     name: (metadata.name as string) || null,
     created_at: thread.created_at as string,
     updated_at: thread.updated_at as string,
+    // Platform-only threads predate the archived flag; they are unarchived.
+    archived: false,
   };
 }
 
@@ -151,20 +292,122 @@ export async function GET(req: NextRequest) {
       // GET /api/sessions/{id}/state -> GET /threads/{id}/state
       if (slug.endsWith("/state")) {
         const threadId = slug.replace("/state", "");
-        const stateRes = await fetchThreadState(threadId, authHeaders);
+        const rawLimit = Number.parseInt(searchParams.get("limit") ?? "", 10);
+        const limit =
+          Number.isFinite(rawLimit) && rawLimit > 0
+            ? Math.min(rawLimit, MAX_PAGE_LIMIT)
+            : DEFAULT_PAGE_LIMIT;
+        const before = searchParams.get("before");
+
+        const forwardParams = new URLSearchParams();
+        if (searchParams.has("limit")) forwardParams.set("limit", String(limit));
+        if (before) forwardParams.set("before", before);
+        const query = forwardParams.toString() ? `?${forwardParams.toString()}` : "";
+
+        const stateRes = await fetchThreadState(threadId, authHeaders, query);
         if (!stateRes.ok) {
           return NextResponse.json(
             { error: "Failed to fetch thread state" },
             { status: stateRes.status }
           );
         }
-        const state = await stateRes.json();
-        const rawMessages = state?.values?.messages ?? [];
-        const asyncTasks = state?.values?.async_tasks ?? {};
-        const messages = rawMessages
-          .filter((m: Record<string, unknown>) => m.type !== "system")
+
+        let state = (await stateRes.json()) as Record<string, unknown>;
+        let values = (state?.values as Record<string, unknown>) ?? {};
+        let rawMessages = extractRawMessages(state);
+        let asyncTasks = (values.async_tasks as Record<string, unknown>) ?? {};
+        let stale = Boolean(state?.stale);
+        let summarized = Boolean(state?.summarized || values._summarization_event);
+
+        if (rawMessages.length === 0) {
+          let fallback = await findNewestCheckpointWithMessages(threadId, authHeaders);
+          if (fallback.summarized) summarized = true;
+
+          // A dev-server thread re-registered without `graph_id` metadata
+          // returns an empty snapshot and empty history even though checkpoints
+          // exist on disk. Bind `main_agent` once and re-read.
+          if (
+            !fallback.checkpoint &&
+            fallback.scanned === 0 &&
+            !checkpointIdOf(state)
+          ) {
+            const patchRes = await proxyToAgent(
+              `/threads/${threadId}`,
+              {
+                method: "PATCH",
+                body: JSON.stringify({ metadata: { graph_id: "main_agent" } }),
+              },
+              authHeaders
+            ).catch(() => null);
+            if (patchRes?.ok) {
+              const retried = await proxyToAgent(
+                `/threads/${threadId}/state${query}`,
+                {},
+                authHeaders
+              ).catch(() => null);
+              if (retried?.ok) {
+                state = (await retried.json()) as Record<string, unknown>;
+                values = (state?.values as Record<string, unknown>) ?? {};
+                rawMessages = extractRawMessages(state);
+                if (values.async_tasks && Object.keys(asyncTasks).length === 0) {
+                  asyncTasks = values.async_tasks as Record<string, unknown>;
+                }
+                if (values._summarization_event) summarized = true;
+                if (rawMessages.length === 0) {
+                  fallback = await findNewestCheckpointWithMessages(threadId, authHeaders);
+                  if (fallback.summarized) summarized = true;
+                }
+              }
+            }
+          }
+
+          if (rawMessages.length === 0) {
+            if (fallback.checkpoint) {
+              rawMessages = extractRawMessages(fallback.checkpoint);
+              const fbVals = (fallback.checkpoint.values as Record<string, unknown>) ?? {};
+              if (fbVals.async_tasks && Object.keys(asyncTasks).length === 0) {
+                asyncTasks = fbVals.async_tasks as Record<string, unknown>;
+              }
+              stale = true;
+            } else if (fallback.exhausted) {
+              stale = true;
+            }
+          }
+        }
+
+        const allMessages = rawMessages
+          .filter((m) => m.type !== "system")
           .map(langChainToAGUIMessage);
-        return NextResponse.json({ messages, async_tasks: asyncTasks });
+
+        // Session-wide user prompt index (oldest first). Note: on the
+        // `hasUpstreamPaging` branch below, `allMessages` holds only the
+        // page returned by upstream, so `user_messages` is limited to
+        // whatever list upstream provided.
+        const userMessages = extractUserMessages(allMessages);
+
+        const hasUpstreamPaging =
+          typeof state?.has_more === "boolean" || "next_before" in state;
+        const paged = hasUpstreamPaging
+          ? {
+              messages: allMessages,
+              next_before: (state.next_before as string | null) ?? null,
+              has_more: Boolean(state.has_more),
+            }
+          : paginateMessages(allMessages, limit, before);
+
+        const responseBody: Record<string, unknown> = {
+          messages: paged.messages,
+          user_messages: userMessages,
+          async_tasks: asyncTasks,
+          next_before: paged.next_before,
+          has_more: paged.has_more,
+        };
+        if (stale) responseBody.stale = true;
+        if (summarized) {
+          responseBody.summarized = true;
+          responseBody.truncated = true;
+        }
+        return NextResponse.json(responseBody);
       }
 
       // GET /api/sessions/{id} -> GET /sessions/{id} (SQLite)
@@ -190,10 +433,16 @@ export async function GET(req: NextRequest) {
       // GET /api/sessions -> list from SQLite, with platform fallback
       const limit = parseInt(searchParams.get("limit") || "10");
       const offset = parseInt(searchParams.get("offset") || "0");
+      const archived = searchParams.get("archived");
 
       // Primary: SQLite-backed /sessions endpoint
+      const sqliteParams = new URLSearchParams({
+        limit: String(limit),
+        offset: String(offset),
+      });
+      if (archived !== null) sqliteParams.set("archived", archived);
       const sqliteRes = await proxyToAgent(
-        `/sessions?limit=${limit}&offset=${offset}`,
+        `/sessions?${sqliteParams.toString()}`,
         {},
         authHeaders
       );
@@ -243,7 +492,7 @@ export async function GET(req: NextRequest) {
           for (const t of Array.isArray(threads) ? threads : []) {
             if (t.thread_id) threadIds.add(t.thread_id as string);
           }
-          if (!isAuthenticated) {
+          if (!isAuthenticated && archived !== "1") {
             const platformThreads = (Array.isArray(threads) ? threads : []).filter(
               (t: Record<string, unknown>) => {
                 const metadata = (t.metadata as Record<string, unknown>) || {};
@@ -399,10 +648,14 @@ export async function PATCH(req: NextRequest) {
     const name = body.name !== undefined ? body.name
       : (body.metadata as Record<string, unknown>)?.name;
 
+    const update: Record<string, unknown> = {};
+    if (name !== undefined) update.name = name;
+    if (body.archived !== undefined) update.archived = Boolean(body.archived);
+
     // Update our SQLite sessions table
     const res = await proxyToAgent(`/sessions/${slug}`, {
       method: "PATCH",
-      body: JSON.stringify(name !== undefined ? { name } : {}),
+      body: JSON.stringify(update),
     }, authHeaders);
 
     if (!res.ok) {
