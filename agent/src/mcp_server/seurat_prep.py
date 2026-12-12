@@ -38,6 +38,7 @@ from src.mcp_server import http
 
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
+from src.improvements.instrument import recorded_tool
 from src.mcp_server.utils import active_qs2_path, call_rfunction, workdir
 
 # LLMCelltype's standing caveat, carried verbatim into the tool docs and the
@@ -153,6 +154,7 @@ def get_seurat_prep_args() -> str:
 
 
 @mcp.tool()
+@recorded_tool("run_seurat_prep")
 async def run_seurat_prep(
     session_id: str = "",
     params: str = "{}",
@@ -290,6 +292,7 @@ async def run_seurat_prep(
 
 
 @mcp.tool()
+@recorded_tool("run_seurat_clustering")
 async def run_seurat_clustering(
     session_id: str = "",
     params: str = "{}",
@@ -498,6 +501,7 @@ def _no_seurat_object(session_id: str, tool: str) -> dict:
 
 
 @mcp.tool()
+@recorded_tool("get_cluster_markers")
 async def get_cluster_markers(
     session_id: str = "",
     group_by: str = "seurat_clusters",
@@ -629,6 +633,7 @@ async def get_cluster_markers(
 
 
 @mcp.tool()
+@recorded_tool("set_cell_types")
 async def set_cell_types(
     session_id: str = "",
     assignments: str = "{}",
@@ -990,6 +995,7 @@ def _de_output_path(wdir: Path, r_args: dict, prefix: str = "") -> Path:
 
 
 @mcp.tool()
+@recorded_tool("run_de")
 async def run_de(
     session_id: str = "",
     params: str = "{}",
@@ -1152,6 +1158,7 @@ async def run_de(
 
 
 @mcp.tool()
+@recorded_tool("run_enrichment")
 async def run_enrichment(
     session_id: str = "",
     params: str = "{}",

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import geo, http, identity
+from src.improvements.instrument import recorded_tool
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
@@ -322,6 +323,7 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
 
 
 @mcp.tool()
+@recorded_tool("discover_dataset")
 async def discover_dataset(path: str | None, session_id: str = "") -> dict:
     """Check or scan a path for scRNA-seq dataset and build a sample table.
 

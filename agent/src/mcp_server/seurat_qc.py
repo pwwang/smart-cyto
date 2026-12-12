@@ -30,6 +30,7 @@ from src.mcp_server import http
 
 from src.mcp_server import stage_summaries
 from src.mcp_server.param_guard import check_or_reject
+from src.improvements.instrument import recorded_tool
 from src.mcp_server.utils import (
     active_qs2_path, samples_table_path, call_rfunction, workdir, is_remote_rna,
 )
@@ -201,6 +202,7 @@ def get_doublet_args() -> str:
 
 
 @mcp.tool()
+@recorded_tool("load_seurat")
 async def load_seurat(
     session_id: str = "",
     params: str = "{}",
@@ -379,6 +381,7 @@ async def load_seurat(
 
 
 @mcp.tool()
+@recorded_tool("run_qc")
 async def run_qc(
     session_id: str = "",
     params: str = "{}",
@@ -436,6 +439,7 @@ async def run_qc(
 
 
 @mcp.tool()
+@recorded_tool("run_contam_correction")
 async def run_contam_correction(
     session_id: str = "",
     params: str = "{}",
@@ -494,6 +498,7 @@ async def run_contam_correction(
 
 
 @mcp.tool()
+@recorded_tool("run_doublet_detection")
 async def run_doublet_detection(
     session_id: str = "",
     params: str = "{}",

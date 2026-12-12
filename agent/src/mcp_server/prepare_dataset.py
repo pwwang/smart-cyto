@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import geo, http, identity
+from src.improvements.instrument import recorded_tool
 from src.mcp_server.utils import (
     samples_table_path, upsert_samples, workdir,
 )
@@ -349,6 +350,7 @@ async def _repointed_result(
 
 
 @mcp.tool()
+@recorded_tool("prepare_dataset")
 async def prepare_dataset(
     path: str | None = None,
     session_id: str = "",
