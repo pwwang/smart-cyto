@@ -21,6 +21,7 @@ from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import artifacts, http, identity, literature, stage_summaries
+from src.improvements.instrument import recorded_tool
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     active_qs2_path, active_sidecar_path,
@@ -372,6 +373,7 @@ async def get_seurat_object_status(session_id: str = "") -> dict:
 
 
 @mcp.tool()
+@recorded_tool("call_seurat_function")
 async def call_seurat_function(
     function_name: str = "",
     params: str = "{}",
@@ -807,6 +809,7 @@ def _r_code_enabled() -> bool:
 
 
 @mcp.tool()
+@recorded_tool("run_r_code")
 async def run_r_code(code: str = "", session_id: str = "") -> dict:
     """Run a short, read-only R snippet against the session's Seurat object.
 
