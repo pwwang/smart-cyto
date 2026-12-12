@@ -906,8 +906,12 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
     wdir = await workdir(session_id)
     seurat_dir = Path(__file__).parent / "seurat"
     qs2_file = active_qs2_path(wdir)
+    from src.improvements.paths import r_lib_setup
+
+    user_lib = r_lib_setup(identity.effective_user(session_id))
     setup = (
         f"library(Seurat)\n"
+        f"{user_lib}"
         f"source('{seurat_dir / 'seurat_persist.R'}')\n"
         f"source('{seurat_dir / 'run_code.R'}')\n"
         f"smartcyto_register_qs2('{qs2_file}')\n"
