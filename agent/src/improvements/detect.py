@@ -204,3 +204,17 @@ def detect_skill_candidates(user_id: str) -> list[dict]:
             )
         )
     return created
+
+
+def on_call_recorded(user_id: str, session_id: str) -> list[dict]:
+    """Run all detectors, at most once per ``SCAN_INTERVAL_SECONDS`` per user."""
+    moment = time.monotonic()
+    if moment - _LAST_SCAN.get(user_id, 0.0) < SCAN_INTERVAL_SECONDS:
+        return []
+    _LAST_SCAN[user_id] = moment
+    created = (
+        detect_function_candidates(user_id)
+        + detect_guidance_candidates(user_id)
+        + detect_skill_candidates(user_id)
+    )
+    return created
