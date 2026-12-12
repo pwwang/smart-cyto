@@ -88,3 +88,48 @@ def detect_function_candidates(user_id: str) -> list[dict]:
             )
         )
     return created
+
+
+MIN_PARAM_FAILURES = 2
+
+
+def guidance_key(function_name: str, error_class: str) -> str:
+    safe = "".join(c if c.isalnum() else "-" for c in function_name.lower())
+    return f"{safe}__{error_class or 'other'}"
+
+
+def detect_guidance_candidates(user_id: str) -> list[dict]:
+    rows = [
+        r
+        for r in journal.calls(user_id, tool="call_seurat_function", limit=SCAN_LIMIT)
+        if not r["ok"] and r["function_name"]
+    ]
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        groups.setdefault((row["function_name"], row["error_class"] or "other"), []).append(row)
+
+    created: list[dict] = []
+    for (function_name, error_class), items in groups.items():
+        occurrences = _distinct(items, ("session_id", "args_json"))
+        if len(occurrences) < MIN_PARAM_FAILURES:
+            continue
+        key = guidance_key(function_name, error_class)
+        if proposals.exists(user_id, "guidance", key):
+            continue
+        directory = writers.write_guidance_proposal(
+            user_id, key, function_name, error_class, occurrences
+        )
+        created.append(
+            proposals.create(
+                user_id,
+                "guidance",
+                key,
+                {
+                    "function": function_name,
+                    "error_class": error_class,
+                    "failures": len(occurrences),
+                },
+                str(directory),
+            )
+        )
+    return created
