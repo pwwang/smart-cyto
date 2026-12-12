@@ -488,9 +488,15 @@ async def call_seurat_function(
             ),
         }
     except RuntimeError as e:
+        hint = ""
+        from src.mcp_server.improvement_tools import guidance_for
+
+        known = guidance_for(identity.effective_user(session_id), function_name)
+        if known:
+            hint = "\n\nKnown guidance for this function:\n" + known.split("## Checklist")[0][:1200]
         return {
             "status": "error",
-            "content": f"R error in '{function_name}': {e}",
+            "content": f"R error in '{function_name}': {e}{hint}",
         }
     except Exception as e:
         return {

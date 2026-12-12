@@ -171,3 +171,17 @@ def register(mcp: FastMCP) -> None:
         if not path.exists():
             return {"status": "error", "content": "SKILL.md is missing."}
         return {"status": "success", "skill": row, "doc": path.read_text(errors="replace")}
+
+
+def guidance_for(user_id: str, function_name: str) -> str:
+    """The first paragraph of recorded guidance for ``function_name``, or ''."""
+    from pathlib import Path
+    from src.improvements import proposals
+
+    prefix = "".join(c if c.isalnum() else "-" for c in function_name.lower()) + "__"
+    for row in proposals.list_for(user_id) + proposals.list_for(user_id, "approved"):
+        if row["kind"] == "guidance" and row["key"].startswith(prefix):
+            path = Path(row["artifact_dir"]) / "guidance.md"
+            if path.exists():
+                return path.read_text(errors="replace")
+    return ""

@@ -59,3 +59,31 @@ def test_bob_cannot_read_alices_proposal(root):
         result = asyncio.run(server.call_tool("get_improvement", {"proposal_id": pid}))
     payload = _payload(result)
     assert payload["status"] == "error"
+
+
+def test_error_response_carries_guidance(root, monkeypatch):
+    from src.mcp_server import main, improvement_tools
+
+    monkeypatch.setattr(
+        improvement_tools,
+        "guidance_for",
+        lambda user, fn: (
+            "# Guidance: FindSubCluster\n\n"
+            "Check names against the catalog.\n\n"
+            "## Checklist\n- Check names.\n"
+        ),
+    )
+
+    async def boom(**kwargs):
+        raise RuntimeError("unused argument (resolution = 0.5)")
+
+    monkeypatch.setattr(main, "call_rfunction", boom)
+    result = asyncio.run(
+        main.call_seurat_function(
+            function_name="FindSubCluster",
+            params='{"resolution": 0.5}',
+            session_id="s1",
+        )
+    )
+    assert result["status"] == "error"
+    assert "Check names" in result["content"]
