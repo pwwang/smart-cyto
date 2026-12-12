@@ -133,3 +133,74 @@ def detect_guidance_candidates(user_id: str) -> list[dict]:
             )
         )
     return created
+
+
+MIN_SEQUENCE_OCCURRENCES = 3
+SEQUENCE_MIN = 3
+SEQUENCE_MAX = 6
+
+BEHAVIOUR_TOOLS = {
+    "discover_dataset", "prepare_dataset",
+    "load_seurat", "run_qc", "run_contam_correction", "run_doublet_detection",
+    "run_seurat_prep", "run_seurat_clustering", "get_cluster_markers",
+    "set_cell_types", "run_de", "run_enrichment",
+    "subset_seurat_object", "call_seurat_function", "run_r_code",
+    "call_scplotter_function", "build_report",
+}
+
+
+def _collapse(sequence: list[str]) -> list[str]:
+    out: list[str] = []
+    for tool in sequence:
+        if not out or out[-1] != tool:
+            out.append(tool)
+    return out
+
+
+def _contains(longer: tuple[str, ...], shorter: tuple[str, ...]) -> bool:
+    n = len(shorter)
+    return any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
+
+
+def detect_skill_candidates(user_id: str) -> list[dict]:
+    rows = [
+        r
+        for r in journal.calls(user_id, limit=2000)
+        if r["tool"] in BEHAVIOUR_TOOLS
+    ]
+    by_session: dict[str, list[str]] = {}
+    for row in rows:
+        by_session.setdefault(row["session_id"], []).append(row["tool"])
+
+    support: dict[tuple[str, ...], set[str]] = {}
+    for session, tools in by_session.items():
+        sequence = _collapse(tools)
+        for n in range(SEQUENCE_MIN, SEQUENCE_MAX + 1):
+            for i in range(len(sequence) - n + 1):
+                support.setdefault(tuple(sequence[i:i + n]), set()).add(session)
+
+    keep = {g: s for g, s in support.items() if len(s) >= MIN_SEQUENCE_OCCURRENCES}
+    maximal = {
+        g: s
+        for g, s in keep.items()
+        if not any(h != g and _contains(h, g) and keep[h] == s for h in keep)
+    }
+
+    created: list[dict] = []
+    for gram, sessions in maximal.items():
+        key = f"{gram[0]}--{gram[-1]}--" + hashlib.sha1(">".join(gram).encode()).hexdigest()[:8]
+        if proposals.exists(user_id, "skill", key):
+            continue
+        directory = writers.write_skill_proposal(
+            user_id, key, list(gram), sorted(sessions)
+        )
+        created.append(
+            proposals.create(
+                user_id,
+                "skill",
+                key,
+                {"sequence": list(gram), "sessions": sorted(sessions)},
+                str(directory),
+            )
+        )
+    return created
