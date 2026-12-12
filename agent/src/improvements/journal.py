@@ -128,3 +128,36 @@ def calls(
     finally:
         conn.close()
     return [dict(r) for r in reversed(rows)]
+
+
+MAX_CALLS_PER_USER = 20000
+
+
+def archive(user_id: str) -> int:
+    """Move the oldest calls beyond the cap into ``calls-archive.jsonl``.
+
+    Nothing is lost: each row is appended as one JSON object before it is
+    deleted from the hot table. Returns the number of archived rows.
+    """
+    conn = connect(user_id)
+    try:
+        excess = conn.execute(
+            "SELECT COUNT(*) FROM calls WHERE user_id=?", (user_id,)
+        ).fetchone()[0] - MAX_CALLS_PER_USER
+        if excess <= 0:
+            return 0
+        rows = conn.execute(
+            "SELECT * FROM calls WHERE user_id=? ORDER BY id ASC LIMIT ?",
+            (user_id, excess),
+        ).fetchall()
+        path = db_path(user_id).with_name("calls-archive.jsonl")
+        with path.open("a", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(dict(row), sort_keys=True) + "\n")
+        conn.executemany(
+            "DELETE FROM calls WHERE id=?", [(row["id"],) for row in rows]
+        )
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()

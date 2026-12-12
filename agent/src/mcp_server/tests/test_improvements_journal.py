@@ -41,3 +41,22 @@ def test_two_users_get_two_databases(root):
     )
     assert len(journal.calls("alice")) == 1
     assert len(journal.calls("bob")) == 1
+
+
+def test_archive_keeps_the_newest_and_writes_a_jsonl(root, monkeypatch):
+    import json
+
+    from src.improvements import journal
+
+    monkeypatch.setattr(journal, "MAX_CALLS_PER_USER", 3)
+    for i in range(5):
+        journal.record("alice", "s1", "run_r_code", code=f"x <- {i}")
+
+    assert journal.archive("alice") == 2
+    assert [r["code"] for r in journal.calls("alice")] == ["x <- 2", "x <- 3", "x <- 4"]
+
+    archived = journal.db_path("alice").with_name("calls-archive.jsonl")
+    lines = archived.read_text().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["code"] == "x <- 0"
+    assert journal.archive("alice") == 0

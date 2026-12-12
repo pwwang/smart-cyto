@@ -93,6 +93,7 @@ def register(mcp: FastMCP) -> None:
             + detect.detect_guidance_candidates(uid)
             + detect.detect_skill_candidates(uid)
         )
+        journal.archive(uid)
         return {"status": "success", "created": created}
 
     @mcp.tool()
