@@ -30,6 +30,21 @@ def test_three_sessions_make_one_skill(root):
     assert "load_seurat" in new[0]["key"]
 
 
+def test_failed_calls_do_not_make_a_skill(root):
+    for name in ("s1", "s2", "s3"):
+        for tool in SEQ:
+            journal.record("alice", name, tool, ok=False)
+    assert detect.detect_skill_candidates("alice") == []
+
+
+def test_failed_calls_are_ignored_but_do_not_break_the_sequence(root):
+    for name in ("s1", "s2", "s3"):
+        _session(name, SEQ)
+        journal.record("alice", name, "run_de", ok=False)
+    new = detect.detect_skill_candidates("alice")
+    assert len(new) == 1
+
+
 def test_two_sessions_are_not_enough(root):
     for name in ("s1", "s2"):
         _session(name, SEQ)

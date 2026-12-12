@@ -166,7 +166,7 @@ def detect_skill_candidates(user_id: str) -> list[dict]:
     rows = [
         r
         for r in journal.calls(user_id, limit=2000)
-        if r["tool"] in BEHAVIOUR_TOOLS
+        if r["tool"] in BEHAVIOUR_TOOLS and r["ok"]
     ]
     by_session: dict[str, list[str]] = {}
     for row in rows:
