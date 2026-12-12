@@ -43,3 +43,19 @@ def test_list_returns_only_the_callers_proposals(root):
     payload = _payload(result)
     assert payload["status"] == "success"
     assert len(payload["proposals"]) == 1
+
+
+def test_bob_cannot_read_alices_proposal(root):
+    from mcp.server.fastmcp import FastMCP
+    from src.mcp_server import identity
+    from src.mcp_server.improvement_tools import register
+
+    _seed("alice")
+    pid = proposals.list_for("alice")[0]["id"]
+    server = FastMCP("test")
+    register(server)
+
+    with identity.as_user("bob"):
+        result = asyncio.run(server.call_tool("get_improvement", {"proposal_id": pid}))
+    payload = _payload(result)
+    assert payload["status"] == "error"
