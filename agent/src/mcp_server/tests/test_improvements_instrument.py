@@ -59,3 +59,13 @@ def test_the_original_signature_survives(root):
 
     assert list(inspect.signature(demo).parameters) == ["code", "session_id"]
     assert demo.__doc__ == "Docstring."
+
+
+def test_a_call_without_a_session_creates_nothing(root):
+    @instrument.recorded_tool("demo_tool")
+    async def demo(code: str = "", session_id: str = "") -> dict:
+        return {"status": "error", "content": "`session_id` is required."}
+
+    asyncio.run(demo(code="ncol(seurat_obj)"))
+
+    assert not (root / ".smart-cyto" / "improvements" / "improvements.db").exists()

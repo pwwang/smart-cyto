@@ -58,6 +58,10 @@ def recorded_tool(tool_name: str):
             bound = signature.bind_partial(*args, **kwargs)
             bound.apply_defaults()
             session_id = str(bound.arguments.get("session_id") or "")
+            if not session_id:
+                # Invalid input: the tool rejects it itself. Journaling would create
+                # the account's improvement tree as a side effect of a bad call.
+                return await fn(*args, **kwargs)
             user_id = _user_for(session_id)
             started = time.perf_counter()
             try:
