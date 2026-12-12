@@ -18,6 +18,7 @@ def _user_for(session_id: str) -> str:
 
 
 def _record(user_id, session_id, tool_name, bound, ok, error_class, error_text, started, result):
+    """Journal one call; return any proposals the detectors just created."""
     try:
         code = str(bound.arguments.get("code") or "")
         function_name = str(bound.arguments.get("function_name") or "")
@@ -42,9 +43,10 @@ def _record(user_id, session_id, tool_name, bound, ok, error_class, error_text, 
             error_text=error_text,
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
-        detect.on_call_recorded(user_id, session_id)
+        return detect.on_call_recorded(user_id, session_id)
     except Exception:  # recording must never break a tool
         _log.warning("improvement journal failed for %s", tool_name, exc_info=True)
+        return []
 
 
 def recorded_tool(tool_name: str):
@@ -78,10 +80,27 @@ def recorded_tool(tool_name: str):
             else:
                 error_text = str(result.get("content") or result.get("error") or "")
                 error_class = str(result.get("guard") or "") or errors.classify(error_text)
-            _record(
+            created = _record(
                 user_id, session_id, tool_name, bound, ok,
                 error_class, error_text, started, result,
             )
+            if created and ok and isinstance(result, dict):
+                result = {
+                    **result,
+                    "improvements": [
+                        {
+                            "kind": p.get("kind"),
+                            "key": p.get("key"),
+                            "id": p.get("id"),
+                            "artifact_dir": p.get("artifact_dir"),
+                        }
+                        for p in created
+                    ],
+                    "note": (
+                        f"{len(created)} improvement proposal(s) recorded — "
+                        "review with `list_improvements`."
+                    ),
+                }
             return result
 
         return wrapper

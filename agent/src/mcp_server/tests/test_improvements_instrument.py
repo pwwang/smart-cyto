@@ -69,3 +69,33 @@ def test_a_call_without_a_session_creates_nothing(root):
     asyncio.run(demo(code="ncol(seurat_obj)"))
 
     assert not (root / ".smart-cyto" / "improvements" / "improvements.db").exists()
+
+
+def test_new_proposals_are_reported_in_the_result(root, monkeypatch):
+    created = [
+        {"id": "p1", "kind": "function", "key": "k1", "artifact_dir": "/tmp/k1"},
+    ]
+    monkeypatch.setattr(instrument.detect, "on_call_recorded", lambda user, session: created)
+
+    @instrument.recorded_tool("demo_tool")
+    async def demo(code: str = "", session_id: str = "") -> dict:
+        return {"status": "success", "content": 1}
+
+    result = asyncio.run(demo(code="x <- 1", session_id="s1"))
+
+    assert result["improvements"][0]["key"] == "k1"
+    assert result["improvements"][0]["kind"] == "function"
+    assert "list_improvements" in result["note"]
+
+
+def test_no_proposals_leaves_the_result_unchanged(root, monkeypatch):
+    monkeypatch.setattr(instrument.detect, "on_call_recorded", lambda user, session: [])
+
+    @instrument.recorded_tool("demo_tool")
+    async def demo(code: str = "", session_id: str = "") -> dict:
+        return {"status": "success", "content": 1}
+
+    result = asyncio.run(demo(code="x <- 1", session_id="s1"))
+
+    assert "improvements" not in result
+    assert "note" not in result
