@@ -94,13 +94,29 @@ smartcyto_run_code <- function(code) {
     ))
   }
 
+  # Capture stdout so cat()/print() snippets (whose value is NULL) still return
+  # their text. A non-NULL value is left untouched for normal JSON serialization.
+  captured <- NULL
   result <- tryCatch(
-    eval(parse(text = code), envir = .GlobalEnv),
+    {
+      output <- capture.output(
+        value <- eval(parse(text = code), envir = .GlobalEnv)
+      )
+      captured <- output
+      value
+    },
     error = function(e) {
       audit(paste0("ERROR: ", conditionMessage(e)))
       stop(e)
     }
   )
+  if (is.null(result) && length(captured) > 0L) {
+    text <- paste(captured, collapse = "\n")
+    if (nzchar(text)) {
+      audit("OK")
+      return(text)
+    }
+  }
   audit("OK")
   result
 }

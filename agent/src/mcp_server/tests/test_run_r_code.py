@@ -292,3 +292,25 @@ async def test_snippet_returning_the_object_autosaves(session_id):
     assert result["object_modified"] is True
     assert result["persisted"] is True
     assert qs2_file.exists()
+
+
+async def test_cat_and_print_stdout_returned_when_snippet_returns_null(session_id):
+    """cat()/print() return NULL, so stdout is the snippet's only output."""
+    cat_result = await main.run_r_code(
+        code='cat("hello from cat\\n")', session_id=session_id
+    )
+    assert cat_result["status"] == "success"
+    assert cat_result["executed"] is True
+    assert cat_result["content"] == "hello from cat"
+
+    print_result = await main.run_r_code(
+        code='print("hello from print")', session_id=session_id
+    )
+    assert print_result["status"] == "success"
+    assert "hello from print" in print_result["content"]
+
+    value_result = await main.run_r_code(
+        code="c(1, 2, 3)", session_id=session_id
+    )
+    assert value_result["status"] == "success"
+    assert value_result["content"] == [1, 2, 3]
