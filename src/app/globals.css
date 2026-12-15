@@ -289,15 +289,15 @@ html {
   /* Flush against the send button's left edge, from the wrapper's right edge:
      16px (CopilotKit insets the card by px-4) + 12px (card padding) + 36px
      (send button) + 10px (the margin of the wrapper CopilotKit puts it in).
-     The wrapper is the card's height, so 50% centres the 36px button on it.
+     Anchored 12px from the bottom so it stays on the send button's row when
+     the textarea expands upward instead of floating into the text's middle.
      The z-index beats the input wrapper's own `z-20`, which would otherwise
      paint the white card over the button — and its list, which opens upward
      over the transcript. */
   position: absolute;
   right: 74px;
-  top: 50%;
+  bottom: 12px;
   z-index: 30;
-  transform: translateY(-50%);
 }
 [data-copilotkit] [data-testid="copilot-user-message"] > div {
   border-radius: calc(var(--radius) * 0.5);

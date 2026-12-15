@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_MODES, MODE_HINTS, MODE_LABELS } from "@/lib/agent-mode";
@@ -77,5 +79,20 @@ describe("ModeSelector", () => {
     arrow("Enter");
     expect(onChange).toHaveBeenCalledWith(AGENT_MODES[1]);
     expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("docks the control to the composer's bottom row on multiline input", () => {
+    const css = readFileSync(
+      path.resolve(process.cwd(), "src/app/globals.css"),
+      "utf8",
+    );
+    const match = css.match(
+      /\.composer-with-mode \.agent-mode-control\s*\{([^}]*)\}/,
+    );
+    expect(match).not.toBeNull();
+    const block = match![1];
+    expect(block).toMatch(/bottom:\s*12px/);
+    expect(block).not.toMatch(/top:\s*50%/);
+    expect(block).not.toMatch(/translateY\(-50%\)/);
   });
 });
