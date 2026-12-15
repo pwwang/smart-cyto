@@ -17,7 +17,10 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
+from src import config as _config
 from src.config import MCP_SERVER
+
+_INITIAL_MCP_SERVER = MCP_SERVER
 
 if TYPE_CHECKING:
     from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -97,13 +100,21 @@ def _mount_path_to_slug(mount_path: str):
     return mount_path.lstrip('/')
 
 
+def _mcp_server_url() -> str:
+    """Resolve SC_MCP_SERVER live while honoring monkeypatches of MCP_SERVER."""
+    if MCP_SERVER != _INITIAL_MCP_SERVER:
+        return MCP_SERVER.strip().rstrip("/")
+    return os.environ.get("SC_MCP_SERVER", "").strip().rstrip("/")
+
+
 def remote_base(mount_path: str = "/main") -> str | None:
     """Where a server's HTTP app lives when SC_MCP_SERVER is set, else None.
 
     The single place the ``{SC_MCP_SERVER}{mount_path}`` URL is built — the
     tools (``_connection``) and the agent's session-file proxy both use it.
     """
-    return f"{MCP_SERVER}{mount_path}" if MCP_SERVER else None
+    base = _mcp_server_url()
+    return f"{base}{mount_path}" if base else None
 
 
 def _connection() -> dict:
@@ -112,17 +123,22 @@ def _connection() -> dict:
     If SC_MCP_SERVER is set, use it as a streamable HTTP URL
     (the MCP server is running externally).
     Otherwise, use STDIO transport — the agent spawns the MCP
-    server as a subprocess.
+    server as a subprocess. Never consults SC_MCP_COMPUTE_MODE.
     """
-    if MCP_SERVER:
-        _log.info(f"[MCP] Using streamable HTTP transport: {MCP_SERVER}")
-        return {
-            f"smart-cyto-{_mount_path_to_slug(mcp.settings.mount_path)}": {
+    base = _mcp_server_url()
+    if base:
+        _log.info(f"[MCP] Using streamable HTTP transport: {base}")
+        token = _config.mcp_token()
+        entries: dict[str, dict] = {}
+        for mcp in mcp_servers:
+            entry: dict = {
                 "transport": "streamable-http",
                 "url": remote_base(mcp.settings.mount_path),
             }
-            for mcp in mcp_servers
-        }
+            if token:
+                entry["headers"] = {"Authorization": f"Bearer {token}"}
+            entries[f"smart-cyto-{_mount_path_to_slug(mcp.settings.mount_path)}"] = entry
+        return entries
 
     # STDIO: run the MCP server as `python -m src.mcp_server.main` from the
     # agent/ directory so that `src` is discoverable as a Python package.

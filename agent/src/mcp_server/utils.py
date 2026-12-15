@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Shared utilities: gzip handling, session directory management, R daemon IPC."""
 
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,9 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from src import config
 from src.config import MCP_WORKDIR
+from src.mcp_server import slurm
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -261,28 +264,66 @@ _POLL_INTERVAL_SECONDS = 1
 _CALL_TIMEOUT_SECONDS = 300
 
 
-async def _init_db(db_path: str) -> aiosqlite.Connection:
+def _validate_journal_mode(journal_mode: str) -> str:
+    mode = journal_mode.upper()
+    if mode not in {"WAL", "DELETE"}:
+        raise ValueError(
+            f"Invalid journal mode: {journal_mode!r} (expected 'WAL' or 'DELETE')"
+        )
+    return mode
+
+
+def daemon_db_path(wdir: Path, tag: str) -> Path:
+    """Return the daemon's SQLite DB path, optionally relocated via SC_DAEMON_DB_DIR."""
+    db_dir = config.daemon_db_dir()
+    if not db_dir:
+        return wdir / f"{tag}.db"
+    root = Path(db_dir).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(wdir).encode()).hexdigest()[:16]
+    return root / f"{digest}_{tag}.db"
+
+
+async def _init_db(
+    db_path: str, *, journal_mode: str = "WAL"
+) -> aiosqlite.Connection:
     """Open a SQLite connection, ensure schema exists, and set PRAGMAs."""
+    mode = _validate_journal_mode(journal_mode)
     conn = await aiosqlite.connect(db_path)
     # Set the busy timeout before any statement that may need a lock:
     # concurrent calls on one tag open this DB at the same time, and
     # ``journal_mode`` fails immediately under SQLITE_BUSY without it.
     await conn.execute("PRAGMA busy_timeout=30000")
-    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute(f"PRAGMA journal_mode={mode}")
     await conn.executescript(_SCHEMA_SQL)
     await conn.commit()
     return conn
 
 
-async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
+async def _daemon_alive(
+    conn: aiosqlite.Connection, mode: str = "local"
+) -> bool:
     """Return True if the R daemon process is still running.
 
-    Liveness is PID-based only. The daemon's heartbeat is written between
-    calls, so it goes stale during any call longer than a few seconds
+    Liveness is PID-based in local mode. The daemon's heartbeat is written
+    between calls, so it goes stale during any call longer than a few seconds
     (e.g. loading a Seurat object) — treating staleness as death would
     falsely relaunch a second daemon on the same DB and split the job
     queue (and the daemon's .GlobalEnv state) between two processes.
+
+    In cluster mode the daemon runs on a compute node: liveness is the
+    Slurm job state plus a registered pid, never ``os.kill`` on the hub.
     """
+    if mode == "cluster":
+        cursor = await conn.execute(
+            "SELECT key, value FROM daemon_state"
+            " WHERE key IN ('slurm_job_id', 'pid')"
+        )
+        state = {row[0]: row[1] for row in await cursor.fetchall()}
+        job_id = state.get("slurm_job_id")
+        if not job_id or not state.get("pid"):
+            return False
+        return await slurm.job_alive(job_id)
     cursor = await conn.execute(
         "SELECT value FROM daemon_state WHERE key = 'pid'"
     )
@@ -294,6 +335,27 @@ async def _daemon_alive(conn: aiosqlite.Connection) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def _decode_call_outcome(
+    status: str, error: str | None, result: Any
+) -> tuple[bool, Any]:
+    """Decode a call row; returns (finished, value) and raises on error."""
+    if status == "done":
+        # plot:// paths are file paths, not JSON
+        if result and result.startswith("plot://"):
+            return True, result
+        # NULL result — function returned nothing
+        if result == "null":
+            return True, None
+        # Normal JSON result
+        try:
+            return True, json.loads(result)
+        except (json.JSONDecodeError, TypeError):
+            return True, result
+    if status == "error":
+        raise RuntimeError(error or "Unknown R error")
+    return False, None
 
 
 async def _oldest_active_call(
@@ -363,33 +425,207 @@ async def _timeout_message(
 # after a spawn. Keep one strong reference per live daemon.
 _DAEMON_PROCS: set[asyncio.subprocess.Process] = set()
 
+# Live daemons keyed by db_path. Local daemons carry their subprocess handle;
+# cluster daemons carry their Slurm job id instead.
+_DAEMON_REGISTRY: dict[str, dict] = {}
+
+
+def _prune_dead_daemons() -> None:
+    """Drop exited/dead daemons from the registry and strong-ref set."""
+    dead_keys: list[str] = []
+    for key, entry in _DAEMON_REGISTRY.items():
+        proc = entry.get("proc")
+        if entry.get("slurm_job_id"):
+            continue
+        alive = (
+            proc is not None
+            and proc in _DAEMON_PROCS
+            and getattr(proc, "returncode", None) is None
+        )
+        pid = getattr(proc, "pid", None) if proc is not None else None
+        if alive and isinstance(pid, int) and not isinstance(pid, bool):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                alive = False
+        if not alive:
+            dead_keys.append(key)
+    for key in dead_keys:
+        entry = _DAEMON_REGISTRY.pop(key, None)
+        if entry and entry.get("proc") is not None:
+            _DAEMON_PROCS.discard(entry["proc"])
+    _DAEMON_PROCS.difference_update(
+        {p for p in _DAEMON_PROCS if getattr(p, "returncode", None) is not None}
+    )
+
+
+async def _prune_dead_daemons_async() -> None:
+    """Drop dead local and cluster daemons from the registry."""
+    _prune_dead_daemons()
+    for key, entry in list(_DAEMON_REGISTRY.items()):
+        job_id = entry.get("slurm_job_id")
+        if job_id and not await slurm.job_alive(job_id):
+            _DAEMON_REGISTRY.pop(key, None)
+
+
+def active_daemon_counts() -> tuple[int, int]:
+    """Return (active daemons, distinct active users) after pruning dead entries."""
+    _prune_dead_daemons()
+    users = {entry.get("user_id") for entry in _DAEMON_REGISTRY.values()}
+    return len(_DAEMON_REGISTRY), len(users)
+
+
+async def active_daemon_counts_async() -> tuple[int, int]:
+    """Return (active daemons, distinct active users), pruning cluster jobs too."""
+    await _prune_dead_daemons_async()
+    users = {entry.get("user_id") for entry in _DAEMON_REGISTRY.values()}
+    return len(_DAEMON_REGISTRY), len(users)
+
+
+async def _enforce_daemon_limits(user_id: str) -> None:
+    await _prune_dead_daemons_async()
+    max_total = config.max_daemons()
+    if max_total is not None and len(_DAEMON_REGISTRY) >= max_total:
+        raise RuntimeError(f"Daemon limit reached (SC_MAX_DAEMONS={max_total})")
+    max_per_user = config.max_daemons_per_user()
+    if max_per_user is not None:
+        user_daemons = sum(
+            1
+            for entry in _DAEMON_REGISTRY.values()
+            if entry.get("user_id") == user_id
+        )
+        if user_daemons >= max_per_user:
+            raise RuntimeError(
+                "Per-user daemon limit reached"
+                f" (SC_MAX_DAEMONS_PER_USER={max_per_user})"
+            )
+
 
 async def _launch_daemon(
     db_path: str,
-    rscript: str = "Rscript",
+    rscript: str | None = None,
     stop_after: int | None = None,
+    output_dir: str | None = None,
+    log_file: str | None = None,
+    journal_mode: str = "WAL",
+    tag: str = "",
+    user_id: str | None = None,
 ) -> asyncio.subprocess.Process:
     """Spawn the R daemon as a subprocess.
 
     Returns the subprocess handle (caller should not wait on it — the daemon
     runs until idle timeout).
     """
+    if rscript is None:
+        rscript = config.rscript_bin()
+    if stop_after is None:
+        stop_after = config.daemon_stop_after()
+    if user_id is None:
+        from src.mcp_server import identity
+
+        user_id = identity.current_user()
+    mode = _validate_journal_mode(journal_mode)
+
+    await _enforce_daemon_limits(user_id)
+
     daemon_r = Path(__file__).parent / "daemon.R"
     cmd: list[str] = [rscript, str(daemon_r), db_path]
     if stop_after is not None:
         cmd.append(f"--stop-after={stop_after}")
+    if output_dir is not None:
+        cmd.append(f"--output-dir={output_dir}")
+    if log_file is not None:
+        cmd.append(f"--log-file={log_file}")
+    cmd.append(f"--journal-mode={mode}")
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    # Prune handles whose daemon has exited, then hold this one strongly.
-    _DAEMON_PROCS.difference_update(
-        {p for p in _DAEMON_PROCS if p.returncode is not None}
-    )
     _DAEMON_PROCS.add(proc)
+    _DAEMON_REGISTRY[db_path] = {
+        "proc": proc,
+        "user_id": user_id,
+        "slurm_job_id": None,
+        "tag": tag,
+    }
     return proc
+
+
+async def _launch_cluster_daemon(
+    conn: aiosqlite.Connection,
+    db_path: str,
+    wdir: Path,
+    *,
+    tag: str,
+    user_id: str,
+    stop_after: int | None,
+) -> str:
+    """Submit an R daemon Slurm job and wait for its pid registration."""
+    _DAEMON_REGISTRY.pop(db_path, None)
+    await _enforce_daemon_limits(user_id)
+    await conn.execute(
+        "DELETE FROM daemon_state"
+        " WHERE key IN ('pid', 'heartbeat', 'hostname', 'slurm_job_id')"
+    )
+    await conn.commit()
+
+    log_dir_env = os.environ.get("SC_SLURM_LOG_DIR", "").strip()
+    log_dir = (
+        Path(log_dir_env).expanduser() if log_dir_env else wdir / "slurm-logs"
+    )
+    resolved_stop_after = (
+        stop_after if stop_after is not None else config.daemon_stop_after()
+    )
+    job_id = await slurm.submit_daemon(
+        db_path,
+        log_dir=log_dir,
+        output_dir=str(wdir / f"{tag}-output"),
+        log_file=str(wdir / f"{tag}.log"),
+        stop_after=resolved_stop_after,
+        journal_mode="DELETE",
+    )
+    await conn.execute(
+        "INSERT OR REPLACE INTO daemon_state (key, value)"
+        " VALUES ('slurm_job_id', ?)",
+        (job_id,),
+    )
+    await conn.commit()
+    _DAEMON_REGISTRY[db_path] = {
+        "proc": None,
+        "user_id": user_id,
+        "slurm_job_id": job_id,
+        "tag": tag,
+    }
+
+    timeout = slurm.start_timeout()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        cursor = await conn.execute(
+            "SELECT value FROM daemon_state WHERE key = 'pid'"
+        )
+        if await cursor.fetchone() is not None:
+            return job_id
+        if not await slurm.job_alive(job_id):
+            state = await slurm.job_state(job_id)
+            tail = slurm.read_job_log_tail(job_id, log_dir)
+            _DAEMON_REGISTRY.pop(db_path, None)
+            raise RuntimeError(
+                "Compute job ended before daemon registered a pid"
+                f" (job_id={job_id}, state={state}). Log tail:\n{tail}"
+            )
+        await asyncio.sleep(
+            min(0.5, max(0.01, deadline - time.monotonic()))
+        )
+
+    state = await slurm.job_state(job_id)
+    tail = slurm.read_job_log_tail(job_id, log_dir)
+    _DAEMON_REGISTRY.pop(db_path, None)
+    raise RuntimeError(
+        f"Compute job did not register a pid within {timeout:g}s"
+        f" (job_id={job_id}, state={state}). Log tail:\n{tail}"
+    )
 
 
 async def call_rfunction(
@@ -398,7 +634,7 @@ async def call_rfunction(
     tag: str,
     setup: str = "",
     force_setup: bool = False,
-    rscript: str = "Rscript",
+    rscript: str | None = None,
     session_id: str = "",
     *,
     _stop_after: int | None = None,
@@ -435,12 +671,58 @@ async def call_rfunction(
             message says which of the two applies.
     """
     wdir = await workdir(session_id)
-    db_path = str(wdir / f"{tag}.db")
+    db_path = str(daemon_db_path(wdir, tag))
+    mode = config.mcp_compute_mode()
+    journal_mode = "DELETE" if mode == "cluster" else "WAL"
 
-    conn = await _init_db(db_path)
+    conn = await _init_db(db_path, journal_mode=journal_mode)
 
     try:
-        alive = await _daemon_alive(conn)
+        alive = await _daemon_alive(conn, mode=mode)
+        job_id: str | None = None
+
+        # Launch daemon if needed.
+        if not alive:
+            from src.mcp_server import identity
+
+            user_id = identity.effective_user(session_id)
+            if mode == "cluster":
+                job_id = await _launch_cluster_daemon(
+                    conn,
+                    db_path,
+                    wdir,
+                    tag=tag,
+                    user_id=user_id,
+                    stop_after=_stop_after,
+                )
+            else:
+                await _launch_daemon(
+                    db_path,
+                    rscript=rscript,
+                    stop_after=_stop_after,
+                    output_dir=str(wdir / f"{tag}-output"),
+                    log_file=str(wdir / f"{tag}.log"),
+                    journal_mode=journal_mode,
+                    tag=tag,
+                    user_id=user_id,
+                )
+                # R cold start (loading RSQLite/DBI/jsonlite) takes seconds.
+                # Wait until the daemon registers its PID before enqueueing
+                # the call — otherwise the poll loop below sees no daemon and
+                # raises "R daemon died unexpectedly" while it's still
+                # starting.
+                for _ in range(int(_HEARTBEAT_STALE_SECONDS / 0.5)):
+                    await asyncio.sleep(0.5)
+                    if await _daemon_alive(conn):
+                        break
+                else:
+                    raise RuntimeError("R daemon failed to start")
+        elif mode == "cluster":
+            cursor = await conn.execute(
+                "SELECT value FROM daemon_state WHERE key = 'slurm_job_id'"
+            )
+            job_row = await cursor.fetchone()
+            job_id = job_row[0] if job_row else None
 
         # Enqueue setup if the daemon is freshly launched or forced.
         if (not alive or force_setup) and setup:
@@ -449,21 +731,6 @@ async def call_rfunction(
                 (".setup", json.dumps({"code": setup})),
             )
             await conn.commit()
-
-        # Launch daemon if needed.
-        if not alive:
-            await _launch_daemon(db_path, rscript=rscript, stop_after=_stop_after)
-            # R cold start (loading RSQLite/DBI/jsonlite) takes seconds.
-            # Wait until the daemon registers its PID before enqueueing
-            # the call — otherwise the poll loop below sees no daemon and
-            # raises "R daemon died unexpectedly" while it's still
-            # starting.
-            for _ in range(int(_HEARTBEAT_STALE_SECONDS / 0.5)):
-                await asyncio.sleep(0.5)
-                if await _daemon_alive(conn):
-                    break
-            else:
-                raise RuntimeError("R daemon failed to start")
 
         # Enqueue the actual call.
         cursor = await conn.execute(
@@ -475,6 +742,8 @@ async def call_rfunction(
 
         # Poll for completion.
         deadline = time.monotonic() + _timeout
+        last_job_check = float("-inf")
+        job_check_interval = max(0.1, min(2.0, _poll_interval * 2))
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -494,26 +763,51 @@ async def call_rfunction(
                 )
 
             status, error, result = row
+            finished, value = _decode_call_outcome(status, error, result)
+            if finished:
+                return value
 
-            if status == "done":
-                # plot:// paths are file paths, not JSON
-                if result and result.startswith("plot://"):
-                    return result
-                # NULL result — function returned nothing
-                if result == "null":
-                    return None
-                # Normal JSON result
-                try:
-                    return json.loads(result)
-                except (json.JSONDecodeError, TypeError):
-                    return result
-            elif status == "error":
-                raise RuntimeError(error or "Unknown R error")
-
-            # If the daemon died while our call is still pending/running,
-            # mark it as error and raise.  Don't relaunch here — the next
-            # call_rfunction invocation will handle that and re-run setup.
-            if not await _daemon_alive(conn):
+            if mode == "cluster":
+                if job_id is None:
+                    cursor = await conn.execute(
+                        "SELECT value FROM daemon_state"
+                        " WHERE key = 'slurm_job_id'"
+                    )
+                    job_row = await cursor.fetchone()
+                    job_id = job_row[0] if job_row else None
+                now = time.monotonic()
+                if now - last_job_check >= job_check_interval:
+                    last_job_check = now
+                    if job_id is not None and not await slurm.job_alive(job_id):
+                        # Re-read once in case the job committed done/error
+                        # just before exiting.
+                        cursor = await conn.execute(
+                            "SELECT status, error, result FROM calls"
+                            " WHERE id = ?",
+                            (call_id,),
+                        )
+                        fresh = await cursor.fetchone()
+                        if fresh is not None:
+                            finished, value = _decode_call_outcome(*fresh)
+                            if finished:
+                                return value
+                        state = await slurm.job_state(job_id)
+                        error_msg = (
+                            "Compute job ended"
+                            f" (job_id={job_id}, state={state})"
+                        )
+                        await conn.execute(
+                            "UPDATE calls SET status = 'error',"
+                            " finished_at = datetime('now'),"
+                            " error = ? WHERE id = ?",
+                            (error_msg, call_id),
+                        )
+                        await conn.commit()
+                        raise RuntimeError(error_msg)
+            elif not await _daemon_alive(conn):
+                # If the daemon died while our call is still pending/running,
+                # mark it as error and raise.  Don't relaunch here — the next
+                # call_rfunction invocation will handle that and re-run setup.
                 await conn.execute(
                     "UPDATE calls SET status = 'error',"
                     " finished_at = datetime('now'),"

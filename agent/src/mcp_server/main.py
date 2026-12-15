@@ -20,7 +20,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
-from src.mcp_server import artifacts, http, identity, literature, stage_summaries
+from src.mcp_server import artifacts, http, identity, literature, stage_summaries, utils
 from src.mcp_server import improvement_tools
 from src.improvements.instrument import recorded_tool
 from src.mcp_server.param_guard import check_or_reject
@@ -1679,7 +1679,7 @@ def _report_plot_call_ids(wdir: Path) -> list[int] | None:
     Either way the caller falls back to every PNG rather than dropping
     figures.
     """
-    db_path = wdir / "seurat_analysis.db"
+    db_path = utils.daemon_db_path(wdir, "seurat_analysis")
     try:
         conn = sqlite3.connect(
             db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5

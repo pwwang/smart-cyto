@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langgraph_sdk import get_client
 from starlette.background import BackgroundTask
 from src import users
+from src import config
 from src.auto_check_async_tasks import OPEN_STATUSES, updated_task
 from src.config import AGENT_URL
 from src.mcp_server import MCP_SERVER
@@ -832,6 +833,12 @@ def _session_has_files(session_id: str) -> bool:
 
 def _remote_identity_headers(request: Request | None, user_id: str) -> dict[str, str]:
     headers: dict[str, str] = {}
+    token = config.mcp_token()
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+        if os.environ.get("SC_TRUST_AGENT_HEADER") == "1" and user_id:
+            headers["x-smart-cyto-user"] = user_id
+        return headers
     if request is not None:
         auth = request.headers.get("authorization")
         if auth:
@@ -989,7 +996,10 @@ def _is_allowed_resource(file_path: Path) -> bool:
 async def handle_get_resource(path: str, request: Request):
     user_id = _request_user_id(request)
     # Refuse paths pointing at another user's isolated tree or session.
-    um = _RESOURCE_USER_RE.search(path)
+    # Remote hub paths embed the hub's uid for the user's tree, a different id
+    # namespace from this workstation's user id; the hub's bearer token decides
+    # which tree is served there, so only check locally.
+    um = None if REMOTE else _RESOURCE_USER_RE.search(path)
     if um and um.group(1) != user_id:
         raise HTTPException(status_code=403, detail="Forbidden")
     sm = _RESOURCE_SESSION_RE.search(path)

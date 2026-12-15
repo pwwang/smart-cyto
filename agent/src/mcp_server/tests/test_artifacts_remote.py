@@ -162,6 +162,50 @@ def test_resource_passes_range_through_as_206(client, remote, no_local_walk):
     assert res.content == b"PNG"
 
 
+def test_resource_hub_user_tree_is_proxied_when_remote(
+    client, remote, no_local_walk, monkeypatch
+):
+    monkeypatch.setattr(session_server, "get_session", lambda *_a, **_k: None)
+    png = b"\x89PNG\r\n\x1a\n"
+    hub_path = (
+        "/resource/abs/workdir/users/other-uid/.smart-cyto/"
+        "sess-1/seurat_analysis-output/17.png"
+    )
+    remote.routes[hub_path] = (200, {"content-type": "image/png"}, png)
+
+    res = client.get(hub_path)
+
+    assert res.status_code == 200
+    assert res.content == png
+    assert remote.urls == ["http://mcp.test/main" + hub_path]
+
+
+def test_resource_hub_path_still_checks_session_owner(
+    client, remote, no_local_walk, monkeypatch
+):
+    monkeypatch.setattr(
+        session_server, "get_session",
+        lambda *_a, **_k: {"thread_id": "sess-1", "user_id": "someone-else"},
+    )
+
+    res = client.get(
+        "/resource/abs/workdir/users/other-uid/.smart-cyto/"
+        "sess-1/seurat_analysis-output/17.png"
+    )
+
+    assert res.status_code == 404
+    assert res.json() == {"detail": "Session not found"}
+    assert remote.urls == []
+
+
+def test_resource_local_mode_rejects_users_tree(client, monkeypatch):
+    monkeypatch.setattr(session_server, "REMOTE", None)
+
+    res = client.get("/resource/users/other/8.png")
+
+    assert res.status_code == 403
+
+
 def test_head_answers_headers_only_with_the_remote_length(client, remote, no_local_walk):
     remote.routes["/resource/x/big.qs2"] = (
         200, {"content-type": "application/octet-stream", "content-length": "401000000"}, b""

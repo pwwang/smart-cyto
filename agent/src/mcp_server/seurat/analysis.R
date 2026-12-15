@@ -138,7 +138,6 @@ smartcyto_mutate_meta <- function(object, qs2_file, mutaters = list(), ...) {
   meta_before <- object@meta.data
 
   object <- biopipen.utils::MutateSeuratMeta(object, mutaters)
-  cat("DEBUGCLASS", class(object), nrow(object@meta.data), "\n", file = "/tmp/scdbg.txt", append = TRUE)
 
   # A metadata mutation must never change the cells — a subsetting or
   # row-dropping expression is refused before anything is saved.

@@ -262,6 +262,39 @@ def get_user(user_id: str) -> dict | None:
     return _row_to_user(row) if row is not None else None
 
 
+def get_user_by_username(username: str) -> dict | None:
+    """Return a user dict by username, or None."""
+    clean = (username or "").strip()
+    if not clean:
+        return None
+    with _lock:
+        row = _get_conn().execute(
+            "SELECT id, username, role, created_at, disabled FROM users WHERE username = ?",
+            (clean,),
+        ).fetchone()
+    return _row_to_user(row) if row is not None else None
+
+
+def revoke_user_tokens(user_id: str) -> int:
+    """Delete all API tokens for ``user_id``; return how many were revoked."""
+    with _lock:
+        conn = _get_conn()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM api_tokens WHERE user_id = ?", (user_id,)
+            )
+    return cur.rowcount
+
+
+def list_user_token_counts() -> dict[str, int]:
+    """Return ``{user_id: token_count}`` for users holding tokens."""
+    with _lock:
+        rows = _get_conn().execute(
+            "SELECT user_id, COUNT(*) FROM api_tokens GROUP BY user_id"
+        ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 def list_users() -> list[dict]:
     """List all users ordered by creation time."""
     with _lock:

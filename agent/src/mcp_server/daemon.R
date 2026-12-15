@@ -1,10 +1,11 @@
 # daemon.R — SQLite-backed R function dispatcher
 #
-# Launched as: Rscript daemon.R <db_path> [--stop-after=N]
+# Launched as: Rscript daemon.R <db_path> [--stop-after=N] [--output-dir=<path>]
+#   [--log-file=<path>] [--journal-mode=WAL|DELETE]
 # The Python side (utils.py) writes function calls as rows in the `calls` table.
 # This daemon polls the DB, claims pending calls atomically, executes them,
-# and writes back results.  Both sides use SQLite WAL mode so concurrent
-# readers and a single writer coexist without corruption.
+# and writes back results.  Both sides use SQLite WAL mode (or DELETE mode on
+# shared filesystems) so concurrent readers and a single writer coexist.
 #
 # Dependencies: DBI, RSQLite, jsonlite
 
@@ -16,15 +17,29 @@ library(RSQLite)
 # ---------------------------------------------------------------------------
 .args <- commandArgs(trailingOnly = TRUE)
 if (length(.args) < 1L) {
-    stop("Usage: Rscript daemon.R <db_path> [--stop-after=N]")
+    stop("Usage: Rscript daemon.R <db_path> [--stop-after=N] [--output-dir=<path>] [--log-file=<path>] [--journal-mode=WAL|DELETE]")
 }
 .db_path <- .args[[1L]]
 
-# Parse optional --stop-after=N
-.stop_after_default <- 3600
-.stop_after <- .stop_after_default
-if (length(.args) >= 2L && grepl("^--stop-after=", .args[[2L]])) {
-    .stop_after <- as.numeric(sub("^--stop-after=", "", .args[[2L]]))
+.stop_after <- 3600
+.plot_path <- sub("\\.db$", "-output", .db_path)
+.log_path <- sub("\\.db$", ".log", .db_path)
+.journal_mode <- "WAL"
+if (length(.args) >= 2L) {
+    for (.arg in .args[-1L]) {
+        if (grepl("^--stop-after=", .arg)) {
+            .stop_after <- as.numeric(sub("^--stop-after=", "", .arg))
+        } else if (grepl("^--output-dir=", .arg)) {
+            .plot_path <- sub("^--output-dir=", "", .arg)
+        } else if (grepl("^--log-file=", .arg)) {
+            .log_path <- sub("^--log-file=", "", .arg)
+        } else if (grepl("^--journal-mode=", .arg)) {
+            .journal_mode <- toupper(sub("^--journal-mode=", "", .arg))
+            if (!(.journal_mode %in% c("WAL", "DELETE"))) {
+                stop("Invalid --journal-mode: must be WAL or DELETE")
+            }
+        }
+    }
 }
 
 stopifnot(file.exists(.db_path))
@@ -32,8 +47,6 @@ stopifnot(file.exists(.db_path))
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-.log_path <- sub("\\.db$", ".log", .db_path)
-.plot_path <- sub("\\.db$", "-output", .db_path)
 .log_message <- function(level, msg) {
     timestamp <- format(Sys.time(), "%Y-%m-%d %H:%M:%OS3")
     cat(sprintf("[%s] [%-5s] %s\n", timestamp, level, msg),
@@ -42,7 +55,8 @@ stopifnot(file.exists(.db_path))
 
 .log_message("INFO", paste("Daemon starting, pid =", Sys.getpid(),
                            "db =", .db_path,
-                           "stop_after =", .stop_after))
+                           "stop_after =", .stop_after,
+                           "journal_mode =", .journal_mode))
 
 # ---------------------------------------------------------------------------
 # Database connection
@@ -51,7 +65,7 @@ conn <- dbConnect(SQLite(), .db_path)
 # Set the busy timeout before any operation that may need a lock. A transient
 # lock must never kill the daemon — it holds the whole loaded object.
 dbExecute(conn, "PRAGMA busy_timeout=30000")
-dbExecute(conn, "PRAGMA journal_mode=WAL")
+dbExecute(conn, paste0("PRAGMA journal_mode=", .journal_mode))
 
 # Create schema if it doesn't exist
 dbExecute(conn, "
@@ -110,10 +124,14 @@ dbExecute(conn, "
         "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('pid', ?)",
         list(as.character(Sys.getpid()))
     )
+    dbExecute(conn,
+        "INSERT OR REPLACE INTO daemon_state (key, value) VALUES ('hostname', ?)",
+        list(as.character(Sys.info()[["nodename"]]))
+    )
 }
 
 .cleanup <- function() {
-    dbExecute(conn, "DELETE FROM daemon_state WHERE key IN ('pid', 'heartbeat')")
+    dbExecute(conn, "DELETE FROM daemon_state WHERE key IN ('pid', 'heartbeat', 'hostname')")
     dbDisconnect(conn)
 }
 
