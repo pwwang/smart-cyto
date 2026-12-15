@@ -18,6 +18,24 @@ from src.config import model
 _log = logging.getLogger(__name__)
 
 
+def _message_text(message) -> str:
+    """Extract text blocks from a message's content (string or block list)."""
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
 class AutoTitleMiddleware(AgentMiddleware):
     """Auto-generate a 2-5 word thread title after the first user/assistant exchange."""
 
@@ -25,14 +43,23 @@ class AutoTitleMiddleware(AgentMiddleware):
     def _first_exchange(messages: list) -> tuple[str, str] | None:
         """Return (user_msg, assistant_msg) if this is the first exchange, else None.
 
-        The first exchange is exactly 1 HumanMessage and 1 AIMessage with
-        text content. Since LangGraph accumulates messages across turns,
-        this condition is only satisfied after the very first response.
+        The first exchange is exactly 1 real HumanMessage and 1 AIMessage with
+        text content. Synthetic ``[auto]`` reconcile turns are ignored, and
+        tool-call-only AIMessages do not count as text replies.
         """
-        human_msgs = [m for m in messages if isinstance(m, HumanMessage)]
-        ai_msgs = [m for m in messages if isinstance(m, AIMessage) and m.content]
+        human_msgs = [
+            m
+            for m in messages
+            if isinstance(m, HumanMessage)
+            and not _message_text(m).lstrip().startswith("[auto]")
+        ]
+        ai_msgs = [
+            m
+            for m in messages
+            if isinstance(m, AIMessage) and _message_text(m)
+        ]
         if len(human_msgs) == 1 and len(ai_msgs) == 1:
-            return str(human_msgs[0].content), str(ai_msgs[0].content)
+            return _message_text(human_msgs[0]), _message_text(ai_msgs[0])
         return None
 
     def _generate_and_update_title(
