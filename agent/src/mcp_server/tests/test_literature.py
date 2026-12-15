@@ -205,6 +205,24 @@ async def test_search_normalizes_deduplicates_and_stays_in_session_workdir(sessi
 
 
 @pytest.mark.asyncio
+async def test_search_requests_core_records_so_abstracts_are_populated(session_id, monkeypatch):
+    _assert_literature()
+    seen_params = []
+
+    def handler(request):
+        seen_params.append(dict(request.url.params))
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    _mock_client(monkeypatch, handler)
+    result = await literature.search_literature(
+        queries=["single-cell disease"], session_id=session_id
+    )
+
+    assert result["status"] == "success"
+    assert seen_params[0]["resultType"] == "core"
+
+
+@pytest.mark.asyncio
 async def test_search_keeps_successes_when_another_query_times_out(session_id, monkeypatch):
     _assert_literature()
 

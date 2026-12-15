@@ -303,6 +303,7 @@ async def search_literature(
                     params={
                         "query": query,
                         "format": "json",
+                        "resultType": "core",
                         "pageSize": str(page_size),
                     },
                 )
