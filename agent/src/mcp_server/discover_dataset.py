@@ -255,10 +255,11 @@ async def _discover_geo(accession: str, session_id: str) -> dict:
             if not grouped:
                 continue
             for s in grouped:
+                is_h5 = any(geo._is_h5(n) for n in s["files"])
                 row = {
                     "Sample": s["sample"],
                     "RNAData": url,
-                    "Format": "GEO archive (mtx)",
+                    "Format": "GEO archive (10x h5)" if is_h5 else "GEO archive (mtx)",
                 }
                 if has_group:
                     row["Group"] = by_gsm.get(s.get("gsm")) or by_title.get(

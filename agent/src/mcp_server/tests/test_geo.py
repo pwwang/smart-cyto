@@ -977,3 +977,167 @@ async def test_load_seurat_rejects_url_rna_data(session_id):
     assert result["status"] == "error"
     assert "prepare_dataset" in result["content"]
     assert "A1Cr" in result["content"]
+
+
+# -- GEO *_RAW.tar archives holding 10x .h5 files ---------------------------
+
+
+def _write_10x_h5(path: Path, root_group: str = "matrix") -> Path:
+    """Write a minimal 10x-structured HDF5 file under ``root_group``."""
+    import h5py
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as f:
+        g = f.create_group(root_group)
+        g.create_dataset("barcodes", data=np.array([b"AAAC", b"AAAG"]))
+        g.create_dataset("data", data=np.array([1, 2], dtype=np.int32))
+        g.create_dataset("shape", data=np.array([2, 1], dtype=np.int32))
+    return path
+
+
+def test_group_archive_samples_strips_10x_h5_role_suffixes():
+    """10x h5 feature-bc variants strip cleanly, leaving the descriptive name."""
+    assert geo._file_stem("GSM1_PBMC_1_filtered_feature_bc_matrix.h5", "") == "GSM1_PBMC_1"
+    assert geo._file_stem("GSM1_PBMC_1_raw_feature_bc_matrix.h5", "") == "GSM1_PBMC_1"
+    assert (
+        geo._file_stem("GSM1_PBMC_1_filtered_gene_bc_matrices_h5.h5", "")
+        == "GSM1_PBMC_1"
+    )
+    grouped = geo.group_archive_samples(
+        [
+            {"name": "GSM1_PBMC_1_feature_bc_matrix.h5", "bytes": 1},
+            {"name": "GSM2_PBMC_2_feature_bc_matrix.h5", "bytes": 1},
+        ],
+        "GSE295129",
+    )
+    assert [g["sample"] for g in grouped] == ["PBMC_1", "PBMC_2"]
+
+
+def test_is_10x_h5_supports_v3_and_v2_layouts(tmp_path):
+    """CellRanger v3 (matrix/) and v2 (genome/) HDF5 layouts both qualify."""
+    import h5py
+
+    v3 = _write_10x_h5(tmp_path / "v3.h5", "matrix")
+    v2 = _write_10x_h5(tmp_path / "v2.h5", "GRCh38")
+    assert geo._is_10x_h5(str(v3)) is True
+    assert geo._is_10x_h5(str(v2)) is True
+
+    arbitrary = tmp_path / "arbitrary.h5"
+    with h5py.File(arbitrary, "w") as f:
+        f.create_dataset("values", data=[1, 2, 3])
+    assert geo._is_10x_h5(str(arbitrary)) is False
+
+
+@pytest.mark.asyncio
+async def test_discover_geo_archive_marks_10x_h5_samples(session_id, monkeypatch):
+    """An archive of per-GSM .h5 files is labelled as 10x h5, not mtx."""
+    members = [
+        {"name": "GSM1_PBMC_1_feature_bc_matrix.h5", "bytes": 1},
+        {"name": "GSM2_PBMC_2_feature_bc_matrix.h5", "bytes": 1},
+    ]
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(
+        geo, "list_suppl_files",
+        lambda acc: [{"name": "GSE295129_RAW.tar", "bytes": 10}],
+    )
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
+    monkeypatch.setattr(geo, "remote_tar_members", lambda url: members)
+
+    result = await dd.discover_dataset(path="GSE295129", session_id=session_id)
+
+    assert "error" not in result
+    assert result["format_counts"] == {"GEO archive (10x h5)": 2}
+    df = pd.read_csv(await samples_table_path(session_id), sep="\t")
+    assert sorted(df["Sample"]) == ["PBMC_1", "PBMC_2"]
+    assert set(df["Format"]) == {"GEO archive (10x h5)"}
+
+
+@pytest.mark.asyncio
+async def test_prepare_and_reprepare_geo_tar_archive_with_10x_h5(
+    session_id, monkeypatch, tmp_path
+):
+    """A *_RAW.tar of 10x .h5 files prepares to per-sample h5 paths and is idempotent."""
+    import tarfile
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    for gsm, sample in (("GSM1", "PBMC_1"), ("GSM2", "PBMC_2")):
+        _write_10x_h5(payload / f"{gsm}_{sample}_feature_bc_matrix.h5")
+
+    tar = tmp_path / "GSE295129_RAW.tar"
+    members = []
+    with tarfile.open(tar, "w") as tf:
+        for f in sorted(payload.iterdir()):
+            tf.add(f, arcname=f.name)
+            members.append({"name": f.name, "bytes": f.stat().st_size})
+
+    monkeypatch.setattr(geo, "series_metadata", lambda acc: dict(META))
+    monkeypatch.setattr(
+        geo, "list_suppl_files",
+        lambda acc: [{"name": tar.name, "bytes": tar.stat().st_size}],
+    )
+    monkeypatch.setattr(geo, "series_sample_metadata", lambda acc: [])
+    monkeypatch.setattr(geo, "remote_tar_members", lambda url: members)
+
+    def fake_download(dest, url):
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(tar, dest)
+        return dest
+
+    monkeypatch.setattr(geo, "download_to", fake_download)
+
+    discovered = await dd.discover_dataset(path="GSE295129", session_id=session_id)
+    assert discovered["format_counts"] == {"GEO archive (10x h5)": 2}
+
+    result = await pd_mod.prepare_dataset(path="GSE295129", session_id=session_id)
+    assert result["status"] == "success"
+    assert result["prepared"] is True
+
+    geo_root = (await workdir(session_id)) / "geo" / "GSE295129"
+    for sample in ("PBMC_1", "PBMC_2"):
+        h5 = geo_root / sample / "filtered_feature_bc_matrix.h5"
+        assert h5.exists()
+        assert geo.is_directly_loadable(str(h5))
+
+    table = await samples_table_path(session_id)
+    by = pd.read_csv(table, sep="\t").set_index("Sample")
+    for sample in ("PBMC_1", "PBMC_2"):
+        h5 = geo_root / sample / "filtered_feature_bc_matrix.h5"
+        assert by.loc[sample, "RNAData"] == str(h5)
+        assert by.loc[sample, "Format"] == "10x h5"
+
+    # Idempotent re-call must not download or extract anything again.
+    def fail_extract(*args, **kwargs):
+        raise AssertionError("must not re-extract when samples are already prepared")
+
+    monkeypatch.setattr(geo, "extract_tar_members", fail_extract)
+    again = await pd_mod.prepare_dataset(
+        path="GSE295129", session_id=session_id, force=False
+    )
+    assert again["status"] == "success"
+    assert again["prepared"] is False
+
+    # Archive-mode skip branch also passes prepared samples through.
+    passed = await pd_mod._prepare_geo("GSE295129", session_id, force=False)
+    assert passed["status"] == "success"
+    assert {a["action"] for a in passed["actions"]} == {"passed_through"}
+    for sample in ("PBMC_1", "PBMC_2"):
+        h5 = geo_root / sample / "filtered_feature_bc_matrix.h5"
+        assert {a["path"] for a in passed["actions"] if a["sample"] == sample} == {
+            str(h5)
+        }
+
+    # The prepared root itself is recognised as a prepared layout (h5 in subdirs).
+    layout = await pd_mod.prepare_dataset(path=str(geo_root), session_id=session_id)
+    assert layout["status"] == "success"
+    assert layout["prepared"] is False
+    assert layout["dataset_path"] == str(geo_root)
+    assert {a["action"] for a in layout["actions"]} == {"passed_through"}
+
+    by = pd.read_csv(table, sep="\t").set_index("Sample")
+    for sample in ("PBMC_1", "PBMC_2"):
+        h5 = geo_root / sample / "filtered_feature_bc_matrix.h5"
+        assert by.loc[sample, "RNAData"] == str(h5)
+        assert by.loc[sample, "Format"] == "10x h5"

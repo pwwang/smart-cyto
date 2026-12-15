@@ -25,6 +25,16 @@ mcp = FastMCP(
 identity.install(mcp)
 
 
+def _loadable_child(child: Path) -> Path | None:
+    """The path inside a sample subdirectory that is directly loadable, if any."""
+    if geo.is_directly_loadable(str(child)):
+        return child
+    h5 = child / "filtered_feature_bc_matrix.h5"
+    if geo.is_directly_loadable(str(h5)):
+        return h5
+    return None
+
+
 def _is_prepared_layout(path: str | Path) -> bool:
     """A directory whose immediate subdirectories are each directly loadable."""
     p = Path(path)
@@ -34,7 +44,7 @@ def _is_prepared_layout(path: str | Path) -> bool:
         children = [c for c in p.iterdir() if c.is_dir()]
     except OSError:
         return False
-    return bool(children) and all(geo.is_directly_loadable(str(c)) for c in children)
+    return bool(children) and all(_loadable_child(c) is not None for c in children)
 
 
 def _sample_names(dataset: str) -> list[str]:
@@ -56,10 +66,17 @@ def _loadable_rows(dataset: str, existing_samples: list[str] | None) -> list[dic
     """Rows pointing every sample at the loadable data ``dataset`` actually holds."""
     p = Path(dataset)
     if _is_prepared_layout(dataset):
-        return [
-            {"Sample": c.name, "RNAData": str(c), "Format": _format_for(c)}
-            for c in sorted(p.iterdir()) if c.is_dir()
-        ]
+        rows: list[dict] = []
+        for c in sorted(p.iterdir()):
+            if not c.is_dir():
+                continue
+            target = _loadable_child(c)
+            if target is None:
+                continue
+            rows.append(
+                {"Sample": c.name, "RNAData": str(target), "Format": _format_for(target)}
+            )
+        return rows
     # A single loadable file/dir covers every sample in the table.
     samples = existing_samples or _sample_names(dataset)
     return [
@@ -201,13 +218,17 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
 
         for s in grouped:
             sample_dir = geo_root / s["sample"]
-            expected = sample_dir
+            is_h5 = any(geo._is_h5(n) for n in s["files"])
+            expected = (
+                sample_dir / "filtered_feature_bc_matrix.h5" if is_h5 else sample_dir
+            )
+            fmt = "10x h5" if is_h5 else "mtx"
             if not force and geo.is_directly_loadable(str(expected)):
                 actions.append(
                     {"sample": s["sample"], "action": "passed_through", "path": str(expected)}
                 )
                 rows.append(
-                    {"Sample": s["sample"], "RNAData": str(expected), "Format": "mtx"}
+                    {"Sample": s["sample"], "RNAData": str(expected), "Format": fmt}
                 )
                 continue
 
@@ -225,10 +246,26 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
                     "status": "error",
                     "note": f"Sample '{s['sample']}' produced no files from the archive",
                 }
-            # Canonicalise the names the loader expects; the extracted files keep
-            # their GSM prefix, which the loader's symlink fallback also accepts,
-            # but canonical names avoid that fallback entirely.
-            await asyncio.to_thread(_canonicalise_mtx, sample_dir, s["sample"])
+            if is_h5:
+                h5s = [p for p in written if geo._is_h5(p.name)]
+                if not h5s:
+                    return {
+                        "status": "error",
+                        "note": (
+                            f"Sample '{s['sample']}' produced no .h5 files from "
+                            f"the archive"
+                        ),
+                    }
+                chosen = next(
+                    (p for p in h5s if "filtered" in p.name), h5s[0]
+                )
+                if chosen != expected:
+                    chosen.replace(expected)
+            else:
+                # Canonicalise the names the loader expects; the extracted files
+                # keep their GSM prefix, which the loader's symlink fallback also
+                # accepts, but canonical names avoid that fallback entirely.
+                await asyncio.to_thread(_canonicalise_mtx, sample_dir, s["sample"])
             if not geo.is_directly_loadable(str(expected)):
                 return {
                     "status": "error",
@@ -240,7 +277,7 @@ async def _prepare_geo(accession: str, session_id: str, force: bool) -> dict:
             actions.append(
                 {"sample": s["sample"], "action": "prepared", "path": str(expected)}
             )
-            rows.append({"Sample": s["sample"], "RNAData": str(expected), "Format": "mtx"})
+            rows.append({"Sample": s["sample"], "RNAData": str(expected), "Format": fmt})
     else:
         for s in samples:
             files = [

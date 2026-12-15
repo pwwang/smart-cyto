@@ -47,6 +47,9 @@ _MTX_ROLE_SUFFIXES = {
 # tried before the bare ``.h5``.
 _FILE_ROLE_SUFFIXES = (
     "_filtered_feature_bc_matrix.h5",
+    "_raw_feature_bc_matrix.h5",
+    "_filtered_gene_bc_matrices_h5.h5",
+    "_feature_bc_matrix.h5",
     "_matrix.mtx.gz",
     "_matrix.mtx",
     "_barcodes.tsv.gz",
@@ -339,14 +342,23 @@ def group_archive_samples(members: list[dict], accession: str) -> list[dict]:
 
 
 def _is_10x_h5(path: str) -> bool:
-    """True if an HDF5 file has 10X Genomics structure (matrix/barcodes/data/shape)."""
+    """True if an HDF5 file has 10X Genomics structure.
+
+    CellRanger v3 stores the matrix under a top-level ``matrix`` group; v2 under
+    a top-level genome group (e.g. ``GRCh38``). Both hold barcodes/data/shape.
+    """
     try:
         import h5py
 
-        with h5py.File(path, "r") as f:
-            return "matrix" in f and any(
-                k in f["matrix"] for k in ["barcodes", "data", "shape"]
+        def has_matrix_keys(group) -> bool:
+            return isinstance(group, h5py.Group) and any(
+                k in group for k in ("barcodes", "data", "shape")
             )
+
+        with h5py.File(path, "r") as f:
+            if "matrix" in f and has_matrix_keys(f["matrix"]):
+                return True
+            return any(has_matrix_keys(f[k]) for k in f.keys())
     except Exception:
         return False
 
