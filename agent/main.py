@@ -6,6 +6,7 @@ It defines the workflow graph, state, tools, nodes and edges.
 from pathlib import Path
 from copilotkit import CopilotKitMiddleware
 from deepagents import create_deep_agent
+from deepagents.backends.filesystem import FilesystemBackend
 from langchain.agents.middleware import TodoListMiddleware
 
 # Apply patches before creating the agent (must precede create_deep_agent).
@@ -24,11 +25,15 @@ from src.subagents.insights import spec as ins_subagent
 from src.tools import check_mcp
 from src.mcp_server import get_tools as get_mcp_tools
 from src.mode_middleware import ModeMiddleware, SanitizeMessageContentMiddleware
+from src.user_memory import UserMemoryMiddleware, edit_memory, read_memory, write_memory
 
 agent = create_deep_agent(
     model=model,
     tools=[
         check_mcp,
+        read_memory,
+        edit_memory,
+        write_memory,
         *[
             t
             for t in get_mcp_tools("smart-cyto-main")
@@ -57,6 +62,8 @@ agent = create_deep_agent(
         TodoListMiddleware(),
         CopilotKitMiddleware(),  # type: ignore
         AutoTitleMiddleware(),
+        # Loads the caller's MEMORY.md into the prompt each run.
+        UserMemoryMiddleware(backend=FilesystemBackend(root_dir="/")),
     ],
     subagents=[
         st_subagent,

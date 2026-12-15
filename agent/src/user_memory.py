@@ -25,8 +25,8 @@ MEMORY_SYSTEM_PROMPT = """<agent_memory>
     results.
 
     **Using memory:**
-    - Persist a new durable fact with the `append_memory` tool.
-    - Correct an existing entry with `replace_memory`.
+    - Persist a new durable fact with `edit_memory` (add a new `- ...` line) or `write_memory`.
+    - Correct an existing entry with `edit_memory`.
     - Inspect the current contents with `read_memory`.
 
     **What to save:**

@@ -107,3 +107,8 @@ def test_the_tools_expose_no_runtime_argument():
     for name in ("read_memory", "edit_memory", "write_memory"):
         tool = getattr(user_memory, name)
         assert "runtime" not in tool.args
+
+
+def test_the_prompt_names_the_local_tools(root):
+    for name in ("read_memory", "edit_memory", "write_memory"):
+        assert name in user_memory.MEMORY_SYSTEM_PROMPT
