@@ -81,6 +81,13 @@ smartcyto_run_doublets <- function(
   scDblFinderArgs = list(),
   filter = TRUE
 ) {
+  if (identical(tool, "DoubletFinder") &&
+      !("pca" %in% names(object@reductions))) {
+    stop(
+      "DoubletFinder requires a PCA reduction, which this object does not ",
+      "have yet. Run the PCA step first, or call with tool = 'scDblFinder'."
+    )
+  }
   n_before <- ncol(object)
   object <- biopipen.utils::RunSeuratDoubletDetection(
     object,

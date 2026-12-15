@@ -42,6 +42,14 @@ obj <- SeuratObject::CreateSeuratObject(
   matrix(1:48, nrow = 6, ncol = 8,
          dimnames = list(paste0('g', 1:6), paste0('c', 1:8)))
 )
+obj[["pca"]] <- SeuratObject::CreateDimReducObject(
+  embeddings = matrix(
+    0, nrow = ncol(obj), ncol = 2,
+    dimnames = list(colnames(obj), c("PC_1", "PC_2"))
+  ),
+  key = "PC_",
+  assay = "RNA"
+)
 assignInNamespace(
   "RunSeuratDoubletDetection",
   function(object, tool = "DoubletFinder", DoubletFinderArgs = list(),
@@ -94,3 +102,31 @@ jsonlite::write_json(
     assert unfiltered["n_removed"] == 0
     assert unfiltered["n_doublets"] == 3
     assert unfiltered["filtered"] is False
+
+
+def test_doubletfinder_without_pca_gives_clear_error():
+    out = _run_r("""
+obj_no_pca <- obj
+obj_no_pca[["pca"]] <- NULL
+no_pca <- tryCatch(
+  {
+    smartcyto_run_doublets(obj_no_pca, "/tmp/does-not-exist.qs2", tool = "DoubletFinder")
+    NULL
+  },
+  error = function(e) conditionMessage(e)
+)
+with_pca <- smartcyto_run_doublets(
+  obj, "/tmp/does-not-exist.qs2", tool = "DoubletFinder"
+)
+jsonlite::write_json(
+  list(no_pca = no_pca, with_pca = with_pca),
+  stdout(), auto_unbox = TRUE
+)
+""")
+
+    message = out["no_pca"]
+    assert isinstance(message, str)
+    assert "DoubletFinder requires a PCA reduction" in message
+    assert "scDblFinder" in message
+    assert out["with_pca"]["tool"] == "DoubletFinder"
+    assert out["with_pca"]["n_cells_before"] == 8
