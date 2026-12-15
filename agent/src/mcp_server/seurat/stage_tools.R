@@ -97,12 +97,19 @@ smartcyto_run_doublets <- function(
   } else {
     "scDblFinder_DropletType"
   }
+  n_removed <- n_before - ncol(object)
   list(
     tool = object@misc$doublets$tool,
     n_cells_before = n_before,
     n_cells = ncol(object),
-    n_doublets = as.integer(sum(object@meta.data[[doublet_col]] == "doublet")),
-    n_removed = n_before - ncol(object),
+    # After filtering the doublet rows are already gone, so the metadata
+    # count is 0; the cells removed are the doublets that were detected.
+    n_doublets = if (isTRUE(filter)) {
+      as.integer(n_removed)
+    } else {
+      as.integer(sum(object@meta.data[[doublet_col]] == "doublet"))
+    },
+    n_removed = n_removed,
     filtered = isTRUE(object@misc$doublets$filtered),
     commands = smartcyto_commands()
   )

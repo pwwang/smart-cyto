@@ -1,0 +1,96 @@
+"""R-level tests for ``smartcyto_run_doublets`` (stage_tools.R).
+
+The real doublet packages (DoubletFinder, scDblFinder) may not be installed,
+so the R script stubs ``biopipen.utils::RunSeuratDoubletDetection`` to mark
+some cells as doublets (and drop them when filtering) — fast and
+deterministic. Skipped when R, Seurat or biopipen.utils is missing.
+"""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+STAGE_TOOLS_R = Path(__file__).parent.parent / "seurat" / "stage_tools.R"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def seurat_available():
+    if shutil.which("Rscript") is None:
+        pytest.skip("Rscript not found on PATH")
+    result = subprocess.run(
+        ["Rscript", "-e",
+         "library(Seurat); library(biopipen.utils); library(jsonlite)"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        pytest.skip(
+            "Seurat/biopipen.utils not installed: " + result.stderr.strip()[-300:]
+        )
+
+
+STUB_HEADER = """
+suppressMessages(library(Seurat))
+smartcyto_save_seurat <- function(qs2_file, stage = "modified") invisible(NULL)
+smartcyto_commands <- function() character()
+source('__STAGE_TOOLS__')
+obj <- SeuratObject::CreateSeuratObject(
+  matrix(1:48, nrow = 6, ncol = 8,
+         dimnames = list(paste0('g', 1:6), paste0('c', 1:8)))
+)
+assignInNamespace(
+  "RunSeuratDoubletDetection",
+  function(object, tool = "DoubletFinder", DoubletFinderArgs = list(),
+           scDblFinderArgs = list(), filter = TRUE, ...) {
+    flags <- rep("singlet", ncol(object))
+    flags[1:3] <- "doublet"
+    object$DoubletFinder_DropletType <- factor(
+      flags, levels = c("singlet", "doublet")
+    )
+    object@misc$doublets$tool <- "DoubletFinder"
+    object@misc$doublets$filtered <- filter
+    if (isTRUE(filter)) {
+      object <- subset(object, subset = DoubletFinder_DropletType != "doublet")
+    }
+    object
+  },
+  ns = "biopipen.utils"
+)
+"""
+
+
+def _run_r(body: str) -> dict:
+    script = STUB_HEADER.replace("__STAGE_TOOLS__", str(STAGE_TOOLS_R)) + body
+    result = subprocess.run(
+        ["Rscript", "-e", script], capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_run_doublets_reports_detected_count_before_filtering():
+    out = _run_r("""
+with_filter <- smartcyto_run_doublets(obj, "/tmp/does-not-exist.qs2", filter = TRUE)
+without_filter <- smartcyto_run_doublets(obj, "/tmp/does-not-exist.qs2", filter = FALSE)
+jsonlite::write_json(
+  list(filtered = with_filter, unfiltered = without_filter),
+  stdout(), auto_unbox = TRUE
+)
+""")
+
+    filtered = out["filtered"]
+    assert filtered["n_cells_before"] == 8
+    assert filtered["n_cells"] == 5
+    assert filtered["n_removed"] == 3
+    assert filtered["n_doublets"] == 3
+    assert filtered["filtered"] is True
+
+    unfiltered = out["unfiltered"]
+    assert unfiltered["n_cells"] == 8
+    assert unfiltered["n_removed"] == 0
+    assert unfiltered["n_doublets"] == 3
+    assert unfiltered["filtered"] is False
