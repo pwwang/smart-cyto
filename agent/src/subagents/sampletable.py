@@ -20,6 +20,7 @@ from langchain.agents.middleware import TodoListMiddleware
 from src.mcp_server import get_tools as get_mcp_tools
 
 from src.config import model
+from src.mode_middleware import SanitizeMessageContentMiddleware
 
 # -- Build the graphs ---------------------------------------------------------
 
@@ -51,6 +52,7 @@ graph = create_deep_agent(
         for t in get_mcp_tools(server)
         if t.name.split("__")[-1] in names
     ],
+    middleware=[SanitizeMessageContentMiddleware()],
     system_prompt=_sys_prompt_path.read_text(),
 )
 
@@ -61,7 +63,7 @@ plot_graph = create_deep_agent(
         for t in get_mcp_tools("smart-cyto-visualize_sampletable")
         if t.name.split("__")[-1] in _PLOT_TOOLS
     ],
-    middleware=[TodoListMiddleware()],
+    middleware=[TodoListMiddleware(), SanitizeMessageContentMiddleware()],
     system_prompt=_sys_prompt_path.read_text(),
 )
 

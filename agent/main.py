@@ -23,7 +23,7 @@ from src.subagents.mutate import spec as mu_subagent
 from src.subagents.insights import spec as ins_subagent
 from src.tools import check_mcp
 from src.mcp_server import get_tools as get_mcp_tools
-from src.mode_middleware import ModeMiddleware
+from src.mode_middleware import ModeMiddleware, SanitizeMessageContentMiddleware
 
 agent = create_deep_agent(
     model=model,
@@ -49,6 +49,7 @@ agent = create_deep_agent(
         # Enforces the composer's mode: strips every tool in ask, appends the mode's instruction in plan/ask. First in
         # the list so the override is the outermost model-call wrapper.
         ModeMiddleware(),
+        SanitizeMessageContentMiddleware(),
         # deepagents 0.7 no longer installs TodoListMiddleware by default
         # (no write_todos, no todos channel, no planning prose). This project's
         # recorded runs used write_todos, and plan mode needs the todos channel.

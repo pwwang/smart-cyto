@@ -35,10 +35,28 @@ class ModeState(AgentState):
 PLAN_ONLY_TOOLS = frozenset({"propose_plan"})
 
 
+def _sanitized_messages(messages):
+    """Replace empty list/tuple content with "" (gateways reject empty arrays)."""
+    return [
+        msg.model_copy(update={"content": ""})
+        if isinstance(getattr(msg, "content", None), (list, tuple)) and not msg.content
+        else msg
+        for msg in messages
+    ]
+
+
+def _override(request, **kwargs):
+    """Override the request, sanitising empty-list message content if present."""
+    messages = getattr(request, "messages", None)
+    if messages is not None:
+        kwargs["messages"] = _sanitized_messages(messages)
+    return request.override(**kwargs)
+
+
 def _without_plan_tools(request):
     """The request with the Plan-only tools removed (no-op when absent)."""
     tools = [t for t in (request.tools or []) if getattr(t, "name", "") not in PLAN_ONLY_TOOLS]
-    return request.override(tools=tools)
+    return _override(request, tools=tools)
 
 
 def _appended(request, text: str) -> SystemMessage:
@@ -57,26 +75,38 @@ class ModeMiddleware(AgentMiddleware):
         mode = (request.state or {}).get("mode") or "agent"
         if mode == "ask":
             return handler(
-                request.override(
+                _override(
+                    request,
                     tools=[],
                     tool_choice="none",
                     system_message=_appended(request, ASK_INSTRUCTION),
                 )
             )
         if mode == "plan":
-            return handler(request.override(system_message=_appended(request, PLAN_INSTRUCTION)))
+            return handler(_override(request, system_message=_appended(request, PLAN_INSTRUCTION)))
         return handler(_without_plan_tools(request))
 
     async def awrap_model_call(self, request, handler):
         mode = (request.state or {}).get("mode") or "agent"
         if mode == "ask":
             return await handler(
-                request.override(
+                _override(
+                    request,
                     tools=[],
                     tool_choice="none",
                     system_message=_appended(request, ASK_INSTRUCTION),
                 )
             )
         if mode == "plan":
-            return await handler(request.override(system_message=_appended(request, PLAN_INSTRUCTION)))
+            return await handler(_override(request, system_message=_appended(request, PLAN_INSTRUCTION)))
         return await handler(_without_plan_tools(request))
+
+
+class SanitizeMessageContentMiddleware(AgentMiddleware):
+    """Replace empty-list message content with "" before the model call."""
+
+    def wrap_model_call(self, request, handler):
+        return handler(_override(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(_override(request))

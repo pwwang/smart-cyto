@@ -17,18 +17,20 @@ Two traps this file exists to keep closed:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from src.mode_middleware import ASK_INSTRUCTION, PLAN_INSTRUCTION, ModeMiddleware
 
 
 class FakeRequest:
-    def __init__(self, mode: str | None, system_message=None, tools=None):
+    def __init__(self, mode: str | None, system_message=None, tools=None, messages=None):
         self.state = {} if mode is None else {"mode": mode}
         self.system_message = system_message or SystemMessage(content="BASE")
         self.tools = ["a_tool"] if tools is None else tools
         self.tool_choice = None
+        self.messages = messages
         self.overrides: dict = {}
 
     def override(self, **kwargs):
@@ -84,3 +86,79 @@ def test_unknown_mode_is_treated_as_agent():
     assert seen["tools"] == ["a_tool"]
     assert PLAN_INSTRUCTION not in seen["system"]
     assert ASK_INSTRUCTION not in seen["system"]
+
+
+def test_empty_list_content_is_sanitized_before_the_model():
+    tool_msg = ToolMessage(content=[], tool_call_id="c1")
+    ai_msg = AIMessage(content=[])
+    request = FakeRequest(None, messages=[tool_msg, ai_msg])
+    seen = {}
+
+    def handler(req):
+        seen["messages"] = req.messages
+        return "ok"
+
+    ModeMiddleware().wrap_model_call(request, handler)
+
+    assert [m.content for m in seen["messages"]] == ["", ""]
+    assert seen["messages"][0].tool_call_id == "c1"
+    assert request.messages[0].content == []
+    assert request.messages[1].content == []
+
+
+def test_non_empty_content_is_unchanged():
+    blocks = [{"type": "text", "text": "hello"}]
+    human_msg = HumanMessage(content=blocks)
+    request = FakeRequest(None, messages=[human_msg])
+    seen = {}
+
+    def handler(req):
+        seen["messages"] = req.messages
+        return "ok"
+
+    ModeMiddleware().wrap_model_call(request, handler)
+
+    assert seen["messages"][0] is human_msg
+    assert seen["messages"][0].content == blocks
+
+
+def test_async_path_sanitizes_too():
+    tool_msg = ToolMessage(content=[], tool_call_id="c1")
+    request = FakeRequest(None, messages=[tool_msg])
+    seen = {}
+
+    async def handler(req):
+        seen["messages"] = req.messages
+        return "ok"
+
+    asyncio.run(ModeMiddleware().awrap_model_call(request, handler))
+
+    assert seen["messages"][0].content == ""
+    assert request.messages[0].content == []
+
+
+def test_sanitize_middleware_alone_sanitizes():
+    from src.mode_middleware import SanitizeMessageContentMiddleware
+
+    class BareRequest:
+        def __init__(self, messages):
+            self.messages = messages
+
+        def override(self, **kwargs):
+            clone = copy.copy(self)
+            for key, value in kwargs.items():
+                setattr(clone, key, value)
+            return clone
+
+    tool_msg = ToolMessage(content=[], tool_call_id="c1")
+    request = BareRequest([tool_msg])
+    seen = {}
+
+    def handler(req):
+        seen["messages"] = req.messages
+        return "ok"
+
+    SanitizeMessageContentMiddleware().wrap_model_call(request, handler)
+
+    assert seen["messages"][0].content == ""
+    assert request.messages[0].content == []
