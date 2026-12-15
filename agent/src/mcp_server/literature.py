@@ -231,9 +231,9 @@ def _is_duplicate(
     seen_pmids: set[str],
     seen_titles: set[str],
 ) -> bool:
-    doi = record["doi"].casefold()
-    pmid = record["pmid"]
-    title = _normalize_title(record["title"])
+    doi = str(record.get("doi") or "").casefold()
+    pmid = str(record.get("pmid") or "")
+    title = _normalize_title(str(record.get("title") or ""))
     if doi and doi in seen_dois:
         return True
     if pmid and pmid in seen_pmids:
@@ -271,7 +271,9 @@ async def search_literature(
     Returns:
         ``status`` and ``content`` with ``queries``, ``evidence_scope``,
         ``records`` (normalized, deduplicated) and per-query ``errors``; the
-        full artifact is persisted to the session's ``literature/`` directory.
+        artifact is persisted to the session's ``literature/`` directory,
+        accumulating ``records`` and ``queries`` across calls in the session
+        (``errors`` are from this call only).
     """
     if not queries or len(queries) > MAX_QUERIES:
         return {
@@ -320,14 +322,45 @@ async def search_literature(
                     continue
                 records.append(record)
 
+    search_path = (
+        (await utils.workdir(session_id)) / "literature" / "literature_search.json"
+    )
+    previous: dict = {}
+    try:
+        loaded = json.loads(await asyncio.to_thread(search_path.read_text))
+        if isinstance(loaded, dict):
+            previous = loaded
+    except (OSError, ValueError):
+        pass
+    previous_records = previous.get("records")
+    previous_queries = previous.get("queries")
+    if not isinstance(previous_records, list):
+        previous_records = []
+    if not isinstance(previous_queries, list):
+        previous_queries = []
+
+    seen_dois: set[str] = set()
+    seen_pmids: set[str] = set()
+    seen_titles: set[str] = set()
+    merged_records: list[dict] = []
+    for record in [*previous_records, *records]:
+        if not isinstance(record, dict):
+            continue
+        if _is_duplicate(record, seen_dois, seen_pmids, seen_titles):
+            continue
+        merged_records.append(record)
+    merged_queries = list(dict.fromkeys(
+        [q for q in previous_queries if isinstance(q, str)] + list(queries)
+    ))
+
     content = {
-        "queries": list(queries),
+        "queries": merged_queries,
         "evidence_scope": EVIDENCE_SCOPE,
-        "records": records,
+        "records": merged_records,
         "errors": errors,
     }
     await _atomic_write(
-        (await utils.workdir(session_id)) / "literature" / "literature_search.json",
+        search_path,
         {
             "schema_version": 1,
             "searched_at": datetime.now(timezone.utc).isoformat(),

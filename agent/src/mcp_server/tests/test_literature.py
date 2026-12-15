@@ -223,6 +223,94 @@ async def test_search_requests_core_records_so_abstracts_are_populated(session_i
 
 
 @pytest.mark.asyncio
+async def test_search_accumulates_records_and_queries_across_calls(session_id, monkeypatch):
+    _assert_literature()
+    papers = {
+        "alpha topic": {
+            "title": "Alpha paper",
+            "doi": "10.1234/alpha",
+            "pmid": "111",
+        },
+        "beta topic": {
+            "title": "Beta paper",
+            "doi": "10.1234/beta",
+            "pmid": "222",
+        },
+    }
+
+    def handler(request):
+        query = request.url.params["query"]
+        results = [papers["alpha topic"]] if query == "alpha topic" else [
+            papers["alpha topic"], papers["beta topic"],
+        ]
+        return httpx.Response(200, json={"resultList": {"result": results}})
+
+    _mock_client(monkeypatch, handler)
+    first = await literature.search_literature(
+        queries=["alpha topic"], session_id=session_id
+    )
+    second = await literature.search_literature(
+        queries=["beta topic"], session_id=session_id
+    )
+
+    assert first["status"] == "success"
+    assert second["status"] == "success"
+    artifact = await workdir(session_id) / "literature" / "literature_search.json"
+    persisted = json.loads(artifact.read_text())
+    assert [record["title"] for record in persisted["records"]] == [
+        "Alpha paper",
+        "Beta paper",
+    ]
+    assert persisted["queries"] == ["alpha topic", "beta topic"]
+    assert persisted["evidence_scope"] == "External evidence only; not dataset validation."
+    assert persisted["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_synthesis_accepts_source_from_an_earlier_search(session_id, monkeypatch):
+    _assert_literature()
+    papers = {
+        "alpha topic": {
+            "title": "Alpha paper",
+            "doi": "10.1234/alpha",
+            "pmid": "111",
+        },
+        "beta topic": {
+            "title": "Beta paper",
+            "doi": "10.1234/beta",
+            "pmid": "222",
+        },
+    }
+
+    def handler(request):
+        query = request.url.params["query"]
+        return httpx.Response(
+            200, json={"resultList": {"result": [papers[query]]}}
+        )
+
+    _mock_client(monkeypatch, handler)
+    first = await literature.search_literature(
+        queries=["alpha topic"], session_id=session_id
+    )
+    await literature.search_literature(
+        queries=["beta topic"], session_id=session_id
+    )
+    first_source = first["content"]["records"][0]["source_url"]
+
+    result = await literature.write_literature_synthesis(
+        queries=["alpha topic", "beta topic"],
+        sources=[first_source],
+        dataset_findings=["A finding."],
+        analysis_proposals=[],
+        limitations=[],
+        session_id=session_id,
+    )
+
+    assert result["status"] == "success", result
+    assert result["content"]["source_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_search_keeps_successes_when_another_query_times_out(session_id, monkeypatch):
     _assert_literature()
 
