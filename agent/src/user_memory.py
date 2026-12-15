@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.middleware.memory import MemoryMiddleware
+from langchain.tools import ToolRuntime, tool
 
 from src.mcp_server import identity
 
@@ -49,6 +51,51 @@ def memory_path(user_id: str | None = None) -> Path:
     """Path to the user's MEMORY.md, beside their session directories."""
     uid = identity.validate_user_id(user_id) if user_id is not None else identity.current_user()
     return identity.user_root(uid) / ".smart-cyto" / MEMORY_FILENAME
+
+
+_MEMORY_BACKEND = FilesystemBackend(root_dir="/")
+
+
+def _runtime_user(runtime: ToolRuntime) -> str:
+    """The caller's validated user id from the run config (default local)."""
+    config = getattr(runtime, "config", None) or {}
+    configurable = config.get("configurable") or {}
+    uid = configurable.get("user_id")
+    try:
+        return identity.validate_user_id(uid) if uid else "local"
+    except ValueError:
+        return "local"
+
+
+@tool
+def read_memory(runtime: ToolRuntime) -> str:
+    """Read this user's persistent memory file (MEMORY.md)."""
+    path = memory_path(_runtime_user(runtime))
+    result = _MEMORY_BACKEND.read(str(path))
+    if result.error or not result.file_data:
+        return "No memory yet: nothing has been recorded for this user."
+    return result.file_data.get("content") or "(memory file is empty)"
+
+
+@tool
+def edit_memory(old_string: str, new_string: str, runtime: ToolRuntime) -> str:
+    """Replace a unique string in this user's MEMORY.md (one durable entry per line, '- ' prefix)."""
+    path = memory_path(_runtime_user(runtime))
+    result = _MEMORY_BACKEND.edit(str(path), old_string, new_string)
+    if result.error:
+        return f"edit_memory failed: {result.error} (the old string was not found)"
+    return f"{result.occurrences} replacement(s) written to {path.name}"
+
+
+@tool
+def write_memory(content: str, runtime: ToolRuntime) -> str:
+    """Rewrite this user's MEMORY.md with the full content (keep existing entries unless correcting one)."""
+    path = memory_path(_runtime_user(runtime))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = _MEMORY_BACKEND.write(str(path), content)
+    if result.error:
+        return f"write_memory failed: {result.error}"
+    return f"success: wrote {len(content)} characters to {path.name}"
 
 
 class UserMemoryMiddleware(MemoryMiddleware):

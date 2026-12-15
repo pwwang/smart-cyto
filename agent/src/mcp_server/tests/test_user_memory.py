@@ -56,3 +56,54 @@ def test_the_loaded_text_reaches_the_system_prompt(root):
     text = mw._format_agent_memory(contents)
     assert "the 350921 study is the reference run" in text
     assert "<agent_memory>" in text
+
+
+def _runtime(uid="alice"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(config={"configurable": {"user_id": uid}})
+
+
+def test_read_memory_tool_reads_the_callers_file(root):
+    p = user_memory.memory_path("alice")
+    p.parent.mkdir(parents=True)
+    p.write_text("- alice prefers Wilcoxon\n")
+
+    assert "alice prefers Wilcoxon" in user_memory.read_memory.func(_runtime("alice"))
+    assert "No memory" in user_memory.read_memory.func(_runtime("bob"))
+
+
+def test_edit_memory_tool_changes_only_the_callers_file(root):
+    p = user_memory.memory_path("alice")
+    p.parent.mkdir(parents=True)
+    p.write_text("# Memory\n\n- old\n")
+    bob = user_memory.memory_path("bob")
+    bob.parent.mkdir(parents=True)
+    bob.write_text("- bob entry\n")
+
+    out = user_memory.edit_memory.func("- old", "- new", _runtime("alice"))
+
+    assert "1 replacement" in out
+    assert "- new" in p.read_text() and "- old" not in p.read_text()
+    assert bob.read_text() == "- bob entry\n"
+
+
+def test_edit_memory_reports_a_missing_old_string(root):
+    p = user_memory.memory_path("alice")
+    p.parent.mkdir(parents=True)
+    p.write_text("- one\n")
+    out = user_memory.edit_memory.func("- nope", "- x", _runtime("alice"))
+    assert "not found" in out.lower()
+    assert p.read_text() == "- one\n"
+
+
+def test_write_memory_replaces_the_file(root):
+    out = user_memory.write_memory.func("# Memory\n\n- only\n", _runtime("alice"))
+    assert "success" in out.lower() or "written" in out.lower()
+    assert user_memory.memory_path("alice").read_text() == "# Memory\n\n- only\n"
+
+
+def test_the_tools_expose_no_runtime_argument():
+    for name in ("read_memory", "edit_memory", "write_memory"):
+        tool = getattr(user_memory, name)
+        assert "runtime" not in tool.args
