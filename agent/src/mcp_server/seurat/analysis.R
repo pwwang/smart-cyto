@@ -247,7 +247,16 @@ smartcyto_de <- function(object, qs2_file, out_csv, selection = NULL, ...) {
 smartcyto_enrichment <- function(object, qs2_file, out_csv, ...) {
   args <- smartcyto_analysis_args(...)
   if (is.null(args[["userlist"]]) || length(args[["userlist"]]) == 0L) {
-    stop("`userlist` (the gene list to test) is required.")
+    return(list(
+      n_results = 0L,
+      databases = list(),
+      top = list(),
+      output_path = "",
+      message = paste(
+        "The gene list is empty (no genes matched the userlist selection)."
+      ),
+      commands = smartcyto_commands()
+    ))
   }
   if (is.null(args[["dbs"]]) || length(args[["dbs"]]) == 0L) {
     stop(
