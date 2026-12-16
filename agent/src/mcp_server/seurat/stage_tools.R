@@ -46,6 +46,13 @@ smartcyto_run_contam <- function(
   scCDCArgs = list(),
   keep_contam_assay = FALSE
 ) {
+  # decontX's default (no batch) fails on a merged multi-sample matrix; use
+  # the Sample column as the default batch when it holds several samples.
+  if (tolower(method) == "decontx" && is.null(decontXArgs$batch) &&
+      "Sample" %in% colnames(object@meta.data) &&
+      length(unique(object@meta.data[["Sample"]])) > 1L) {
+    decontXArgs$batch <- object@meta.data[["Sample"]]
+  }
   object <- biopipen.utils::RunContamCorrection(
     object,
     method = method,
