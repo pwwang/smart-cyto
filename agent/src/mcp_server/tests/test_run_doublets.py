@@ -54,6 +54,7 @@ assignInNamespace(
   "RunSeuratDoubletDetection",
   function(object, tool = "DoubletFinder", DoubletFinderArgs = list(),
            scDblFinderArgs = list(), filter = TRUE, ...) {
+    assign(".last_scdbl_args", scDblFinderArgs, envir = .GlobalEnv)
     flags <- rep("singlet", ncol(object))
     flags[1:3] <- "doublet"
     object$DoubletFinder_DropletType <- factor(
@@ -130,3 +131,43 @@ jsonlite::write_json(
     assert "scDblFinder" in message
     assert out["with_pca"]["tool"] == "DoubletFinder"
     assert out["with_pca"]["n_cells_before"] == 8
+
+
+def test_scdblfinder_samples_and_clusters_resolve_metadata_columns():
+    out = _run_r("""
+obj$Sample <- rep(c("A", "B"), each = 4)
+obj$Cluster <- rep(c("c1", "c2"), times = 4)
+
+smartcyto_run_doublets(
+  obj, "/tmp/does-not-exist.qs2", tool = "scDblFinder",
+  scDblFinderArgs = list(samples = "Sample", clusters = "Cluster")
+)
+col_samples <- as.character(.last_scdbl_args$samples)
+col_clusters <- as.character(.last_scdbl_args$clusters)
+
+labels <- c("a", "a", "b", "b", "a", "a", "b", "b")
+smartcyto_run_doublets(
+  obj, "/tmp/does-not-exist.qs2", tool = "scDblFinder",
+  scDblFinderArgs = list(samples = labels)
+)
+vec_samples <- as.character(.last_scdbl_args$samples)
+
+smartcyto_run_doublets(
+  obj, "/tmp/does-not-exist.qs2", tool = "scDblFinder",
+  scDblFinderArgs = list(samples = "not_a_column")
+)
+unknown_samples <- as.character(.last_scdbl_args$samples)
+
+jsonlite::write_json(
+  list(
+    col_samples = col_samples, col_clusters = col_clusters,
+    vec_samples = vec_samples, unknown_samples = unknown_samples
+  ),
+  stdout(), auto_unbox = TRUE
+)
+""")
+
+    assert out["col_samples"] == ["A"] * 4 + ["B"] * 4
+    assert out["col_clusters"] == ["c1", "c2"] * 4
+    assert out["vec_samples"] == ["a", "a", "b", "b", "a", "a", "b", "b"]
+    assert out["unknown_samples"] == "not_a_column"

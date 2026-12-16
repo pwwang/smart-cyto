@@ -88,6 +88,16 @@ smartcyto_run_doublets <- function(
       "have yet. Run the PCA step first, or call with tool = 'scDblFinder'."
     )
   }
+  # scDblFinder accepts a metadata column name only on a SingleCellExperiment;
+  # RunSeuratScDblFinder passes it a counts matrix, so resolve column names to
+  # their label vectors here.
+  for (key in c("samples", "clusters")) {
+    value <- scDblFinderArgs[[key]]
+    if (is.character(value) && length(value) == 1L &&
+        value %in% colnames(object@meta.data)) {
+      scDblFinderArgs[[key]] <- object@meta.data[[value]]
+    }
+  }
   n_before <- ncol(object)
   object <- biopipen.utils::RunSeuratDoubletDetection(
     object,
