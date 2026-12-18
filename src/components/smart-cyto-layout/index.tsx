@@ -9,6 +9,12 @@ import {
 } from "react";
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import { clampWidth } from "./geometry";
+import {
+  ARTIFACT_PANEL_COLLAPSED_KEY,
+  readPreference,
+  subscribePreferenceChange,
+  writePreference,
+} from "@/lib/preferences";
 
 interface SmartCytoLayoutProps {
   chatContent: ReactNode;
@@ -24,7 +30,7 @@ interface SmartCytoLayoutProps {
 }
 
 // Persisted so the panel stays where the user left it across reloads.
-const COLLAPSED_KEY = "smart-cyto:artifact-panel-collapsed";
+const COLLAPSED_KEY = ARTIFACT_PANEL_COLLAPSED_KEY;
 const LEFT_WIDTH_KEY = "smart-cyto:sidebar-width-left";
 const RIGHT_WIDTH_KEY = "smart-cyto:sidebar-width-right";
 
@@ -59,23 +65,23 @@ export function SmartCytoLayout({
   // Read after mount, not in the initializer: localStorage is absent during
   // SSR, and a differing initial value would be a hydration mismatch.
   useEffect(() => {
-    try {
-      if (localStorage.getItem(COLLAPSED_KEY) === "1") setCollapsed(true);
-    } catch {
-      // localStorage unavailable — start expanded
-    }
+    if (readPreference(COLLAPSED_KEY) === "1") setCollapsed(true);
+    // localStorage unavailable — start expanded
     setLeftWidth(storedWidth(LEFT_WIDTH_KEY, LEFT_WIDTH));
     setRightWidth(storedWidth(RIGHT_WIDTH_KEY, RIGHT_WIDTH));
+  }, []);
+
+  // The settings dialog writes the same key; follow it while mounted.
+  useEffect(() => {
+    return subscribePreferenceChange(COLLAPSED_KEY, () => {
+      setCollapsed(readPreference(COLLAPSED_KEY) === "1");
+    });
   }, []);
 
   function toggleCollapsed() {
     const next = !collapsed;
     setCollapsed(next);
-    try {
-      localStorage.setItem(COLLAPSED_KEY, next ? "1" : "0");
-    } catch {
-      // localStorage unavailable — the choice just won't survive reloads
-    }
+    writePreference(COLLAPSED_KEY, next ? "1" : "0");
   }
 
   // --- Sidebar resizing -----------------------------------------------------

@@ -2,9 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AGENT_MODES, DEFAULT_MODE, nextModeFromMessage, type AgentMode } from "@/lib/agent-mode";
+import {
+  MODE_STORAGE_KEY,
+  readPreference,
+  subscribePreferenceChange,
+  writePreference,
+} from "@/lib/preferences";
 
 /** Same naming convention as smart-cyto:current-session. */
-export const MODE_STORAGE_KEY = "smart-cyto:agent-mode";
+export { MODE_STORAGE_KEY };
 
 interface AgentLike {
   state?: Record<string, unknown>;
@@ -12,11 +18,9 @@ interface AgentLike {
 }
 
 function readStoredMode(): AgentMode {
-  try {
-    const stored = localStorage.getItem(MODE_STORAGE_KEY);
-    if (stored && (AGENT_MODES as readonly string[]).includes(stored)) return stored as AgentMode;
-  } catch {
-    // localStorage unavailable — fall through to the default
+  const stored = readPreference(MODE_STORAGE_KEY);
+  if (stored && (AGENT_MODES as readonly string[]).includes(stored)) {
+    return stored as AgentMode;
   }
   return DEFAULT_MODE;
 }
@@ -44,14 +48,20 @@ export function useAgentMode(agent: AgentLike | null | undefined) {
     push(stored);
   }, [push]);
 
+  // Another writer (the settings dialog) changed the stored mode: follow it so
+  // the composer's selector and this hook's mirror stay one value.
+  useEffect(() => {
+    return subscribePreferenceChange(MODE_STORAGE_KEY, () => {
+      const stored = readStoredMode();
+      setModeState(stored);
+      push(stored);
+    });
+  }, [push]);
+
   const setMode = useCallback(
     (next: AgentMode) => {
       setModeState(next);
-      try {
-        localStorage.setItem(MODE_STORAGE_KEY, next);
-      } catch {
-        // the choice just won't survive reloads
-      }
+      writePreference(MODE_STORAGE_KEY, next);
       push(next);
     },
     [push],

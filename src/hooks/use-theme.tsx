@@ -1,8 +1,9 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { THEME_STORAGE_KEY, readPreference, writePreference } from "@/lib/preferences";
 
-type Theme = "dark" | "light" | "system";
+export type Theme = "dark" | "light" | "system";
 
 const ThemeContext = createContext<{
   theme: Theme;
@@ -13,7 +14,16 @@ const ThemeContext = createContext<{
 });
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setTheme] = useState<Theme>("system");
+  const [theme, setThemeState] = useState<Theme>("system");
+
+  // Read after mount: localStorage is absent during SSR, and an effect avoids
+  // a hydration mismatch (same reason the class application lives in one).
+  useEffect(() => {
+    const stored = readPreference(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark" || stored === "system") {
+      setThemeState(stored);
+    }
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -32,6 +42,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
     root.classList.add(theme);
   }, [theme]);
+
+  const setTheme = useCallback((t: Theme) => {
+    setThemeState(t);
+    writePreference(THEME_STORAGE_KEY, t);
+  }, []);
 
   return (
     <ThemeContext.Provider value={{ theme, setTheme }}>

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import { SmartCytoLayout } from "./index";
+import { writePreference } from "@/lib/preferences";
 
 beforeEach(() => localStorage.clear());
 afterEach(cleanup);
@@ -82,6 +83,15 @@ describe("SmartCytoLayout resize handles", () => {
     expect(
       screen.queryByRole("separator", { name: "Resize artifacts sidebar" })
     ).toBeNull();
+    expect(screen.getByRole("button", { name: "Show artifacts" })).toBeTruthy();
+  });
+
+  it("follows a collapse written by the settings dialog while mounted", () => {
+    renderLayout();
+    expect(screen.getByRole("button", { name: "Hide artifacts" })).toBeTruthy();
+
+    act(() => writePreference("smart-cyto:artifact-panel-collapsed", "1"));
+
     expect(screen.getByRole("button", { name: "Show artifacts" })).toBeTruthy();
   });
 });

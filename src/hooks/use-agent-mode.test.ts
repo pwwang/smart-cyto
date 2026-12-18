@@ -42,6 +42,21 @@ describe("useAgentMode", () => {
     const { result } = renderHook(() => useAgentMode(agent));
     expect(result.current.mode).toBe("agent");
   });
+
+  it("follows a mode written by another writer, such as the settings dialog", () => {
+    const { agent, setState } = fakeAgent({});
+    const { result } = renderHook(() => useAgentMode(agent));
+
+    act(() => {
+      localStorage.setItem(MODE_STORAGE_KEY, "ask");
+      window.dispatchEvent(
+        new CustomEvent("smart-cyto:preference-change", { detail: MODE_STORAGE_KEY })
+      );
+    });
+
+    expect(result.current.mode).toBe("ask");
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "ask" }));
+  });
 });
 
 describe("the Plan-mode escape hatch", () => {
