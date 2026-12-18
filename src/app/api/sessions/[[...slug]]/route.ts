@@ -483,6 +483,11 @@ export async function GET(req: NextRequest) {
             offset: 0,
             sort_by: "updated_at",
             sort_order: "desc",
+            // Authenticated listings only need ids (thread_exists labels);
+            // without select the dev server returns every thread's full
+            // transcript values. Local mode also backfills from metadata and
+            // timestamps below, so it still needs the full objects.
+            ...(isAuthenticated ? { select: ["thread_id"] } : {}),
           }),
         }, authHeaders);
         if (platformRes.ok) {

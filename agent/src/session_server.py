@@ -848,6 +848,40 @@ def _remote_identity_headers(request: Request | None, user_id: str) -> dict[str,
     return headers
 
 
+_PROBE_TIMEOUT_S = 2.0
+_PROBE_CONCURRENCY = 10
+
+
+async def _probe_has_files_remote(
+    session_id: str,
+    request: Request | None = None,
+    user_id: str = users.LOCAL_USER_ID,
+) -> tuple[bool, bool]:
+    """Return ``(has_files, unreachable)`` for one remote listing probe.
+
+    ``unreachable`` is True when the request failed before any HTTP response
+    (connection error, timeout) — the signal that the hub is down. A non-200
+    answer is just "no files", not an unreachable hub.
+    """
+    try:
+        headers = _remote_identity_headers(request, user_id)
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S) as client:
+            # wait_for bounds the probe even when a transport ignores the
+            # client timeout (e.g. a stalled stub).
+            res = await asyncio.wait_for(
+                client.get(f"{REMOTE}/artifacts/{session_id}", headers=headers),
+                timeout=_PROBE_TIMEOUT_S,
+            )
+    except Exception:
+        return False, True
+    if res.status_code != 200:
+        return False, False
+    try:
+        return bool(res.json()), False
+    except Exception:
+        return False, False
+
+
 async def _session_has_files_remote(
     session_id: str,
     request: Request | None = None,
@@ -858,13 +892,10 @@ async def _session_has_files_remote(
     Remote listings are always 200 (an unknown session is an empty list), so
     something listed is the answer; a failed request is said to have none.
     """
-    try:
-        headers = _remote_identity_headers(request, user_id)
-        async with httpx.AsyncClient(timeout=10) as client:
-            res = await client.get(f"{REMOTE}/artifacts/{session_id}", headers=headers)
-        return bool(res.json()) if res.status_code == 200 else False
-    except Exception:
-        return False
+    has_files, _unreachable = await _probe_has_files_remote(
+        session_id, request, user_id
+    )
+    return has_files
 
 
 @app.get("/sessions")
@@ -893,11 +924,49 @@ async def handle_list_sessions(request: Request):
         return list_sessions(**kwargs)
 
     rows = await asyncio.to_thread(_list)
-    for row in rows:
-        row["has_files"] = await (
-            _session_has_files_remote(row["thread_id"], request, user_id) if REMOTE
-            else asyncio.to_thread(_session_has_files, row["thread_id"])
+    if not rows:
+        return JSONResponse(rows)
+    sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+
+    if REMOTE:
+        # Probe the first row alone: if that fails at the transport level the
+        # hub is unreachable, and the rest get False without spawning a
+        # timeout's worth of requests. The state is per-request, so the next
+        # /sessions call probes again once the hub is back.
+        first = rows[0]
+        has_files, unreachable = await _probe_has_files_remote(
+            first["thread_id"], request, user_id
         )
+        first["has_files"] = has_files
+        if unreachable:
+            for row in rows[1:]:
+                row["has_files"] = False
+            return JSONResponse(rows)
+
+        stop = False
+
+        async def probe(row: dict) -> None:
+            nonlocal stop
+            async with sem:
+                if stop:
+                    row["has_files"] = False
+                    return
+                has_files, unreachable = await _probe_has_files_remote(
+                    row["thread_id"], request, user_id
+                )
+                row["has_files"] = has_files
+                if unreachable:
+                    stop = True
+
+        await asyncio.gather(*(probe(row) for row in rows[1:]))
+    else:
+        async def probe_local(row: dict) -> None:
+            async with sem:
+                row["has_files"] = await asyncio.to_thread(
+                    _session_has_files, row["thread_id"]
+                )
+
+        await asyncio.gather(*(probe_local(row) for row in rows))
     return JSONResponse(rows)
 
 

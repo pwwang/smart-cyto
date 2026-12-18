@@ -71,6 +71,79 @@ describe("GET /api/sessions", () => {
 
     expect(agentUrl("/sessions")?.searchParams.has("archived")).toBe(false);
   });
+
+  it("asks the platform for thread ids only when authenticated", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/sessions") {
+        return jsonResponse([{ thread_id: "t1", updated_at: "2026-07-02T00:00:00Z" }]);
+      }
+      if (u.pathname === "/threads/search") {
+        return jsonResponse([{ thread_id: "t1" }]);
+      }
+      return jsonResponse({});
+    });
+
+    const res = await GET(
+      new NextRequest("http://localhost:3000/api/sessions?limit=10", {
+        headers: { authorization: "Bearer token" },
+      })
+    );
+
+    expect(res.status).toBe(200);
+    const search = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        new URL(String(url)).pathname === "/threads/search" &&
+        init?.method === "POST"
+    );
+    const body = JSON.parse(search![1].body);
+    expect(body.select).toEqual(["thread_id"]);
+  });
+
+  it("omits select when unauthenticated and still backfills platform threads", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/sessions") {
+        return jsonResponse([]);
+      }
+      if (u.pathname === "/threads/search") {
+        return jsonResponse([
+          {
+            thread_id: "t-platform",
+            metadata: { name: "Platform only", graph_id: "main_agent" },
+            created_at: "2026-07-01T00:00:00Z",
+            updated_at: "2026-07-02T00:00:00Z",
+          },
+        ]);
+      }
+      return jsonResponse({});
+    });
+
+    const res = await GET(
+      new NextRequest("http://localhost:3000/api/sessions?limit=10")
+    );
+
+    expect(res.status).toBe(200);
+    const search = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        new URL(String(url)).pathname === "/threads/search" &&
+        init?.method === "POST"
+    );
+    const body = JSON.parse(search![1].body);
+    expect(body).not.toHaveProperty("select");
+
+    const rows = await res.json();
+    expect(rows).toEqual([
+      {
+        thread_id: "t-platform",
+        name: "Platform only",
+        created_at: "2026-07-01T00:00:00Z",
+        updated_at: "2026-07-02T00:00:00Z",
+        archived: false,
+        thread_exists: true,
+      },
+    ]);
+  });
 });
 
 describe("PATCH /api/sessions/{id}", () => {
