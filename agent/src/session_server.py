@@ -125,6 +125,21 @@ _warned_threads: set[str] = set()
 # (thread, message count) pairs whose todo stall was logged — see `_stall_logged`.
 _todo_logged: set[tuple[str, int]] = set()
 
+# Per-thread reconcile cache: thread_id -> (marker, open task snapshot).
+# `marker` is `(state_updated_at, updated_at)` from the search row; the snapshot
+# maps each open task id to `(subagent thread_id, run_id)`. An unchanged thread
+# skips the full state read unless one of its open tasks has finished.
+_reconciled: dict[str, tuple[tuple, dict[str, tuple]]] = {}
+
+
+async def _all_open(client, snapshot: dict[str, tuple]) -> bool:
+    """Whether every remembered open task's run is still in `OPEN_STATUSES`."""
+    for thread_id, run_id in snapshot.values():
+        run = await client.runs.get(thread_id=thread_id, run_id=run_id)
+        if run["status"] not in OPEN_STATUSES:
+            return False
+    return True
+
 
 def should_resume_parent(
     task_before: dict,
@@ -439,20 +454,34 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
     """
     closed = 0
     offset = 0
+    seen: set[str] = set()
     while True:
         threads = await client.threads.search(
-            limit=100, offset=offset, sort_by="updated_at", sort_order="desc"
+            limit=100, offset=offset, sort_by="updated_at", sort_order="desc",
+            select=["thread_id", "status", "metadata", "updated_at",
+                    "state_updated_at"],
         )
         for thread in threads:
             thread_id = thread["thread_id"]
+            seen.add(thread_id)
             if thread.get("status") == "busy":
+                _reconciled.pop(thread_id, None)
                 continue
             # A suggestion thread carries a forwarded copy of the parent's
             # `async_tasks`, not tasks of its own, and its graph has no node
             # that writes the channel. There is nothing to reconcile there.
             if (thread.get("metadata") or {}).get("graph_id") == "suggest_agent":
+                _reconciled.pop(thread_id, None)
                 continue
+            marker = (thread.get("state_updated_at"), thread.get("updated_at"))
             try:
+                cached = _reconciled.get(thread_id)
+                if cached is not None and cached[0] == marker:
+                    snapshot = cached[1]
+                    # No open tasks, or every one is still running: the thread's
+                    # state is unchanged, so there is nothing this pass to do.
+                    if not snapshot or await _all_open(client, snapshot):
+                        continue
                 state, values = await _read_state(client, thread_id)
                 # The assistant that ran the parent last, as its checkpoint names
                 # it — the thread itself need not carry one. That write carries the
@@ -465,18 +494,15 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                 # task as "already closed" when deciding to resume.
                 raw = {tid: dict(task) for tid, task in
                        (values.get("async_tasks") or {}).items()}
-                updates = {
-                    task_id: updated_task(
-                        task,
-                        (await client.runs.get(thread_id=task["thread_id"],
-                                               run_id=task["run_id"]))["status"],
-                    )
-                    for task_id, task in raw.items()
-                    if task.get("status") in OPEN_STATUSES
-                    and (await client.runs.get(thread_id=task["thread_id"],
-                                               run_id=task["run_id"]))["status"]
-                    not in OPEN_STATUSES
-                }
+                updates = {}
+                for task_id, task in raw.items():
+                    if task.get("status") not in OPEN_STATUSES:
+                        continue
+                    status = (await client.runs.get(
+                        thread_id=task["thread_id"], run_id=task["run_id"]
+                    ))["status"]
+                    if status not in OPEN_STATUSES:
+                        updates[task_id] = updated_task(task, status)
                 marked = {tid: _marked(t, _CLOSED) for tid, t in updates.items()}
                 if marked:
                     # The one write: the closes, and their mark. It goes first.
@@ -562,7 +588,15 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                             "async reconcile: %s has unfinished todos but was "
                             "not resumed — %s", thread_id, reason
                         )
+                _reconciled[thread_id] = (
+                    marker,
+                    {tid: (t.get("thread_id"), t.get("run_id"))
+                     for tid, t in after.items()
+                     if t.get("status") in OPEN_STATUSES},
+                )
             except Exception as e:
+                # A failed visit must not leave a half result cached.
+                _reconciled.pop(thread_id, None)
                 if thread_id not in _warned_threads:
                     _warned_threads.add(thread_id)
                     logger.warning(
@@ -570,8 +604,12 @@ async def _reconcile_once(client, db_path: str = _db_path()) -> int:
                         thread_id, str(e).splitlines()[0][:300],
                     )
         if len(threads) < 100:
-            return closed
+            break
         offset += len(threads)
+    for thread_id in list(_reconciled):
+        if thread_id not in seen:
+            del _reconciled[thread_id]
+    return closed
 
 
 async def _shows(client, thread_id: str, tasks: dict) -> bool:

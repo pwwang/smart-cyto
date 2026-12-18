@@ -70,6 +70,7 @@ class FakeClient:
         fail_threads: set[str] | None = None,
         fail_create: bool = False,
         thread_metadata: dict[str, dict] | None = None,
+        timestamps: dict[str, tuple[str, str]] | None = None,
     ):
         self.thread_status = threads
         self.thread_metadata = thread_metadata or {}
@@ -79,8 +80,14 @@ class FakeClient:
         self.run_status = runs
         self.fail_threads = fail_threads or set()
         self.fail_create = fail_create
+        # thread_id -> (state_updated_at, updated_at); None means a fresh now()
+        # per search, as the real API returns after a state change.
+        self.timestamps = timestamps
         self.created: list[dict] = []
         self.updates: list[tuple[str, dict, str | None]] = []
+        self.search_selects: list = []
+        self.get_state_calls: list[str] = []
+        self.run_get_calls: list[tuple[str, str]] = []
         self.threads = self._Threads(self)
         self.runs = self._Runs(self)
 
@@ -88,19 +95,28 @@ class FakeClient:
         def __init__(self, outer):
             self.outer = outer
 
-        async def search(self, limit, offset, sort_by, sort_order):
+        async def search(self, limit, offset, sort_by, sort_order, select=None):
+            self.outer.search_selects.append(select)
             ids = list(self.outer.thread_status)
             from datetime import datetime, timezone
             now = datetime.now(timezone.utc).isoformat()
-            return [
-                {"thread_id": t, "status": self.outer.thread_status[t],
-                 # The real API always carries this; the todos trigger keys on it.
-                 "updated_at": now,
-                 "metadata": self.outer.thread_metadata.get(t, {})}
-                for t in ids[offset:offset + limit]
-            ]
+            out = []
+            for t in ids[offset:offset + limit]:
+                if self.outer.timestamps is not None:
+                    state_updated_at, updated_at = self.outer.timestamps[t]
+                else:
+                    state_updated_at = updated_at = now
+                out.append({
+                    "thread_id": t, "status": self.outer.thread_status[t],
+                    # The real API always carries this; the todos trigger keys on it.
+                    "updated_at": updated_at,
+                    "state_updated_at": state_updated_at,
+                    "metadata": self.outer.thread_metadata.get(t, {}),
+                })
+            return out
 
         async def get_state(self, thread_id):
+            self.outer.get_state_calls.append(thread_id)
             # A checkpoint the parent's own run wrote: it still carries the
             # assistant id, though the graph's state does not.
             return {
@@ -123,6 +139,7 @@ class FakeClient:
             self.outer = outer
 
         async def get(self, thread_id, run_id):
+            self.outer.run_get_calls.append((thread_id, run_id))
             return {"status": self.outer.run_status[(thread_id, run_id)]}
 
         async def create(self, thread_id, assistant_id, input):
@@ -167,6 +184,112 @@ def _client(**kwargs) -> FakeClient:
 async def _pass(client, tmp_path) -> int:
     # A per-test sidecar db (the progress guard's table is created on write).
     return await session_server._reconcile_once(client, tmp_path / "checkpoints.db")
+
+
+@pytest.fixture(autouse=True)
+def _clear_reconcile_cache():
+    session_server._reconciled.clear()
+    yield
+    session_server._reconciled.clear()
+
+
+@pytest.mark.asyncio
+async def test_search_selects_only_the_fields_the_pass_reads(tmp_path):
+    client = _client()
+    await _pass(client, tmp_path)
+
+    (select,) = client.search_selects
+    assert {"thread_id", "status", "metadata", "updated_at"} <= set(select)
+    assert "values" not in select
+
+
+@pytest.mark.asyncio
+async def test_unchanged_threads_are_not_re_read(tmp_path):
+    client = _client(
+        threads={"p": "idle", "q": "idle"},
+        states={"p": {}, "q": {}},
+        runs={},
+        timestamps={"p": ("s1", "u1"), "q": ("s2", "u2")},
+    )
+
+    await _pass(client, tmp_path)
+    assert sorted(client.get_state_calls) == ["p", "q"]
+
+    client.get_state_calls.clear()
+    await _pass(client, tmp_path)
+    assert client.get_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_changed_timestamp_is_read_again(tmp_path):
+    stamps = {"p": ("s1", "u1"), "q": ("s1", "u1")}
+    client = _client(
+        threads={"p": "idle", "q": "idle"},
+        states={"p": {}, "q": {}},
+        runs={},
+        timestamps=stamps,
+    )
+    await _pass(client, tmp_path)
+    client.get_state_calls.clear()
+
+    stamps["p"] = ("s2", "u1")  # state_updated_at changed
+    stamps["q"] = ("s1", "u2")  # updated_at changed
+    await _pass(client, tmp_path)
+
+    assert sorted(client.get_state_calls) == ["p", "q"]
+
+
+@pytest.mark.asyncio
+async def test_finished_open_task_triggers_full_read_and_resume(tmp_path):
+    client = _client(
+        threads={"p": "idle"},
+        states={"p": {"t": {"task_id": "t", "thread_id": "sub",
+                            "run_id": "run", "status": "pending"}}},
+        runs={("sub", "run"): "running"},
+        timestamps={"p": ("s1", "u1")},
+    )
+    await _pass(client, tmp_path)  # caches the open task, writes nothing
+    assert client.updates == []
+    assert client.created == []
+
+    client.get_state_calls.clear()
+    client.run_status[("sub", "run")] = "success"
+    closed = await _pass(client, tmp_path)
+
+    assert closed == 1
+    assert client.get_state_calls  # full state re-read
+    assert client.get_state_calls[0] == "p"
+    (run,) = client.created
+    assert run["thread_id"] == "p"
+    assert "Subagent task t finished with status 'success'" in (
+        run["input"]["messages"][0]["content"]
+    )
+    assert client.states["p"]["t"]["status"] == "success"
+    assert client.states["p"]["t"]["reconcile"]["events"] == {"run": "resumed"}
+
+
+@pytest.mark.asyncio
+async def test_running_open_task_is_not_re_read_or_written(tmp_path):
+    client = _client(
+        threads={"p": "idle"},
+        states={"p": {"t": {"task_id": "t", "thread_id": "sub",
+                            "run_id": "run", "status": "pending"}}},
+        runs={("sub", "run"): "running"},
+        timestamps={"p": ("s1", "u1")},
+    )
+    await _pass(client, tmp_path)
+    # One poll per open task, not two.
+    assert client.run_get_calls == [("sub", "run")]
+
+    client.get_state_calls.clear()
+    client.run_get_calls.clear()
+    client.updates.clear()
+    await _pass(client, tmp_path)
+
+    assert client.get_state_calls == []
+    assert client.updates == []
+    assert client.created == []
+    assert client.run_get_calls == [("sub", "run")]
 
 
 @pytest.mark.asyncio
@@ -369,12 +492,13 @@ class _CheckpointerClient:
         def __init__(self, outer):
             self.outer = outer
 
-        async def search(self, limit, offset, sort_by, sort_order):
+        async def search(self, limit, offset, sort_by, sort_order, select=None):
             from datetime import datetime, timezone
             threads = [{
                 "thread_id": self.outer.thread_id,
                 "status": "idle",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
+                "state_updated_at": datetime.now(timezone.utc).isoformat(),
                 "metadata": {},
             }]
             return threads[offset:offset + limit]
