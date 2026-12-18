@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 LOCAL_USER_ID = "local"
@@ -17,6 +17,7 @@ SESSION_COOKIE = "sc_session"
 _PBKDF2_ITERATIONS = 200_000
 _MIN_PASSWORD_LEN = 8
 _VALID_AUTH_MODES = ("off", "optional", "required")
+LAST_USED_REFRESH_SECONDS = 60
 
 _lock = threading.RLock()
 _conn_local = threading.local()
@@ -244,11 +245,17 @@ def resolve_token(token: str) -> dict | None:
         ).fetchone()
         if row is None or row[4]:
             return None
-        with conn:
-            conn.execute(
-                "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
-                (_utcnow(), token_hash),
-            )
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=LAST_USED_REFRESH_SECONDS)).isoformat()
+        cur = conn.execute(
+            "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ? "
+            "AND (last_used_at IS NULL OR last_used_at < ?)",
+            (now.isoformat(), token_hash, cutoff),
+        )
+        if cur.rowcount:
+            conn.commit()
+        else:
+            conn.rollback()
     return _row_to_user(row)
 
 

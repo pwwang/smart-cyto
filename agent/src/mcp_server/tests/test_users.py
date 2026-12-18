@@ -99,6 +99,71 @@ def test_token_issue_resolve_revoke_and_disabled(isolated_users_db):
     assert users.revoke_token(token) is False
 
 
+def test_resolve_token_sets_null_last_used_at(isolated_users_db):
+    alice = users.create_user("alice", "s3cr3tpass")
+    token = users.issue_token(alice["id"], label="cli")
+
+    with sqlite3.connect(isolated_users_db) as conn:
+        before = conn.execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id = ?",
+            (alice["id"],),
+        ).fetchone()[0]
+    assert before is None
+
+    assert users.resolve_token(token)["id"] == alice["id"]
+
+    with sqlite3.connect(isolated_users_db) as conn:
+        after = conn.execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id = ?",
+            (alice["id"],),
+        ).fetchone()[0]
+    assert after is not None
+
+
+def test_resolve_token_throttles_last_used_at_write(isolated_users_db):
+    alice = users.create_user("alice", "s3cr3tpass")
+    token = users.issue_token(alice["id"], label="cli")
+    users.resolve_token(token)
+
+    with sqlite3.connect(isolated_users_db) as conn:
+        first = conn.execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id = ?",
+            (alice["id"],),
+        ).fetchone()[0]
+
+    # A second call inside the window leaves the timestamp untouched and
+    # performs no write on the shared connection.
+    conn = users._get_conn()
+    changes_before = conn.total_changes
+    assert users.resolve_token(token) is not None
+    assert conn.total_changes == changes_before
+    assert conn.in_transaction is False
+    with sqlite3.connect(isolated_users_db) as fresh:
+        second = fresh.execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id = ?",
+            (alice["id"],),
+        ).fetchone()[0]
+    assert second == first
+
+    # Backdate past the window: the next resolve refreshes it again.
+    stale = "2020-01-01T00:00:00+00:00"
+    with sqlite3.connect(isolated_users_db) as fresh:
+        fresh.execute(
+            "UPDATE api_tokens SET last_used_at = ? WHERE user_id = ?",
+            (stale, alice["id"]),
+        )
+        fresh.commit()
+    assert users.resolve_token(token) is not None
+    assert conn.total_changes > changes_before
+    with sqlite3.connect(isolated_users_db) as fresh:
+        third = fresh.execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id = ?",
+            (alice["id"],),
+        ).fetchone()[0]
+    assert third != stale
+    assert third > stale
+
+
 def test_ensure_local_user_idempotent_and_unusable_password():
     u1 = users.ensure_local_user()
     u2 = users.ensure_local_user()
