@@ -68,6 +68,8 @@ export function SessionRow({
   const [draft, setDraft] = useState("");
   const [confirming, setConfirming] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const committedRef = useRef(false);
+  const cancelledRef = useRef(false);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -160,11 +162,18 @@ export function SessionRow({
 
   function startRename() {
     setMenuOpen(false);
+    committedRef.current = false;
+    cancelledRef.current = false;
     setDraft(session.name || "");
     setRenaming(true);
   }
 
   function commitRename() {
+    if (committedRef.current || cancelledRef.current) {
+      setRenaming(false);
+      return;
+    }
+    committedRef.current = true;
     const name = draft.trim();
     setRenaming(false);
     // Whitespace-only is not a name — the row reverts to its old title.
@@ -183,7 +192,11 @@ export function SessionRow({
       />
       <div className="min-w-0 flex-1">
         <p
-          className={
+          onDoubleClick={(event) => {
+            event.preventDefault();
+            startRename();
+          }}
+          className={`select-none ${
             isPopup
               ? "text-sm font-medium text-stone-700 dark:text-stone-300 truncate"
               : `truncate text-left ${
@@ -191,7 +204,7 @@ export function SessionRow({
                     ? "text-stone-900 dark:text-stone-100"
                     : "text-stone-600 dark:text-stone-400"
                 }`
-          }
+          }`}
         >
           {title}
         </p>
@@ -229,6 +242,7 @@ export function SessionRow({
           aria-label="Session name"
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
+          onBlur={commitRename}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
@@ -236,6 +250,7 @@ export function SessionRow({
             } else if (event.key === "Escape") {
               // Keep Escape from also closing the surrounding popup.
               event.stopPropagation();
+              cancelledRef.current = true;
               setRenaming(false);
             }
           }}

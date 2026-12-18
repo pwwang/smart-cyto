@@ -24,7 +24,6 @@ export function SessionList() {
     sessions,
     currentSessionId,
     isLoading,
-    hasMoreSessions,
     createSession,
     switchSession,
     deleteSession,
@@ -59,8 +58,7 @@ export function SessionList() {
   }, [measure, sessions]);
 
   // No pill while loading, and an empty list has nothing below the fold.
-  const showButton =
-    !isLoading && sessions.length > 0 && (clipped || hasMoreSessions);
+  const showButton = !isLoading && sessions.length > 0 && clipped;
 
   return (
     <div className="flex h-full min-h-0 flex-col">

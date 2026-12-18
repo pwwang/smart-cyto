@@ -53,6 +53,29 @@ function getList(): HTMLElement {
   return row.parentElement as HTMLElement;
 }
 
+/** Stub the list element's box so the clipping measurement sees overflow. */
+function clipList(list: HTMLElement) {
+  Object.defineProperty(list, "scrollHeight", {
+    configurable: true,
+    value: 900,
+  });
+  Object.defineProperty(list, "clientHeight", {
+    configurable: true,
+    value: 400,
+  });
+}
+
+/** Render a list whose clipping measurement reports overflow. */
+function renderClipped(overrides: Record<string, unknown> = {}) {
+  mockContext({ sessions: makeSessions(5), ...overrides });
+  const result = render(<SessionList />);
+  clipList(getList());
+  // The list re-measures whenever the sessions change, so drive both.
+  mockContext({ sessions: makeSessions(5), ...overrides });
+  result.rerender(<SessionList />);
+  return result;
+}
+
 describe("SessionList", () => {
   it("renders up to 30 sessions, not just 10", () => {
     // The hook keeps 30 rows from the 31-row preload page (the 31st row is
@@ -79,16 +102,15 @@ describe("SessionList", () => {
     expect(screen.queryByText(/more/i)).toBeNull();
   });
 
-  it("shows the More button when the server has more sessions even if nothing overflows", () => {
+  it("hides the More pill when the server has more sessions but nothing overflows", () => {
     mockContext({ sessions: makeSessions(5), hasMoreSessions: true });
     render(<SessionList />);
 
-    expect(screen.getByText(/more/i)).toBeTruthy();
+    expect(screen.queryByTestId("more-sticky")).toBeNull();
   });
 
-  it("opens the popup from the More pill when the server has more sessions", () => {
-    mockContext({ sessions: makeSessions(5), hasMoreSessions: true });
-    render(<SessionList />);
+  it("opens the popup from the More pill when the list is clipped", () => {
+    renderClipped({ hasMoreSessions: true });
 
     fireEvent.click(screen.getByText(/more/i));
 
@@ -96,22 +118,8 @@ describe("SessionList", () => {
   });
 
   it("shows the More button and opens the popup when the list is clipped", () => {
-    mockContext({ sessions: makeSessions(5) });
-    const { rerender } = render(<SessionList />);
-    expect(screen.queryByTestId("more-sticky")).toBeNull();
-
-    // The list re-measures whenever the sessions change, so drive both.
-    const list = getList();
-    Object.defineProperty(list, "scrollHeight", {
-      configurable: true,
-      value: 900,
-    });
-    Object.defineProperty(list, "clientHeight", {
-      configurable: true,
-      value: 400,
-    });
-    mockContext({ sessions: makeSessions(5) });
-    rerender(<SessionList />);
+    renderClipped();
+    expect(screen.getByTestId("more-sticky")).toBeTruthy();
 
     fireEvent.click(screen.getByText(/more/i));
 
@@ -120,8 +128,7 @@ describe("SessionList", () => {
   });
 
   it("pins the More control without making it sticky", () => {
-    mockContext({ sessions: makeSessions(5), hasMoreSessions: true });
-    render(<SessionList />);
+    renderClipped();
 
     const wrapper = screen.getByTestId("more-sticky");
     expect(wrapper.className).not.toContain("sticky");
@@ -131,8 +138,7 @@ describe("SessionList", () => {
   });
 
   it("renders the More control as a compact pill", () => {
-    mockContext({ sessions: makeSessions(5), hasMoreSessions: true });
-    render(<SessionList />);
+    renderClipped();
 
     const label = screen.getByText("More");
     const pill = label.closest("button") as HTMLElement;
@@ -278,6 +284,81 @@ describe("SessionList row actions", () => {
     const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "   " } });
     fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(renameSession).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
+    expect(screen.getByText("Session 0")).toBeTruthy();
+  });
+
+  it("opens the rename input by double-clicking the title", () => {
+    mockContext({ sessions: makeSessions(2) });
+    render(<SessionList />);
+
+    fireEvent.doubleClick(screen.getByText("Session 0"));
+
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    expect(input.value).toBe("Session 0");
+  });
+
+  it("commits a renamed title on blur", async () => {
+    const renameSession = vi.fn().mockResolvedValue(undefined);
+    mockContext({ sessions: makeSessions(2), renameSession });
+    render(<SessionList />);
+
+    fireEvent.doubleClick(screen.getByText("Session 0"));
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "  Blurred name  " } });
+    fireEvent.blur(input);
+
+    await waitFor(() =>
+      expect(renameSession).toHaveBeenCalledWith("t0", "Blurred name")
+    );
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
+  });
+
+  it("commits once on Enter even if a blur follows", async () => {
+    const renameSession = vi.fn().mockResolvedValue(undefined);
+    mockContext({ sessions: makeSessions(2), renameSession });
+    render(<SessionList />);
+
+    fireEvent.doubleClick(screen.getByText("Session 0"));
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Entered name" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.blur(input);
+
+    await waitFor(() =>
+      expect(renameSession).toHaveBeenCalledWith("t0", "Entered name")
+    );
+    expect(renameSession).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
+  });
+
+  it("does not commit when a blur follows Escape", () => {
+    const renameSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), renameSession });
+    render(<SessionList />);
+
+    fireEvent.doubleClick(screen.getByText("Session 0"));
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Discarded by blur" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input);
+
+    expect(renameSession).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
+    expect(screen.getByText("Session 0")).toBeTruthy();
+  });
+
+  it("reverts a whitespace-only rename on blur", () => {
+    const renameSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), renameSession });
+    render(<SessionList />);
+
+    fireEvent.doubleClick(screen.getByText("Session 0"));
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.blur(input);
 
     expect(renameSession).not.toHaveBeenCalled();
     expect(screen.queryByTestId("session-rename-input")).toBeNull();
