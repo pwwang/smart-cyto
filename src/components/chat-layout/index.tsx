@@ -38,6 +38,8 @@ interface ChatLayoutProps {
   scrollToId?: string | null;
   /** Called after scrolling to `scrollToId`. */
   onScrollToHandled?: () => void;
+  /** True when a run is active but its stream has gone quiet. */
+  thinking?: boolean;
   mode: AgentMode;
   onModeChange: (mode: AgentMode) => void;
 }
@@ -98,6 +100,7 @@ export function ChatLayout({
   onJumpToRequest,
   scrollToId,
   onScrollToHandled,
+  thinking = false,
   mode,
   onModeChange,
 }: ChatLayoutProps) {
@@ -318,6 +321,17 @@ export function ChatLayout({
               </div>
             )}
             {messageView}
+            {thinking && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="thinking-indicator"
+                className="flex items-center gap-2 px-4 py-2 text-sm text-stone-500 dark:text-stone-400"
+              >
+                <Spinner size="sm" />
+                <span>Thinking…</span>
+              </div>
+            )}
           </div>
           <div ref={messagesEndRef} />
         </div>

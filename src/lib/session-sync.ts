@@ -13,6 +13,10 @@ export const SYNC_INTERVAL_MS = 15_000;
  * presumed dead. */
 export const STALE_MS = 120_000;
 
+/** How long an active run may go without an event before the transcript shows
+ * a thinking indicator. */
+export const QUIET_MS = 1_500;
+
 /**
  * Whether the server's message list should replace the client's.
  *
@@ -30,4 +34,17 @@ export function shouldReplace(clientCount: number, serverCount: number): boolean
  */
 export function isStale(lastEventAt: number, now: number, running: boolean): boolean {
   return running && now - lastEventAt >= STALE_MS;
+}
+
+/**
+ * Whether a running agent's stream has gone quiet long enough to show a
+ * thinking indicator at the end of the transcript.
+ */
+export function isQuiet(
+  running: boolean,
+  now: number,
+  lastEventAt: number,
+  quietMs = QUIET_MS
+): boolean {
+  return running && now - lastEventAt >= quietMs;
 }

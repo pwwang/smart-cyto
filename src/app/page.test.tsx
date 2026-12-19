@@ -17,6 +17,10 @@ const mockAgent = {
   subscribe: vi.fn(() => ({ unsubscribe: vi.fn() })),
 };
 
+const copilotProps: {
+  messageView?: { cursor?: () => ReactNode };
+} = {};
+
 let mockSessionCtx = {
   currentSessionId: "sess-1" as string | null,
   isLoading: false,
@@ -29,33 +33,38 @@ vi.mock("@copilotkit/react-core/v2", () => ({
   useAgent: () => ({ agent: mockAgent, isReady: true }),
   CopilotChat: ({
     children,
+    messageView,
   }: {
     children: (props: {
       messageView: ReactNode;
       input: ReactNode;
       suggestionView: ReactNode;
     }) => ReactNode;
-  }) => (
-    <>
-      {children({
-        messageView: (
-          <div data-testid="rendered-messages">
-            {mockAgent.messages.map((m) => (
-              <div
-                key={String(m.id)}
-                id={m.id ? String(m.id) : undefined}
-                data-request-id={m.role === "user" ? String(m.id) : undefined}
-              >
-                {String(m.content)}
-              </div>
-            ))}
-          </div>
-        ),
-        input: <input aria-label="composer" />,
-        suggestionView: null,
-      })}
-    </>
-  ),
+    messageView?: { cursor?: () => ReactNode };
+  }) => {
+    copilotProps.messageView = messageView;
+    return (
+      <>
+        {children({
+          messageView: (
+            <div data-testid="rendered-messages">
+              {mockAgent.messages.map((m) => (
+                <div
+                  key={String(m.id)}
+                  id={m.id ? String(m.id) : undefined}
+                  data-request-id={m.role === "user" ? String(m.id) : undefined}
+                >
+                  {String(m.content)}
+                </div>
+              ))}
+            </div>
+          ),
+          input: <input aria-label="composer" />,
+          suggestionView: null,
+        })}
+      </>
+    );
+  },
 }));
 
 vi.mock("@/hooks/use-session-context", () => ({
@@ -147,6 +156,7 @@ beforeEach(() => {
   mockAgent.isRunning = false;
   mockAgent.setMessages.mockClear();
   mockAgent.setState.mockClear();
+  copilotProps.messageView = undefined;
   mockSessionCtx = {
     currentSessionId: "sess-1",
     isLoading: false,
@@ -161,6 +171,33 @@ afterEach(() => {
 });
 
 describe("HomePage message loading & pagination", () => {
+  it("replaces CopilotKit's streaming cursor with nothing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          String(url).includes("/api/auth/me")
+            ? jsonResponse({ id: "local", username: "local", role: "user" })
+            : jsonResponse({
+                messages: [],
+                async_tasks: {},
+                next_before: null,
+                has_more: false,
+              })
+        )
+      )
+    );
+
+    render(<HomePage />);
+
+    await waitFor(() => {
+      expect(copilotProps.messageView).toBeTruthy();
+    });
+    const cursor = copilotProps.messageView?.cursor;
+    expect(cursor).toBeTypeOf("function");
+    expect(cursor?.()).toBeNull();
+  });
+
   it("shows loading indicator and NOT EmptyChatState while session history is still loading", async () => {
     let resolveState!: (res: Response) => void;
     const statePromise = new Promise<Response>((resolve) => {

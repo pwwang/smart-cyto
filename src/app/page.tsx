@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { SmartCytoLayout } from "@/components/smart-cyto-layout";
 import { SubAgentMonitor } from "@/components/subagent-monitor";
 import { SessionList } from "@/components/session-list";
@@ -14,6 +14,7 @@ import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
 import { useAskUserQuestion } from "@/hooks/use-ask-user-question";
 import { useProposePlan } from "@/hooks/use-propose-plan";
 import { useAgentMode } from "@/hooks/use-agent-mode";
+import { useAgentQuiet } from "@/hooks/use-agent-quiet";
 import { useAgent, UseAgentUpdate } from "@copilotkit/react-core/v2";
 import { CopilotChat } from "@copilotkit/react-core/v2";
 import { ChatLayout } from "@/components/chat-layout";
@@ -58,7 +59,12 @@ const COMPACTED_NOTICE =
  * messages — see src/lib/message-display.ts.
  *
  * Module-level so the object identity is stable across renders.
+ *
+ * The `cursor` slot renders nothing: ChatLayout's thinking indicator replaces
+ * CopilotKit's pulsing streaming dot.
  */
+const NO_CURSOR = () => null as unknown as ReactElement;
+
 const MESSAGE_VIEW = {
   userMessage: {
     messageRenderer: UserMarkdown,
@@ -68,6 +74,7 @@ const MESSAGE_VIEW = {
     markdownRenderer: AssistantMarkdown,
     children: AssistantMessageShell,
   },
+  cursor: NO_CURSOR,
 };
 
 export default function HomePage() {
@@ -125,6 +132,15 @@ export default function HomePage() {
 
   const { mode, setMode } = useAgentMode(agent);
 
+  // A run can outlive one SSE connection, so "no update for a while" is not
+  // proof the run is alive. The same event clock drives the stale-stream
+  // watchdog below and the quiet thinking indicator.
+  const { quiet: thinking, lastEventAtRef } = useAgentQuiet(
+    agent,
+    isReady,
+    currentSessionId
+  );
+
   // Track which thread we last loaded so we only fetch on actual changes
   const lastLoadedRef = useRef<string | null>(null);
   // Mirror of lastLoadedRef as React state so the loading indicator swaps out
@@ -150,27 +166,6 @@ export default function HomePage() {
   // CopilotKit proxy reference (which changes on every streaming update).
   const agentRef = useRef(agent);
   agentRef.current = agent;
-
-  // A run can outlive one SSE connection, so "no update for a while" is not
-  // proof the run is alive. Track the last update the agent pushed for the
-  // stale-stream watchdog below.
-  const lastEventAtRef = useRef<number>(Date.now());
-
-  useEffect(() => {
-    const ag = agentRef.current;
-    if (!ag?.subscribe) return;
-    const touch = () => {
-      lastEventAtRef.current = Date.now();
-    };
-    const subscription = ag.subscribe({
-      onEvent: touch,
-      onMessagesChanged: touch,
-      onStateChanged: touch,
-      onRunInitialized: touch,
-      onRunFinalized: touch,
-    });
-    return () => subscription.unsubscribe();
-  }, [isReady]);
 
   // Track whether title-refresh timers have been scheduled for this session.
   // Use a string (session ID) rather than a boolean so the flag resets
@@ -741,6 +736,7 @@ export default function HomePage() {
                   onJumpToRequest={loadUntilMessage}
                   scrollToId={scrollToId}
                   onScrollToHandled={handleScrollToHandled}
+                  thinking={thinking}
                 />
               );
             }}

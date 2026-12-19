@@ -456,6 +456,40 @@ describe("ChatLayout earlier messages pagination & notice", () => {
     await waitFor(() => expect(onScrollToHandled).toHaveBeenCalledTimes(1));
   });
 
+  it("renders the thinking indicator after the message view only while thinking", () => {
+    const { rerender } = render(
+      <ChatLayout
+        messageView={<div data-testid="message-view">messages</div>}
+        input={<div>input</div>}
+        suggestionView={null}
+        mode="agent"
+        onModeChange={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("thinking-indicator")).toBeNull();
+
+    rerender(
+      <ChatLayout
+        messageView={<div data-testid="message-view">messages</div>}
+        input={<div>input</div>}
+        suggestionView={null}
+        thinking={true}
+        mode="agent"
+        onModeChange={() => {}}
+      />,
+    );
+
+    const indicator = screen.getByTestId("thinking-indicator");
+    const messageView = screen.getByTestId("message-view");
+    expect(indicator.getAttribute("role")).toBe("status");
+    expect(indicator.getAttribute("aria-live")).toBe("polite");
+    expect(indicator.textContent).toContain("Thinking");
+    expect(
+      messageView.compareDocumentPosition(indicator) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it("converges on the jump target across animation frames without a re-render", async () => {
     // Frames run as macrotasks so the correction loop can be advanced by timers.
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) =>
