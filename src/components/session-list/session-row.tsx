@@ -74,9 +74,19 @@ export function SessionRow({
   const actionsRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const selectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const title = session.name || "New Session";
   const isPopup = variant === "popup";
+
+  const clearSelectTimer = useCallback(() => {
+    if (selectTimerRef.current !== null) {
+      clearTimeout(selectTimerRef.current);
+      selectTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearSelectTimer, [clearSelectTimer]);
 
   useEffect(() => {
     if (renaming) inputRef.current?.select();
@@ -161,6 +171,7 @@ export function SessionRow({
   }, [confirming]);
 
   function startRename() {
+    clearSelectTimer();
     setMenuOpen(false);
     committedRef.current = false;
     cancelledRef.current = false;
@@ -192,8 +203,21 @@ export function SessionRow({
       />
       <div className="min-w-0 flex-1">
         <p
+          onClick={(event) => {
+            // Keyboard activation fires synthetic clicks (detail 0) on the
+            // button itself; only pointer clicks on the title are delayed.
+            if (event.detail === 0) return;
+            event.stopPropagation();
+            clearSelectTimer();
+            selectTimerRef.current = setTimeout(() => {
+              selectTimerRef.current = null;
+              onSelect();
+            }, 250);
+          }}
           onDoubleClick={(event) => {
             event.preventDefault();
+            event.stopPropagation();
+            clearSelectTimer();
             startRename();
           }}
           className={`select-none ${

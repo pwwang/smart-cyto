@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup, within, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, within, waitFor, act } from "@testing-library/react";
 import { SessionList } from "./index";
 import { useSessionContext } from "@/hooks/use-session-context";
 
@@ -443,6 +443,78 @@ describe("SessionList row actions", () => {
     const buttons = screen.getAllByTestId("session-menu");
     expect(buttons[0].className).toContain("bg-stone-100");
     expect(buttons[1].className).toContain("bg-stone-200");
+  });
+});
+
+describe("SessionList title click vs double-click", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("double-clicking an inactive title renames without switching sessions", () => {
+    vi.useFakeTimers();
+    const switchSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), switchSession, currentSessionId: "t1" });
+    render(<SessionList />);
+
+    const title = screen.getByText("Session 0");
+    fireEvent.click(title, { detail: 1 });
+    fireEvent.click(title, { detail: 1 });
+    fireEvent.doubleClick(title);
+
+    const input = screen.getByTestId("session-rename-input") as HTMLInputElement;
+    expect(input.value).toBe("Session 0");
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(switchSession).not.toHaveBeenCalled();
+  });
+
+  it("double-clicking the active title renames without switching sessions", () => {
+    vi.useFakeTimers();
+    const switchSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), switchSession, currentSessionId: "t0" });
+    render(<SessionList />);
+
+    const title = screen.getByText("Session 0");
+    fireEvent.click(title, { detail: 1 });
+    fireEvent.click(title, { detail: 1 });
+    fireEvent.doubleClick(title);
+
+    expect(screen.getByTestId("session-rename-input")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(switchSession).not.toHaveBeenCalled();
+  });
+
+  it("single-clicking a title switches sessions after the delay without renaming", () => {
+    vi.useFakeTimers();
+    const switchSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), switchSession });
+    render(<SessionList />);
+
+    fireEvent.click(screen.getByText("Session 0"), { detail: 1 });
+    expect(switchSession).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(switchSession).toHaveBeenCalledWith("t0");
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
+  });
+
+  it("keyboard activation still switches immediately", () => {
+    vi.useFakeTimers();
+    const switchSession = vi.fn();
+    mockContext({ sessions: makeSessions(2), switchSession });
+    render(<SessionList />);
+
+    // Keyboard activation produces a synthetic click with detail 0.
+    fireEvent.click(screen.getByText("Session 0"));
+
+    expect(switchSession).toHaveBeenCalledWith("t0");
+    expect(screen.queryByTestId("session-rename-input")).toBeNull();
   });
 });
 
