@@ -75,9 +75,19 @@ export function SessionRow({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const selectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prefetchedRef = useRef(false);
 
   const title = session.name || "New Session";
   const isPopup = variant === "popup";
+
+  // Warm the state cache on hover so the click's 250 ms double-click delay is
+  // spent fetching instead of followed by a fetch.
+  function prefetchState(event: React.PointerEvent<HTMLDivElement>) {
+    if (prefetchedRef.current || isActive || renaming) return;
+    if (event.pointerType === "touch") return;
+    prefetchedRef.current = true;
+    void fetch(`/api/sessions/${session.thread_id}/state?limit=30`).catch(() => {});
+  }
 
   const clearSelectTimer = useCallback(() => {
     if (selectTimerRef.current !== null) {
@@ -251,6 +261,7 @@ export function SessionRow({
 
   return (
     <div
+      onPointerEnter={prefetchState}
       className={`group flex items-center rounded-md transition-colors ${
         isPopup ? "gap-3 px-3 py-2.5" : "relative gap-2 px-3 py-2 text-sm"
       } ${

@@ -26,12 +26,16 @@ export async function GET(
     const res = Object.keys(headers).length
       ? await fetch(target, { headers })
       : await fetch(target);
+    const responseHeaders: Record<string, string> = {
+      "Content-Type":
+        res.headers.get("content-type") || "application/octet-stream",
+    };
+    if (res.status === 200 && req.method === "GET") {
+      responseHeaders["Cache-Control"] = "private, max-age=60";
+    }
     return new Response(res.body, {
       status: res.status,
-      headers: {
-        "Content-Type":
-          res.headers.get("content-type") || "application/octet-stream",
-      },
+      headers: responseHeaders,
     });
   } catch {
     return new Response("Failed to fetch resource", { status: 502 });

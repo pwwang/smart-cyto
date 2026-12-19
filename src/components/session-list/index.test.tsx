@@ -45,6 +45,7 @@ function mockContext(overrides: Record<string, unknown> = {}) {
 afterEach(() => {
   cleanup();
   vi.mocked(useSessionContext).mockReset();
+  vi.unstubAllGlobals();
 });
 
 /** The rows container — the first row's parent. */
@@ -518,3 +519,49 @@ describe("SessionList title click vs double-click", () => {
   });
 });
 
+describe("SessionList hover prefetch", () => {
+  it("prefetches the state URL once on pointerenter of an inactive row", () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    mockContext({ sessions: makeSessions(2), currentSessionId: "t1" });
+    render(<SessionList />);
+
+    const row = screen.getByText("Session 0").closest(".group") as HTMLElement;
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/sessions/t0/state?limit=30");
+
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not prefetch the active row", () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    mockContext({ sessions: makeSessions(2), currentSessionId: "t0" });
+    render(<SessionList />);
+
+    const row = screen.getByText("Session 0").closest(".group") as HTMLElement;
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not prefetch on touch", () => {
+    class FakePointerEvent extends MouseEvent {
+      pointerType: string;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerType = init.pointerType ?? "";
+      }
+    }
+    vi.stubGlobal("PointerEvent", FakePointerEvent);
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    mockContext({ sessions: makeSessions(2), currentSessionId: "t1" });
+    render(<SessionList />);
+
+    const row = screen.getByText("Session 0").closest(".group") as HTMLElement;
+    fireEvent.pointerEnter(row, { pointerType: "touch" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

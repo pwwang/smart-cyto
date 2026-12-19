@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
-import { fetchThreadState, GET } from "./route";
+import { fetchThreadState, GET, resetStateCacheForTests } from "./route";
 
 const THREAD_ID = "aa64a4e8-da29-4079-bdbf-f7c388e42454";
 const AUTH = { authorization: "Bearer token-abc" };
@@ -28,6 +28,7 @@ const SESSION = `/sessions/${THREAD_ID}`;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  resetStateCacheForTests();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -245,7 +246,9 @@ describe("GET /api/sessions/{id}/state checkpoint fallback & paging", () => {
     ];
     const requestedUrls: string[] = [];
     fetchMock.mockImplementation(async (url: string) => {
-      requestedUrls.push(String(url));
+      if (new URL(String(url)).pathname.endsWith("/state")) {
+        requestedUrls.push(String(url));
+      }
       return jsonResponse({
         values: { messages: allMsgs, async_tasks: {} },
         checkpoint_id: "cp-latest",

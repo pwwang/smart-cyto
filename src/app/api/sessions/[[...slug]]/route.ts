@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getAgentUrl } from "@/lib/agent-url";
 import { forwardAuthHeaders } from "@/lib/auth";
@@ -133,6 +134,55 @@ export async function fetchThreadState(
 
 const DEFAULT_PAGE_LIMIT = 30;
 const MAX_PAGE_LIMIT = 500;
+
+// Short-lived cache of serialized state responses. A cached entry is served
+// only after the cheap SQLite session probe reports the same `updated_at`,
+// so a changed thread (new message, rename, archive) is never stale.
+const STATE_CACHE_TTL_MS = 10 * 60 * 1000;
+const STATE_CACHE_MAX_ENTRIES = 60;
+
+interface StateCacheEntry {
+  body: string;
+  updatedAt: string;
+  expiresAt: number;
+}
+
+const stateCache = new Map<string, StateCacheEntry>();
+
+/** Clear cached state responses (tests). */
+export function resetStateCacheForTests() {
+  stateCache.clear();
+}
+
+function authCacheHash(authHeaders: Record<string, string>): string {
+  return createHash("sha256")
+    .update(`${authHeaders.authorization ?? ""}\n${authHeaders.cookie ?? ""}`)
+    .digest("hex");
+}
+
+async function probeSessionUpdatedAt(
+  threadId: string,
+  authHeaders: Record<string, string>
+): Promise<string | null> {
+  try {
+    const res = await proxyToAgent(`/sessions/${threadId}`, {}, authHeaders);
+    if (!res.ok) return null;
+    const session = (await res.json()) as Record<string, unknown>;
+    return typeof session?.updated_at === "string" ? session.updated_at : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeStateCacheEntry(key: string, entry: StateCacheEntry) {
+  stateCache.delete(key);
+  stateCache.set(key, entry);
+  while (stateCache.size > STATE_CACHE_MAX_ENTRIES) {
+    const oldest = stateCache.keys().next().value;
+    if (oldest === undefined) break;
+    stateCache.delete(oldest);
+  }
+}
 const USER_MESSAGE_TEXT_MAX = 300;
 const HISTORY_BATCH = 20;
 const MAX_HISTORY_CHECKPOINTS = 400;
@@ -299,6 +349,28 @@ export async function GET(req: NextRequest) {
             : DEFAULT_PAGE_LIMIT;
         const before = searchParams.get("before");
 
+        const cacheKey = `${threadId}|${limit}|${before ?? ""}|${authCacheHash(
+          authHeaders
+        )}`;
+        const cached = stateCache.get(cacheKey);
+        if (cached) {
+          if (cached.expiresAt > Date.now()) {
+            const updatedAt = await probeSessionUpdatedAt(threadId, authHeaders);
+            if (updatedAt !== null && updatedAt === cached.updatedAt) {
+              return new NextResponse(cached.body, {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (updatedAt === null) {
+              // Probe failed — bypass the cache and don't trust the entry.
+              stateCache.delete(cacheKey);
+            }
+          } else {
+            stateCache.delete(cacheKey);
+          }
+        }
+
         const forwardParams = new URLSearchParams();
         if (searchParams.has("limit")) forwardParams.set("limit", String(limit));
         if (before) forwardParams.set("before", before);
@@ -407,7 +479,19 @@ export async function GET(req: NextRequest) {
           responseBody.summarized = true;
           responseBody.truncated = true;
         }
-        return NextResponse.json(responseBody);
+        const bodyText = JSON.stringify(responseBody);
+        const updatedAt = await probeSessionUpdatedAt(threadId, authHeaders);
+        if (updatedAt !== null) {
+          storeStateCacheEntry(cacheKey, {
+            body: bodyText,
+            updatedAt,
+            expiresAt: Date.now() + STATE_CACHE_TTL_MS,
+          });
+        }
+        return new NextResponse(bodyText, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
 
       // GET /api/sessions/{id} -> GET /sessions/{id} (SQLite)
