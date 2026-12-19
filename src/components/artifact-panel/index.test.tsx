@@ -176,12 +176,16 @@ describe("ArtifactPanel", () => {
     expect(screen.getByTitle("Artifacts").textContent).toBe("0");
   });
 
-  it("shows a spinner while the first load is in flight", () => {
+  it("shows a skeleton while the first load is in flight", () => {
     mocks.state.isLoading = true;
 
     const { container } = render(<ArtifactPanel sessionId="s1" />);
 
-    expect(container.querySelector(".animate-spin")).toBeTruthy();
+    expect(screen.getByTestId("artifact-skeleton")).toBeTruthy();
+    expect(
+      screen.getByRole("status", { name: "Loading artifacts" })
+    ).toBeTruthy();
+    expect(container.querySelector(".animate-spin")).toBeNull();
     expect(screen.queryByText(/No artifacts yet/)).toBeNull();
   });
 
@@ -208,6 +212,22 @@ describe("ArtifactPanel", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(document.querySelector(".z-50")).toBeNull();
+  });
+
+  it("shows a placeholder in the plot preview until the image loads", () => {
+    mocks.state.artifacts = [artifact({ name: "24.png" })];
+
+    render(<ArtifactPanel sessionId="s1" />);
+    fireEvent.click(screen.getByTitle("Enlarge 24.png"));
+
+    expect(screen.getByTestId("preview-image-skeleton")).toBeTruthy();
+    const img = document.querySelector(".z-50 img") as HTMLImageElement;
+    expect(img.className).toContain("opacity-0");
+
+    fireEvent.load(img);
+
+    expect(screen.queryByTestId("preview-image-skeleton")).toBeNull();
+    expect(img.className).toContain("opacity-100");
   });
 
   it("refreshes on demand", () => {

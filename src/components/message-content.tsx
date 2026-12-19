@@ -3,6 +3,7 @@
 import type { ComponentProps, ReactNode } from "react";
 import { Streamdown } from "streamdown";
 import { formatMessageText } from "@/lib/message-display";
+import { MarkdownImage } from "@/components/markdown-image";
 
 /**
  * The assistant message's default markdown renderer is a bare `Streamdown`
@@ -20,7 +21,14 @@ export function AssistantMarkdown({
   content,
   ...props
 }: AssistantMarkdownProps) {
-  return <Streamdown {...props}>{formatMessageText(content)}</Streamdown>;
+  return (
+    <Streamdown
+      {...props}
+      components={{ img: MarkdownImage, ...props.components }}
+    >
+      {formatMessageText(content)}
+    </Streamdown>
+  );
 }
 
 // The default user MessageRenderer's bubble classes. Overriding the renderer

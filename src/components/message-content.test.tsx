@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import type { ComponentType } from "react";
 import {
   AssistantMarkdown,
   AssistantMessageShell,
@@ -9,12 +10,22 @@ import {
 
 // Streamdown is a third-party markdown renderer; render just the image/link
 // construct each test looks for, so the assertions are about the markdown this
-// app produces, not about Streamdown's formatting.
+// app produces, not about Streamdown's formatting. Images go through the
+// `components` override the app passes, as they do in Streamdown.
 vi.mock("streamdown", () => ({
-  Streamdown: ({ children }: { children: string }) => {
+  Streamdown: ({
+    children,
+    components,
+  }: {
+    children: string;
+    components?: Record<string, ComponentType<Record<string, unknown>>>;
+  }) => {
     const text = String(children ?? "");
     const image = /!\[([^\]]*)\]\(([^)]+)\)/.exec(text);
-    if (image) return <img alt={image[1]} src={image[2]} />;
+    if (image) {
+      const Img = components?.img ?? "img";
+      return <Img alt={image[1]} src={image[2]} />;
+    }
     const link = /\[([^\]]+)\]\(([^)]+)\)/.exec(text);
     if (link) return <a href={link[2]}>{link[1]}</a>;
     return <span data-testid="streamdown">{text}</span>;
@@ -41,6 +52,28 @@ describe("AssistantMarkdown", () => {
 
     const link = screen.getByRole("link") as HTMLAnchorElement;
     expect(link.getAttribute("href")).toBe("http://localhost:3000/qc_report.html");
+  });
+
+  it("shows a 4:3 placeholder until the image loads", () => {
+    render(<AssistantMarkdown content={`Figure: @url:\`${IMG}\``} />);
+
+    expect(screen.getByTestId("markdown-image-skeleton")).toBeTruthy();
+    const img = screen.getByRole("img");
+    expect(img.className).toContain("opacity-0");
+
+    fireEvent.load(img);
+
+    expect(screen.queryByTestId("markdown-image-skeleton")).toBeNull();
+    expect(img.className).toContain("opacity-100");
+  });
+
+  it("replaces the placeholder with a fallback when the image fails", () => {
+    render(<AssistantMarkdown content={`Figure: @url:\`${IMG}\``} />);
+
+    fireEvent.error(screen.getByRole("img"));
+
+    expect(screen.queryByTestId("markdown-image-skeleton")).toBeNull();
+    expect(screen.getByText(/Figure unavailable/)).toBeTruthy();
   });
 });
 

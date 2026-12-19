@@ -226,6 +226,65 @@ function TablePreview({ preview }: { preview: ArtifactPreview }) {
   );
 }
 
+function ReportPreview({ text, name }: { text: string; name: string }) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div className="grid h-[70vh] w-full">
+      {!loaded && (
+        <div
+          data-testid="preview-iframe-skeleton"
+          role="status"
+          aria-label="Loading report"
+          className="col-start-1 row-start-1 h-full w-full animate-pulse rounded-lg bg-stone-200 dark:bg-stone-700"
+        />
+      )}
+      <iframe
+        title={`Preview of ${name}`}
+        srcDoc={text}
+        sandbox="allow-same-origin"
+        onLoad={() => setLoaded(true)}
+        className={`col-start-1 row-start-1 h-full w-full border-0 bg-white transition-opacity ${
+          loaded ? "opacity-100" : "opacity-0"
+        }`}
+      />
+    </div>
+  );
+}
+
+function PreviewImage({ src, alt }: { src: string; alt: string }) {
+  const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+  if (status === "error") {
+    return (
+      <p className="p-4 text-center text-sm text-stone-500 dark:text-stone-400">
+        {alt} — Figure unavailable
+      </p>
+    );
+  }
+  return (
+    <div className="mx-auto grid w-full max-w-3xl">
+      {status === "loading" && (
+        <div
+          data-testid="preview-image-skeleton"
+          role="status"
+          aria-label="Loading figure"
+          className="col-start-1 row-start-1 aspect-[4/3] w-full animate-pulse rounded-lg bg-stone-200 dark:bg-stone-700"
+        />
+      )}
+      <img
+        src={src}
+        alt={alt}
+        onLoad={() => setStatus("loaded")}
+        onError={() => setStatus("error")}
+        className={`col-start-1 row-start-1 mx-auto h-auto max-w-full self-start ${
+          status === "loaded"
+            ? "opacity-100 transition-opacity"
+            : "opacity-0"
+        }`}
+      />
+    </div>
+  );
+}
+
 /** The overlay body once the head has arrived — one renderer per kind. */
 function PreviewBody({
   preview,
@@ -270,14 +329,7 @@ function PreviewBody({
       // A viewport height, not `h-full`: the overlay is sized by its content
       // (up to `max-h-[85vh]`), so a percentage height here has nothing
       // definite to resolve against and collapses to nothing.
-      return (
-        <iframe
-          title={`Preview of ${name}`}
-          srcDoc={preview.text ?? ""}
-          sandbox="allow-same-origin"
-          className="h-[70vh] w-full border-0 bg-white"
-        />
-      );
+      return <ReportPreview text={preview.text ?? ""} name={name} />;
     default:
       return (
         <pre className="p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-stone-700 dark:text-stone-300">
@@ -384,7 +436,7 @@ function PreviewOverlay({
         <div className="flex min-h-0 flex-1 flex-col bg-stone-50 dark:bg-stone-950">
           {artifact.kind === "plot" ? (
             <div className="min-h-0 flex-1 overflow-auto p-2">
-              <img src={artifact.url} alt={artifact.name} className="mx-auto" />
+              <PreviewImage src={artifact.url} alt={artifact.name} />
             </div>
           ) : (
             <TextPreview sessionId={sessionId} artifact={artifact} />
@@ -433,8 +485,23 @@ export function ArtifactPanel({ sessionId }: { sessionId: string | null }) {
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
         {isLoading && artifacts.length === 0 ? (
-          <div className="flex justify-center py-10">
-            <Spinner size="md" />
+          <div
+            data-testid="artifact-skeleton"
+            role="status"
+            aria-label="Loading artifacts"
+            className="space-y-3"
+          >
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div
+                key={i}
+                aria-hidden
+                className="flex items-center gap-2 px-2 py-1.5"
+              >
+                <span className="w-3 h-3 shrink-0 animate-pulse rounded bg-stone-200 dark:bg-stone-700" />
+                <span className="h-3 flex-1 animate-pulse rounded bg-stone-200 dark:bg-stone-700" />
+                <span className="w-10 h-2 shrink-0 animate-pulse rounded bg-stone-200 dark:bg-stone-700" />
+              </div>
+            ))}
           </div>
         ) : artifacts.length === 0 ? (
           <p className="px-1 py-6 text-xs leading-relaxed text-stone-400 italic dark:text-stone-500">

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Copy } from "lucide-react";
 import { Streamdown } from "streamdown";
 import { displayPaths, formatMessageText } from "@/lib/message-display";
+import { MarkdownImage } from "@/components/markdown-image";
 
 /** How long the copy button wears its "Copied" tick. */
 const COPIED_MS = 1500;
@@ -307,7 +308,9 @@ function ToolResult({ result, markdown }: { result: string; markdown?: boolean }
   if (markdown) {
     return (
       <div className="prose dark:prose-invert max-h-48 max-w-none overflow-y-auto text-xs [&_blockquote]:text-xs [&_code]:text-xs [&_h1]:text-sm [&_h2]:text-xs [&_h3]:text-xs [&_h4]:text-xs [&_li]:text-xs [&_p]:text-xs [&_pre]:text-xs [&_td]:text-xs [&_th]:text-xs">
-        <Streamdown>{formatMessageText(result)}</Streamdown>
+        <Streamdown components={{ img: MarkdownImage }}>
+          {formatMessageText(result)}
+        </Streamdown>
       </div>
     );
   }
