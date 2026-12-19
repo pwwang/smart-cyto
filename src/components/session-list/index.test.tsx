@@ -518,15 +518,3 @@ describe("SessionList title click vs double-click", () => {
   });
 });
 
-describe("SessionList settings", () => {
-  it("opens the settings dialog from the gear button", () => {
-    mockContext({ sessions: makeSessions(2) });
-    render(<SessionList />);
-
-    expect(screen.queryByTestId("settings-dialog")).toBeNull();
-    fireEvent.click(screen.getByTestId("settings-button"));
-
-    expect(screen.getByTestId("settings-dialog")).toBeTruthy();
-    expect(screen.getByText("Settings")).toBeTruthy();
-  });
-});

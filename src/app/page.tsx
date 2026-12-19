@@ -7,7 +7,7 @@ import { SessionList } from "@/components/session-list";
 import { ArchivedSessions } from "@/components/archived-sessions";
 import { ArtifactPanel } from "@/components/artifact-panel";
 import { LoginGate } from "@/components/auth/login-gate";
-import { LogoutButton } from "@/components/auth/logout-button";
+import { AccountFooter } from "@/components/auth/account-footer";
 import type { AuthUser } from "@/lib/auth";
 import { useSessionContext } from "@/hooks/use-session-context";
 import { useGenerativeUIExamples, useSuggestions } from "@/hooks";
@@ -771,7 +771,7 @@ export default function HomePage() {
         // A reload, not a state reset: the session list, the CopilotKit
         // agent binding and the artifact panel are all scoped to the account
         // that just left, and stale per-user data must not survive the switch.
-        <LogoutButton user={user} onLoggedOut={() => window.location.reload()} />
+        <AccountFooter user={user} onLoggedOut={() => window.location.reload()} />
       }
       artifactContent={<ArtifactPanel sessionId={currentSessionId} />}
     />

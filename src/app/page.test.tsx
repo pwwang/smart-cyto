@@ -124,8 +124,8 @@ vi.mock("@/components/auth/login-gate", () => ({
   LoginGate: () => null,
 }));
 
-vi.mock("@/components/auth/logout-button", () => ({
-  LogoutButton: () => null,
+vi.mock("@/components/auth/account-footer", () => ({
+  AccountFooter: () => null,
 }));
 
 import HomePage from "./page";

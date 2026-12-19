@@ -1,9 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Plus, ChevronDown, Settings } from "lucide-react";
+import { Plus, ChevronDown } from "lucide-react";
 import { useSessionContext } from "@/hooks/use-session-context";
-import { SettingsDialog } from "@/components/settings";
 import { SessionPopup } from "./session-popup";
 import { SessionRow } from "./session-row";
 
@@ -32,7 +31,6 @@ export function SessionList() {
     archiveSession,
   } = useSessionContext();
   const [showPopup, setShowPopup] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const [clipped, setClipped] = useState(false);
 
@@ -69,25 +67,13 @@ export function SessionList() {
         <span className="text-xs font-semibold text-stone-500 dark:text-stone-400 uppercase tracking-wider">
           Sessions
         </span>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700 transition-colors"
-            title="Settings"
-            aria-label="Settings"
-            data-testid="settings-button"
-          >
-            <Settings className="w-4 h-4 text-stone-500 dark:text-stone-400" />
-          </button>
-          <button
-            onClick={createSession}
-            className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700 transition-colors"
-            title="New session"
-          >
-            <Plus className="w-4 h-4 text-stone-500 dark:text-stone-400" />
-          </button>
-        </div>
+        <button
+          onClick={createSession}
+          className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700 transition-colors"
+          title="New session"
+        >
+          <Plus className="w-4 h-4 text-stone-500 dark:text-stone-400" />
+        </button>
       </div>
 
       {/* Session list — clipped, never scrolled. The More pill below is the
@@ -135,11 +121,6 @@ export function SessionList() {
       {/* Session popup */}
       {showPopup && (
         <SessionPopup onClose={() => setShowPopup(false)} />
-      )}
-
-      {/* Settings */}
-      {showSettings && (
-        <SettingsDialog onClose={() => setShowSettings(false)} />
       )}
     </div>
   );
