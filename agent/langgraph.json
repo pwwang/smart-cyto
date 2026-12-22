@@ -15,6 +15,7 @@
     "suggest_agent": "./src/subagents/suggest.py:graph"
   },
   "env": "../.env",
+  "disable_persistence": true,
   "checkpointer": {
     "path": "./src/sqlite_checkpointer.py:create_checkpointer"
   },
