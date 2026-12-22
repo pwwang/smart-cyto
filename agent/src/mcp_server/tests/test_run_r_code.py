@@ -193,6 +193,116 @@ async def test_missing_session_id_is_rejected(spy_daemon):
     assert spy_daemon == []
 
 
+_NEW_WRITER_SNIPPETS = [
+    'data.table::fwrite(df, "x.csv")',
+    'fwrite(df, "x.csv")',
+    'readr::write_csv(df, "x.csv")',
+    'write_csv2(df, "x.csv")',
+    'write_tsv(df, "x.tsv")',
+    'write_delim(df, "x.txt")',
+    'write_excel_csv(df, "x.csv")',
+    'write_excel_csv2(df, "x.csv")',
+    'write_lines(c("a"), "x.txt")',
+    'write_file("a", "x.txt")',
+    'write.csv2(df, "x.csv")',
+    'write.delim(df, "x.txt")',
+    'write.xlsx(df, "x.xlsx")',
+    'write.ftable(ft, "x.txt")',
+    'write(x, "f")',
+    'writeBin(raw(1), "f")',
+    'writeChar("a", "f")',
+    'save(x, file="f")',
+    'save.image()',
+    'dump("x")',
+    'dput(x, "f")',
+    'sink("f")',
+    'dir.create("d")',
+    'file.create("f")',
+    'file.copy("a", "b")',
+    'file.symlink("a", "b")',
+    'file.link("a", "b")',
+    'file.append("a", "b")',
+    'cat("hi", file="f")',
+    'qsave(obj, "f")',
+    'qs_save(obj, "f")',
+    'qs2::qs_save(obj, "f")',
+]
+
+
+async def test_new_writer_patterns_rejected_by_python_guard(session_id, spy_daemon):
+    """P2: fwrite and all other file writers are blocked before the daemon."""
+    for snippet in _NEW_WRITER_SNIPPETS:
+        result = await main.run_r_code(code=snippet, session_id=session_id)
+        assert result["executed"] is False, snippet
+        assert result["guard"], snippet
+        assert "write_artifact" in result["content"], snippet
+    assert spy_daemon == []
+
+
+def test_new_writer_patterns_rejected_by_r_guard():
+    """Defense in depth: smartcyto_run_code_denied matches every new writer."""
+    import json
+
+    r_expr = (
+        f"source('{RUN_CODE_R}'); "
+        "snippets <- jsonlite::fromJSON(readLines('stdin', warn = FALSE)); "
+        "out <- lapply(snippets, function(s) unname(smartcyto_run_code_denied(s))); "
+        "cat(jsonlite::toJSON(out, auto_unbox = FALSE))"
+    )
+    proc = subprocess.run(
+        ["Rscript", "-e", r_expr],
+        input=json.dumps(_NEW_WRITER_SNIPPETS),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    results = json.loads(proc.stdout)
+    missed = [
+        snippet for snippet, hits in zip(_NEW_WRITER_SNIPPETS, results) if not hits
+    ]
+    assert missed == [], f"R guard missed: {missed}"
+
+    allowed = [
+        'cat("hello from cat\\n")',
+        'cat(paste("a", "b"), "\\n")',
+        'print(1:3)',
+        'table(seurat_obj$Group)',
+        'overwrite_flag <- TRUE; overwrite_flag',
+        'autosave <- 1; autosave',
+    ]
+    proc_ok = subprocess.run(
+        ["Rscript", "-e", r_expr],
+        input=json.dumps(allowed),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    ok_results = json.loads(proc_ok.stdout)
+    false_pos = [
+        (snippet, hits) for snippet, hits in zip(allowed, ok_results) if hits
+    ]
+    assert false_pos == [], f"R guard false positives: {false_pos}"
+
+
+async def test_r_side_recheck_rejects_fwrite_via_daemon(session_id):
+    """Defense in depth: bypassing Python guard with data.table::fwrite still fails."""
+    qs2_file = await _seed_object(session_id)
+    setup = _seed_setup(qs2_file)
+
+    with pytest.raises(RuntimeError) as exc:
+        await call_rfunction(
+            rfunction="smartcyto_run_code",
+            args={"code": 'data.table::fwrite(data.frame(a = 1), "x.csv")'},
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+        )
+    assert "guard" in str(exc.value)
+
+
 async def test_r_side_recheck_rejects_a_direct_call(session_id):
     """Defense in depth: the R helper re-checks, so bypassing the tool is denied."""
     qs2_file = await _seed_object(session_id)

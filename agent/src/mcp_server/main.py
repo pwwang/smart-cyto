@@ -10,13 +10,15 @@ agent via langchain-mcp-adapters MultiServerMCPClient.
 from datetime import datetime, timezone
 import asyncio
 import csv
+import hashlib
 import html as html_lib
 import json
 import math
 import os
 import re
 import sqlite3
-from pathlib import Path
+import tempfile
+from pathlib import Path, PurePosixPath
 from functools import lru_cache
 
 from mcp.server.fastmcp import FastMCP
@@ -716,6 +718,17 @@ _R_CODE_DENYLIST: dict[str, str] = {
     "write.csv(": r"\bwrite\.csv\s*\(",
     "write.table(": r"\bwrite\.table\s*\(",
     "saveRDS(": r"\bsaveRDS\s*\(",
+    "fwrite(": r"\bfwrite\s*\(",
+    "write_*(file)": r"\bwrite_(?:csv|csv2|tsv|delim|excel_csv|excel_csv2|lines|file)\s*\(",
+    "write.*(file)": r"\bwrite\.(?:csv2|delim|xlsx|ftable)\s*\(",
+    "write(": r"\bwrite\s*\(",
+    "writeBin/writeChar(": r"\bwrite(?:Bin|Char)\s*\(",
+    "save(": r"\bsave(?:\.image)?\s*\(",
+    "dump/dput(": r"\b(?:dump|dput)\s*\(",
+    "sink(": r"\bsink\s*\(",
+    "dir.create/file.*(": r"\b(?:dir\.create|file\.(?:create|copy|symlink|link|append))\s*\(",
+    "cat(file=)": r"\bcat\s*\([^)]*\bfile\s*=",
+    "qsave/qs_save(": r"\b(?:qsave|qs_save)\s*\(",
     "Sys.setenv(": r"\bSys\.setenv\s*\(",
     "options(": r"\boptions\s*\(",
     "eval(parse(": r"\beval\s*\(\s*parse\s*\(",
@@ -732,6 +745,29 @@ _R_CODE_DENYLIST: dict[str, str] = {
     "relative path": r"[\"']\.[/\\]",
     "absolute path": r"[\"'](?:/|~|[A-Za-z]:[\\/])",
 }
+
+
+_FILE_WRITE_GUARDS = frozenset({
+    "unlink(",
+    "file.remove(",
+    "file.rename(",
+    "writeLines(",
+    "write.csv(",
+    "write.table(",
+    "saveRDS(",
+    "fwrite(",
+    "write_*(file)",
+    "write.*(file)",
+    "write(",
+    "writeBin/writeChar(",
+    "save(",
+    "dump/dput(",
+    "sink(",
+    "dir.create/file.*(",
+    "cat(file=)",
+    "qsave/qs_save(",
+    "file writes",
+})
 
 
 def _check_r_code(code: str) -> str | None:
@@ -881,14 +917,21 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
 
     denied = _check_r_code(code)
     if denied:
+        hint = (
+            "run_r_code is strictly read-only — use `write_artifact` to save "
+            "text/data files (.csv, .tsv, .json, .txt, .md) inside the session, "
+            "or a typed stage tool for analysis outputs (.qs2, HTML reports)."
+            if denied in _FILE_WRITE_GUARDS
+            else "This is a guard, not a sandbox — use a catalog function, "
+            "`write_artifact`, or a typed stage tool instead."
+        )
         return {
             "status": "error",
             "executed": False,
             "guard": denied,
             "content": (
                 f"run_r_code guard: the snippet uses '{denied}', which is not "
-                f"allowed and was not executed. This is a guard, not a sandbox "
-                f"— use a catalog function instead."
+                f"allowed and was not executed. {hint}"
             ),
         }
 
@@ -2525,6 +2568,179 @@ async def summarise_composition(
     return {
         "status": "success",
         "content": result,
+        "object_modified": False,
+    }
+
+
+# -- Explicit session-contained artifact writer (P2) -------------------------
+
+MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+_ARTIFACT_SUBDIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_ALLOWED_ARTIFACT_EXTS = frozenset({".csv", ".tsv", ".json", ".txt", ".md"})
+_RESERVED_ARTIFACT_NAMES = frozenset({
+    ".smart-cyto",
+    "seurat_object.qs2",
+    "seurat_object_subset.qs2",
+    "seurat_object.json",
+    "seurat_object_subset.json",
+})
+
+
+def _write_artifact_error(msg: str) -> dict:
+    return {"status": "error", "content": msg, "object_modified": False}
+
+
+def _write_bytes_atomic(target: Path, payload: bytes) -> None:
+    """Atomically write ``payload`` into ``target`` via a sibling temp file."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@mcp.tool()
+@recorded_tool("write_artifact")
+async def write_artifact(
+    session_id: str = "",
+    rel_path: str = "",
+    content: str = "",
+    subdir: str = "artifacts",
+    overwrite: bool = False,
+) -> dict:
+    """Atomically write a safe text/data artifact inside the session directory.
+
+    Replaces ad-hoc file writers inside ``run_r_code``. Only relative paths
+    under a single safe subdirectory token (default ``"artifacts"``) and safe
+    text/data extensions (``.csv``, ``.tsv``, ``.json``, ``.txt``, ``.md``)
+    are allowed. HTML reports belong to ``build_report`` and ``.qs2`` objects
+    belong to the typed stage tools.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        rel_path: Relative POSIX path under ``subdir`` ending in ``.csv``,
+            ``.tsv``, ``.json``, ``.txt``, or ``.md``.
+        content: UTF-8 text payload (at most 10 MiB encoded).
+        subdir: Single safe relative subdirectory token (default
+            ``"artifacts"``), matching ``^[A-Za-z0-9][A-Za-z0-9_-]*$``.
+        overwrite: When ``True``, allow replacing an existing regular file.
+            Defaults to ``False``.
+
+    Returns:
+        Dict with ``status``, ``path`` (POSIX session-relative), ``bytes``,
+        ``sha256``, ``overwritten``, and ``object_modified`` (``False``).
+    """
+    if not isinstance(session_id, str) or not session_id.strip():
+        return _write_artifact_error(
+            "`session_id` is required. It was provided in your task description."
+        )
+    if not isinstance(rel_path, str):
+        return _write_artifact_error("`rel_path` must be a string.")
+    if not isinstance(content, str):
+        return _write_artifact_error("`content` must be a string.")
+    if not isinstance(subdir, str):
+        return _write_artifact_error("`subdir` must be a string.")
+    if not isinstance(overwrite, bool):
+        return _write_artifact_error("`overwrite` must be a boolean.")
+
+    if not _ARTIFACT_SUBDIR_RE.fullmatch(subdir) or subdir.lower() in _RESERVED_ARTIFACT_NAMES:
+        return _write_artifact_error(
+            "`subdir` must be a single safe relative directory name matching "
+            "^[A-Za-z0-9][A-Za-z0-9_-]*$ and not a reserved system name."
+        )
+
+    if "\x00" in rel_path or "\n" in rel_path or "\r" in rel_path:
+        return _write_artifact_error("`rel_path` cannot contain NUL or newline characters.")
+    if "\\" in rel_path:
+        return _write_artifact_error("`rel_path` cannot contain backslashes.")
+    raw = rel_path.strip()
+    if not raw or raw.endswith("/"):
+        return _write_artifact_error("`rel_path` must be a non-empty relative file path.")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return _write_artifact_error("`rel_path` must be relative, not an absolute or drive path.")
+    if "~" in raw:
+        return _write_artifact_error("`rel_path` cannot contain '~'.")
+
+    pure_rel = PurePosixPath(raw)
+    if pure_rel.is_absolute() or not pure_rel.parts or ".." in pure_rel.parts:
+        return _write_artifact_error(
+            "`rel_path` must stay inside `subdir` (no absolute paths or '..')."
+        )
+    if pure_rel.name in ("", ".", ".."):
+        return _write_artifact_error("`rel_path` must name a file.")
+    if any(part.lower() in _RESERVED_ARTIFACT_NAMES for part in pure_rel.parts):
+        return _write_artifact_error("`rel_path` cannot target a reserved system file or directory.")
+    if pure_rel.suffix.lower() not in _ALLOWED_ARTIFACT_EXTS:
+        allowed = ", ".join(sorted(_ALLOWED_ARTIFACT_EXTS))
+        return _write_artifact_error(
+            f"Unsupported extension '{pure_rel.suffix}' for `write_artifact`. "
+            f"Allowed extensions: {allowed}."
+        )
+
+    payload = content.encode("utf-8")
+    if len(payload) > MAX_ARTIFACT_BYTES:
+        return _write_artifact_error(
+            f"Payload is {len(payload)} bytes (UTF-8); maximum is {MAX_ARTIFACT_BYTES} bytes."
+        )
+
+    wdir_root = (await workdir(session_id.strip())).resolve()
+    base_unres = wdir_root / subdir
+    if base_unres.is_symlink():
+        return _write_artifact_error(f"`subdir` '{subdir}' cannot be a symlink.")
+    if base_unres.exists() and not base_unres.is_dir():
+        return _write_artifact_error(f"`subdir` '{subdir}' exists and is not a directory.")
+    base = base_unres.resolve()
+    if base == wdir_root or not base.is_relative_to(wdir_root):
+        return _write_artifact_error(
+            f"`subdir` '{subdir}' resolves outside the session directory."
+        )
+
+    cur = base
+    for part in pure_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return _write_artifact_error(
+                f"Refusing symlink path component '{part}' in `rel_path`."
+            )
+
+    target_unres = base / pure_rel
+    target = target_unres.resolve()
+    if target == base or not target.is_relative_to(base):
+        return _write_artifact_error("`rel_path` resolves outside the target subdirectory.")
+    if target.is_dir():
+        return _write_artifact_error(f"Target '{pure_rel.as_posix()}' is a directory.")
+
+    existed = target.exists()
+    if existed and not target.is_file():
+        return _write_artifact_error(f"Target '{pure_rel.as_posix()}' is not a regular file.")
+    rel_session_path = (PurePosixPath(subdir) / pure_rel).as_posix()
+    if existed and not overwrite:
+        return _write_artifact_error(
+            f"Artifact '{rel_session_path}' already exists; pass overwrite=True to replace it."
+        )
+
+    try:
+        await asyncio.to_thread(_write_bytes_atomic, target, payload)
+    except Exception as e:
+        return _write_artifact_error(
+            f"Failed to write artifact '{rel_session_path}': {type(e).__name__}: {e}"
+        )
+
+    return {
+        "status": "success",
+        "path": target.relative_to(wdir_root).as_posix(),
+        "bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "overwritten": existed,
         "object_modified": False,
     }
 

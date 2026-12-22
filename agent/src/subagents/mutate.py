@@ -7,7 +7,9 @@ Tools from the main server, in two layers:
   ``<column>:ident`` sets the identity), with a shape guard that refuses a
   mutation changing the number of cells
 - ``run_r_code`` — the guarded R escape hatch, only for what ``mutate_meta``
-  cannot express
+  cannot express (file writers are blocked)
+- ``write_artifact`` — explicit atomic writer for safe text/data files
+  (``.csv``, ``.tsv``, ``.json``, ``.txt``, ``.md``) inside the session
 
 Its own agent because metadata work is open-ended; every run is a
 modification, autosaved to ``seurat_object.qs2``.
@@ -32,7 +34,7 @@ _sys_prompt_path = (
     .parent.parent.joinpath("prompts", "mutate_sys.md")
 )
 
-_MUTATE_TOOLS = ("mutate_meta", "run_r_code")
+_MUTATE_TOOLS = ("mutate_meta", "run_r_code", "write_artifact")
 
 graph = create_deep_agent(
     model=model,

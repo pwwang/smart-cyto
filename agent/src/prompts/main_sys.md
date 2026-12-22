@@ -254,14 +254,31 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   pseudobulk DE (`edgeR-QLF`), or enrichment with `run_r_code` (`FindMarkers`,
   `FindAllMarkers`, `FindConservedMarkers`, `enrichit`, …) is refused or
   misrouted — delegate it to `differential_agent` via `start_async_task`.
+- **Save text/data artifacts with `write_artifact`** — when you need to save
+  a small summary table, JSON note, or markdown/text file inside the session
+  (`.csv`, `.tsv`, `.json`, `.txt`, `.md`), call `write_artifact` with
+  `rel_path`, `content`, optional single-token `subdir` (default `"artifacts"`),
+  and optional `overwrite=True` to replace an existing file (default `False`).
+  It enforces session containment, rejects symlinks and disallowed extensions
+  (`.py`, `.R`, `.sh`, `.html`, `.qs2`, `.rds`, etc.), caps payloads at 10 MiB,
+  writes atomically, and returns `path`, `bytes`, `sha256`, `overwritten`, and
+  `object_modified: false`. Use `build_report` for HTML reports and the typed
+  stage tools for `.qs2` objects and pipeline outputs.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a
   metadata column, a quick statistic, a small filter (e.g.
   `aggregate(nCount_RNA ~ Group, data = seurat_obj@meta.data, FUN = mean)`).
   Prefer `call_seurat_function` / `call_scplotter_function` whenever a catalog
   function does the job. The Seurat object is `seurat_obj`; return a table or
-  vector rather than printing, and keep snippets short and read-only. It is
-  guarded (no file/system access), so a denied snippet comes back unexecuted
-  with the reason. Metadata **changes** go to `mutate_agent`, not here.
+  vector rather than printing, and keep snippets short and **strictly
+  read-only**. It is guarded: `data.table::fwrite` and all file writers
+  (`fwrite`, `write_csv`, `write_tsv`, `write_delim`, `write_lines`,
+  `write_file`, `write.csv`, `write.csv2`, `write.table`, `write.xlsx`,
+  `write`, `writeBin`, `writeChar`, `save`, `save.image`, `saveRDS`, `dump`,
+  `dput`, `sink`, `dir.create`, `file.create`, `file.copy`, `file.symlink`,
+  `file.link`, `file.append`, `cat(file=)`, `qsave`, `qs_save`, etc.) are
+  blocked — use `write_artifact` or the typed stage tools instead. A denied
+  snippet comes back unexecuted with the reason. Metadata **changes** go to
+  `mutate_agent`, not here.
 - **Pass the object** — the Seurat object persists across calls in the R daemon.
   Modifying functions (`NormalizeData`, `ScaleData`, `RunPCA`, etc.) update it
   in place and return a summary. You do NOT need to pass the object explicitly.
