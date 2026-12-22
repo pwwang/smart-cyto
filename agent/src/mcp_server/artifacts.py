@@ -121,9 +121,10 @@ def session_directory(session_id: str) -> Path:
     The id arrives as a path segment, so anything that could climb out of
     ``.smart-cyto`` or belongs to a different user is refused before joining.
     """
-    parts = Path(session_id).parts
-    if len(parts) != 1 or parts[0] in (".", ".."):
-        raise ArtifactError(404, "Session not found")
+    try:
+        utils.validate_session_id(session_id)
+    except ValueError:
+        raise ArtifactError(404, "Session not found") from None
     uid = identity.effective_user(session_id)
     if _session_belongs_to_other_user(session_id, uid):
         raise ArtifactError(404, "Session not found")

@@ -269,16 +269,21 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   `aggregate(nCount_RNA ~ Group, data = seurat_obj@meta.data, FUN = mean)`).
   Prefer `call_seurat_function` / `call_scplotter_function` whenever a catalog
   function does the job. The Seurat object is `seurat_obj`; return a table or
-  vector rather than printing, and keep snippets short and **strictly
-  read-only**. It is guarded: `data.table::fwrite` and all file writers
-  (`fwrite`, `write_csv`, `write_tsv`, `write_delim`, `write_lines`,
-  `write_file`, `write.csv`, `write.csv2`, `write.table`, `write.xlsx`,
-  `write`, `writeBin`, `writeChar`, `save`, `save.image`, `saveRDS`, `dump`,
-  `dput`, `sink`, `dir.create`, `file.create`, `file.copy`, `file.symlink`,
-  `file.link`, `file.append`, `cat(file=)`, `qsave`, `qs_save`, etc.) are
-  blocked — use `write_artifact` or the typed stage tools instead. A denied
-  snippet comes back unexecuted with the reason. Metadata **changes** go to
-  `mutate_agent`, not here.
+  vector rather than printing, and keep snippets short and read-only in
+  intent. It is guarded by a best-effort denylist that blocks the common file
+  writers (`data.table::fwrite`, `writeLines`, `write_csv`, `write_csv2`,
+  `write_tsv`, `write_delim`, `write_excel_csv`, `write_excel_csv2`,
+  `write_lines`, `write_file`, `write.csv`, `write.csv2`, `write.table`,
+  `write.xlsx`, `write.xlsx2`, `write.ftable`, `write`, `writeBin`,
+  `writeChar`, `save`, `save.image`, `saveRDS`, `write_rds`, `write_xlsx`,
+  `write_feather`, `write_parquet`, `ggsave`, graphics device writers
+  (`pdf(`, `png(`, `jpeg(`, `tiff(`, `bmp(`, `svg(`, `dev.print(`),
+  `capture.output`, `savehistory`, `dump`, `dput`, `sink`, `dir.create`,
+  `file.create`, `file.copy`, `file.symlink`, `file.link`, `file.append`,
+  `file(`, `cat(file=)`, `qsave`, `qs_save`, etc.). The denylist is
+  best-effort, not a sandbox — use `write_artifact` or the typed stage tools
+  to save outputs instead. A denied snippet comes back unexecuted with the
+  reason. Metadata **changes** go to `mutate_agent`, not here.
 - **Pass the object** — the Seurat object persists across calls in the R daemon.
   Modifying functions (`NormalizeData`, `ScaleData`, `RunPCA`, etc.) update it
   in place and return a summary. You do NOT need to pass the object explicitly.

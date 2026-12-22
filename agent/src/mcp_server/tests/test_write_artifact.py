@@ -4,11 +4,12 @@ import ast
 import asyncio
 import hashlib
 import os
+import uuid
 from pathlib import Path
 
 import pytest
 
-from src.mcp_server import main
+from src.mcp_server import artifacts, main, utils
 from src.mcp_server.utils import workdir
 
 pytestmark = pytest.mark.asyncio
@@ -170,6 +171,7 @@ async def test_write_artifact_rejects_missing_session_id(bad_session_id):
         "a\\..\\b.csv",
         "a\x00.csv",
         "a\n.csv",
+        "a\r.csv",
         "sub/",
         ".",
         "..",
@@ -273,21 +275,205 @@ async def test_write_artifact_rejects_oversized_payload(session_id):
     assert not (wdir / "artifacts").exists()
 
 
-async def test_write_artifact_rejects_invalid_arg_types(session_id):
-    bad_overwrite = await main.write_artifact(
+async def test_write_artifact_accepts_exact_size_limit(session_id):
+    limit = main.MAX_ARTIFACT_BYTES
+    exact = await main.write_artifact(
         session_id=session_id,
+        rel_path="exact.txt",
+        content="a" * limit,
+    )
+    assert exact["status"] == "success"
+    assert exact["bytes"] == limit
+    assert exact["object_modified"] is False
+
+    over = await main.write_artifact(
+        session_id=session_id,
+        rel_path="over.txt",
+        content="a" * (limit + 1),
+    )
+    assert over["status"] == "error"
+    assert over["object_modified"] is False
+
+    wdir = await workdir(session_id)
+    assert (wdir / "artifacts" / "exact.txt").stat().st_size == limit
+    assert not (wdir / "artifacts" / "over.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"session_id": None},
+        {"session_id": 123},
+        {"rel_path": 123},
+        {"subdir": []},
+        {"content": None},
+        {"overwrite": "yes"},
+        {"overwrite": "true"},
+    ],
+)
+async def test_write_artifact_rejects_invalid_arg_types(session_id, overrides):
+    args = {
+        "session_id": session_id,
+        "rel_path": "ok.txt",
+        "content": "hi",
+        "subdir": "artifacts",
+        "overwrite": False,
+    }
+    args.update(overrides)
+    result = await main.write_artifact(**args)  # type: ignore[arg-type]
+    assert result["status"] == "error"
+    assert result["object_modified"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_session_id",
+    [
+        "/tmp/x",
+        "../x",
+        "a/b",
+        "a\\b",
+        "..",
+        ".",
+        "bad\x00id",
+        "bad\nid",
+        "bad\rid",
+    ],
+)
+async def test_write_artifact_rejects_hostile_session_ids(
+    tmp_path, monkeypatch, bad_session_id
+):
+    async def _forbidden(*args, **kwargs):
+        raise AssertionError("workdir must not be called for a hostile session id")
+
+    monkeypatch.setattr(main, "workdir", _forbidden)
+    improvements = tmp_path / ".smart-cyto" / "improvements"
+
+    def _snapshot():
+        return {
+            p.relative_to(tmp_path)
+            for p in tmp_path.rglob("*")
+            if p not in {tmp_path, tmp_path / ".smart-cyto"}
+            and not p.is_relative_to(improvements)
+        }
+
+    before = _snapshot()
+
+    result = await main.write_artifact(
+        session_id=bad_session_id,
         rel_path="ok.txt",
         content="hi",
-        overwrite="true",  # type: ignore[arg-type]
     )
-    assert bad_overwrite["status"] == "error"
 
-    bad_content = await main.write_artifact(
-        session_id=session_id,
+    assert result["status"] == "error", bad_session_id
+    assert result["object_modified"] is False
+    assert _snapshot() == before
+
+
+async def test_write_artifact_accepts_uuid_session_id(tmp_path):
+    sid = str(uuid.uuid4())
+    result = await main.write_artifact(
+        session_id=sid,
         rel_path="ok.txt",
-        content=123,  # type: ignore[arg-type]
+        content="hi\n",
     )
-    assert bad_content["status"] == "error"
+    assert result["status"] == "success"
+    assert result["path"] == "artifacts/ok.txt"
+    target = tmp_path / ".smart-cyto" / sid / "artifacts" / "ok.txt"
+    assert target.read_text(encoding="utf-8") == "hi\n"
+
+
+@pytest.mark.parametrize(
+    "bad_session_id",
+    ["/tmp/x", "../x", "a/b", "a\\b", "..", ".", "bad\x00id"],
+)
+async def test_shared_session_id_guard_rejects_hostile(bad_session_id):
+    with pytest.raises(ValueError):
+        utils.session_dir(bad_session_id)
+    with pytest.raises(artifacts.ArtifactError):
+        artifacts.session_directory(bad_session_id)
+
+
+async def test_write_artifact_rejects_unpaired_surrogate_content(session_id):
+    result = await main.write_artifact(
+        session_id=session_id,
+        rel_path="bad.txt",
+        content="\ud800",
+    )
+    assert result["status"] == "error"
+    assert result["object_modified"] is False
+    wdir = await workdir(session_id)
+    assert not (wdir / "artifacts").exists()
+
+
+async def test_write_artifact_sets_delivered_file_mode_0644(session_id):
+    result = await main.write_artifact(
+        session_id=session_id,
+        rel_path="mode.txt",
+        content="ok\n",
+    )
+    assert result["status"] == "success"
+    wdir = await workdir(session_id)
+    target = wdir / "artifacts" / "mode.txt"
+    assert (target.stat().st_mode & 0o777) == 0o644
+
+
+async def test_write_artifact_no_overwrite_is_atomic_against_race(
+    session_id, monkeypatch
+):
+    wdir = await workdir(session_id)
+    base = wdir / "artifacts"
+    base.mkdir(parents=True)
+    target = base / "race.txt"
+    real_fdopen = os.fdopen
+    created = []
+
+    def _racing_fdopen(fd, *args, **kwargs):
+        if not created:
+            target.write_text("raced\n", encoding="utf-8")
+            created.append(True)
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(main.os, "fdopen", _racing_fdopen)
+    result = await main.write_artifact(
+        session_id=session_id,
+        rel_path="race.txt",
+        content="ours\n",
+    )
+
+    assert result["status"] == "error"
+    assert result["object_modified"] is False
+    assert "already exists" in result["content"]
+    assert target.read_text(encoding="utf-8") == "raced\n"
+    assert list(base.glob("*.tmp")) == []
+
+
+async def test_write_artifact_overwrite_true_replaces_racing_target(
+    session_id, monkeypatch
+):
+    wdir = await workdir(session_id)
+    base = wdir / "artifacts"
+    base.mkdir(parents=True)
+    target = base / "race.txt"
+    real_fdopen = os.fdopen
+    created = []
+
+    def _racing_fdopen(fd, *args, **kwargs):
+        if not created:
+            target.write_text("raced\n", encoding="utf-8")
+            created.append(True)
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(main.os, "fdopen", _racing_fdopen)
+    result = await main.write_artifact(
+        session_id=session_id,
+        rel_path="race.txt",
+        content="ours\n",
+        overwrite=True,
+    )
+
+    assert result["status"] == "success"
+    assert target.read_text(encoding="utf-8") == "ours\n"
+    assert list(base.glob("*.tmp")) == []
 
 
 async def test_write_artifact_rejects_symlink_subdir(session_id, tmp_path):

@@ -720,14 +720,26 @@ _R_CODE_DENYLIST: dict[str, str] = {
     "saveRDS(": r"\bsaveRDS\s*\(",
     "fwrite(": r"\bfwrite\s*\(",
     "write_*(file)": r"\bwrite_(?:csv|csv2|tsv|delim|excel_csv|excel_csv2|lines|file)\s*\(",
-    "write.*(file)": r"\bwrite\.(?:csv2|delim|xlsx|ftable)\s*\(",
+    "write.*(file)": r"\bwrite\.(?:csv2|delim|xlsx2?|ftable)\s*\(",
     "write(": r"\bwrite\s*\(",
     "writeBin/writeChar(": r"\bwrite(?:Bin|Char)\s*\(",
     "save(": r"\bsave(?:\.image)?\s*\(",
     "dump/dput(": r"\b(?:dump|dput)\s*\(",
     "sink(": r"\bsink\s*\(",
     "dir.create/file.*(": r"\b(?:dir\.create|file\.(?:create|copy|symlink|link|append))\s*\(",
-    "cat(file=)": r"\bcat\s*\([^)]*\bfile\s*=",
+    # The regex handles shallow nesting and quoted strings; _has_cat_file_write
+    # is the authoritative quote-aware balanced scanner for this entry (see
+    # _check_r_code) and is mirrored in run_code.R.
+    "cat(file=)": r"""\bcat\s*\((?:(?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\((?:(?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\((?:(?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\((?:(?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\((?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\))*\))*\))*\))*\bfile\s*=(?!=)""",
+    "capture.output(": r"\bcapture\.output\s*\(",
+    "write_rds(": r"\bwrite_rds\s*\(",
+    "write_xlsx(": r"\bwrite_xlsx\s*\(",
+    "ggsave(": r"\bggsave\s*\(",
+    "graphics device(": r"\b(?:pdf|png|jpe?g|tiff|bmp|svg|dev\.print)\s*\(",
+    "savehistory(": r"\bsavehistory\s*\(",
+    "write_feather(": r"\bwrite_feather\s*\(",
+    "write_parquet(": r"\bwrite_parquet\s*\(",
+    "file(": r"\bfile\s*\(",
     "qsave/qs_save(": r"\b(?:qsave|qs_save)\s*\(",
     "Sys.setenv(": r"\bSys\.setenv\s*\(",
     "options(": r"\boptions\s*\(",
@@ -765,15 +777,120 @@ _FILE_WRITE_GUARDS = frozenset({
     "sink(",
     "dir.create/file.*(",
     "cat(file=)",
+    "capture.output(",
+    "write_rds(",
+    "write_xlsx(",
+    "ggsave(",
+    "graphics device(",
+    "savehistory(",
+    "write_feather(",
+    "write_parquet(",
+    "file(",
     "qsave/qs_save(",
-    "file writes",
 })
+
+
+def _skip_r_string(code: str, i: int) -> int:
+    """Return the index just past the R string literal starting at ``i``."""
+    quote = code[i]
+    n = len(code)
+    i += 1
+    while i < n:
+        if code[i] == "\\":
+            i += 2
+            continue
+        if code[i] == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _is_r_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "._"
+
+
+def _cat_args_have_file(code: str, i: int) -> bool:
+    """Scan a ``cat(`` argument list for a top-level ``file =`` argument."""
+    n = len(code)
+    depth = 1
+    while i < n:
+        ch = code[i]
+        if ch in ('"', "'", "`"):
+            i = _skip_r_string(code, i)
+            continue
+        if ch == "#":
+            nl = code.find("\n", i)
+            if nl == -1:
+                return False
+            i = nl + 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return False
+            continue
+        if (
+            depth == 1
+            and ch == "f"
+            and code.startswith("file", i)
+            and (i == 0 or not _is_r_ident_char(code[i - 1]))
+            and (i + 4 >= n or not _is_r_ident_char(code[i + 4]))
+        ):
+            j = i + 4
+            while j < n and code[j].isspace():
+                j += 1
+            if (
+                j < n
+                and code[j] == "="
+                and (j + 1 >= n or code[j + 1] != "=")
+            ):
+                return True
+        i += 1
+    return False
+
+
+def _has_cat_file_write(code: str) -> bool:
+    """Quote-aware balanced scan for ``cat(..., file = ...)`` at any depth."""
+    if not re.search(r"\bcat\s*\(", code):
+        return False
+    n = len(code)
+    i = 0
+    while i < n:
+        ch = code[i]
+        if ch in ('"', "'", "`"):
+            i = _skip_r_string(code, i)
+            continue
+        if ch == "#":
+            nl = code.find("\n", i)
+            if nl == -1:
+                return False
+            i = nl + 1
+            continue
+        if (
+            ch == "c"
+            and code.startswith("cat", i)
+            and (i == 0 or not _is_r_ident_char(code[i - 1]))
+        ):
+            j = i + 3
+            while j < n and code[j].isspace():
+                j += 1
+            if j < n and code[j] == "(" and _cat_args_have_file(code, j + 1):
+                return True
+        i += 1
+    return False
 
 
 def _check_r_code(code: str) -> str | None:
     """Return the name of the first denied pattern matched, or None."""
     for name, pattern in _R_CODE_DENYLIST.items():
         if re.search(pattern, code):
+            return name
+        if name == "cat(file=)" and _has_cat_file_write(code):
             return name
     return None
 
@@ -855,7 +972,7 @@ def _r_code_enabled() -> bool:
 @mcp.tool()
 @recorded_tool("run_r_code")
 async def run_r_code(code: str = "", session_id: str = "") -> dict:
-    """Run a short, read-only R snippet against the session's Seurat object.
+    """Run a short, guarded R snippet against the session's Seurat object.
 
     A **fallback** for what the catalog tools cannot express — summarising or
     filtering a metadata column, computing a quick statistic, inspecting the
@@ -918,12 +1035,13 @@ async def run_r_code(code: str = "", session_id: str = "") -> dict:
     denied = _check_r_code(code)
     if denied:
         hint = (
-            "run_r_code is strictly read-only — use `write_artifact` to save "
-            "text/data files (.csv, .tsv, .json, .txt, .md) inside the session, "
-            "or a typed stage tool for analysis outputs (.qs2, HTML reports)."
+            "run_r_code's denylist is best-effort and blocks the common file "
+            "writers — use `write_artifact` to save text/data files (.csv, "
+            ".tsv, .json, .txt, .md) inside the session, or a typed stage tool "
+            "for analysis outputs (.qs2, HTML reports)."
             if denied in _FILE_WRITE_GUARDS
-            else "This is a guard, not a sandbox — use a catalog function, "
-            "`write_artifact`, or a typed stage tool instead."
+            else "This is a guard, not a sandbox — use a catalog function or a "
+            "typed stage tool instead."
         )
         return {
             "status": "error",
@@ -2590,8 +2708,17 @@ def _write_artifact_error(msg: str) -> dict:
     return {"status": "error", "content": msg, "object_modified": False}
 
 
-def _write_bytes_atomic(target: Path, payload: bytes) -> None:
-    """Atomically write ``payload`` into ``target`` via a sibling temp file."""
+def _write_bytes_atomic(
+    target: Path, payload: bytes, *, overwrite: bool = False
+) -> None:
+    """Atomically write ``payload`` into ``target`` via a sibling temp file.
+
+    ``overwrite=True`` commits with ``os.replace``. With ``overwrite=False``
+    the final step is ``os.link``, which fails atomically with
+    ``FileExistsError`` if the target appeared while the temp file was being
+    written — there is no check-then-replace race. The temp name is removed
+    in all outcomes; the delivered file gets mode ``0o644`` before commit.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
@@ -2602,10 +2729,13 @@ def _write_bytes_atomic(target: Path, payload: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
-        os.replace(tmp_path, target)
-    except Exception:
+        os.chmod(tmp_path, 0o644)
+        if overwrite:
+            os.replace(tmp_path, target)
+        else:
+            os.link(tmp_path, target)
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
 
 
 @mcp.tool()
@@ -2642,6 +2772,13 @@ async def write_artifact(
     if not isinstance(session_id, str) or not session_id.strip():
         return _write_artifact_error(
             "`session_id` is required. It was provided in your task description."
+        )
+    try:
+        validated_session_id = utils.validate_session_id(session_id.strip())
+    except ValueError:
+        return _write_artifact_error(
+            "`session_id` must be a single safe path segment (no '/', '\\', "
+            "'..', drive prefixes, or control characters)."
         )
     if not isinstance(rel_path, str):
         return _write_artifact_error("`rel_path` must be a string.")
@@ -2686,13 +2823,18 @@ async def write_artifact(
             f"Allowed extensions: {allowed}."
         )
 
-    payload = content.encode("utf-8")
+    try:
+        payload = content.encode("utf-8")
+    except UnicodeEncodeError:
+        return _write_artifact_error(
+            "`content` must be valid UTF-8 text (unpaired surrogate found)."
+        )
     if len(payload) > MAX_ARTIFACT_BYTES:
         return _write_artifact_error(
             f"Payload is {len(payload)} bytes (UTF-8); maximum is {MAX_ARTIFACT_BYTES} bytes."
         )
 
-    wdir_root = (await workdir(session_id.strip())).resolve()
+    wdir_root = (await workdir(validated_session_id)).resolve()
     base_unres = wdir_root / subdir
     if base_unres.is_symlink():
         return _write_artifact_error(f"`subdir` '{subdir}' cannot be a symlink.")
@@ -2729,7 +2871,13 @@ async def write_artifact(
         )
 
     try:
-        await asyncio.to_thread(_write_bytes_atomic, target, payload)
+        await asyncio.to_thread(
+            _write_bytes_atomic, target, payload, overwrite=overwrite
+        )
+    except FileExistsError:
+        return _write_artifact_error(
+            f"Artifact '{rel_session_path}' already exists; pass overwrite=True to replace it."
+        )
     except Exception as e:
         return _write_artifact_error(
             f"Failed to write artifact '{rel_session_path}': {type(e).__name__}: {e}"

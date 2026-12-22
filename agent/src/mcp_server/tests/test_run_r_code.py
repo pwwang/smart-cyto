@@ -4,6 +4,7 @@ Needs R plus `Seurat` (and `biopipen.utils` for the qs2 path); skipped when
 either is missing, like the rest of the suite skips without RSQLite/DBI.
 """
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -207,6 +208,7 @@ _NEW_WRITER_SNIPPETS = [
     'write.csv2(df, "x.csv")',
     'write.delim(df, "x.txt")',
     'write.xlsx(df, "x.xlsx")',
+    'write.xlsx2(df, "x.xlsx")',
     'write.ftable(ft, "x.txt")',
     'write(x, "f")',
     'writeBin(raw(1), "f")',
@@ -228,21 +230,59 @@ _NEW_WRITER_SNIPPETS = [
     'qs2::qs_save(obj, "f")',
 ]
 
+_NESTED_CAT_FILE_SNIPPETS = [
+    'cat(paste("a", "b"), file = "x.txt")',
+    'cat(paste0(x, "\\n"), file="x.txt")',
+    'cat(sprintf("%s\\n", x), file="x.txt")',
+    'cat(paste(c("x"), collapse="\\n"), file = out)',
+    'cat(")", file="x.txt")',
+    'cat(\n  paste(\n    "a",\n    "b"\n  ),\n  file = "x.txt"\n)',
+    'cat(paste0(format(sprintf("%s", x)), collapse = ","), file = out)',
+    'cat(f(g(h(i(j(k(1)))))), file = out)',
+]
 
-async def test_new_writer_patterns_rejected_by_python_guard(session_id, spy_daemon):
-    """P2: fwrite and all other file writers are blocked before the daemon."""
-    for snippet in _NEW_WRITER_SNIPPETS:
-        result = await main.run_r_code(code=snippet, session_id=session_id)
-        assert result["executed"] is False, snippet
-        assert result["guard"], snippet
-        assert "write_artifact" in result["content"], snippet
-    assert spy_daemon == []
+_COMMON_WRITER_SNIPPETS = [
+    'capture.output(1:3, file = "x.txt")',
+    'capture.output(1:3)',
+    'readr::write_rds(df, "x.rds")',
+    'write_rds(df, "x.rds")',
+    'writexl::write_xlsx(df, "x.xlsx")',
+    'write_xlsx(df, "x.xlsx")',
+    'ggsave("x.png")',
+    'pdf("x.pdf")',
+    'png("x.png"); plot(1)',
+    'jpeg("x.jpg")',
+    'jpg("x.jpg")',
+    'tiff("x.tiff")',
+    'bmp("x.bmp")',
+    'svg("x.svg")',
+    'dev.print(pdf, "x.pdf")',
+    'savehistory("x")',
+    'feather::write_feather(df, "x.feather")',
+    'arrow::write_parquet(df, "x.parquet")',
+    'con <- file("x.txt", "w")',
+    'file("x.txt", "w")',
+]
+
+_WRITER_SNIPPETS = (
+    _NEW_WRITER_SNIPPETS + _NESTED_CAT_FILE_SNIPPETS + _COMMON_WRITER_SNIPPETS
+)
+
+_ALLOWED_SNIPPETS = [
+    'cat("hello from cat\\n")',
+    'cat(paste("a", "b"), "\\n")',
+    'cat("file=1")',
+    'cat(x, file == 1)',
+    'print(1:3)',
+    'table(seurat_obj$Group)',
+    'file.path("a", "b")',
+    'read.csv("meta.tsv")',
+    'overwrite_flag <- TRUE; overwrite_flag',
+    'autosave <- 1; autosave',
+]
 
 
-def test_new_writer_patterns_rejected_by_r_guard():
-    """Defense in depth: smartcyto_run_code_denied matches every new writer."""
-    import json
-
+def _r_guard_hits(snippets):
     r_expr = (
         f"source('{RUN_CODE_R}'); "
         "snippets <- jsonlite::fromJSON(readLines('stdin', warn = FALSE)); "
@@ -251,39 +291,117 @@ def test_new_writer_patterns_rejected_by_r_guard():
     )
     proc = subprocess.run(
         ["Rscript", "-e", r_expr],
-        input=json.dumps(_NEW_WRITER_SNIPPETS),
+        input=json.dumps(snippets),
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
-    results = json.loads(proc.stdout)
+    return json.loads(proc.stdout)
+
+
+async def test_new_writer_patterns_rejected_by_python_guard(session_id, spy_daemon):
+    """P2: fwrite and all other common file writers are blocked before the daemon."""
+    for snippet in _WRITER_SNIPPETS:
+        result = await main.run_r_code(code=snippet, session_id=session_id)
+        assert result["executed"] is False, snippet
+        assert result["guard"], snippet
+        assert "write_artifact" in result["content"], snippet
+    assert spy_daemon == []
+
+
+@pytest.mark.parametrize("snippet", _NESTED_CAT_FILE_SNIPPETS)
+async def test_nested_cat_file_rejected_by_python_guard(
+    session_id, spy_daemon, snippet
+):
+    result = await main.run_r_code(code=snippet, session_id=session_id)
+    assert result["executed"] is False, snippet
+    assert result["guard"] == "cat(file=)", snippet
+    assert "best-effort" in result["content"], snippet
+    assert "write_artifact" in result["content"], snippet
+    assert spy_daemon == []
+
+
+async def test_writer_denial_mentions_best_effort_and_write_artifact(
+    session_id, spy_daemon
+):
+    result = await main.run_r_code(
+        code='cat("hi", file="f")', session_id=session_id
+    )
+    assert result["executed"] is False
+    assert result["guard"] == "cat(file=)"
+    assert "best-effort" in result["content"]
+    assert "write_artifact" in result["content"]
+    assert spy_daemon == []
+
+
+@pytest.mark.parametrize("snippet", ["x[[1]] <- 2", "x <<- 1"])
+async def test_assignment_denial_does_not_suggest_write_artifact(
+    session_id, spy_daemon, snippet
+):
+    result = await main.run_r_code(code=snippet, session_id=session_id)
+    assert result["executed"] is False, snippet
+    assert result["guard"] == "file writes", snippet
+    assert "write_artifact" not in result["content"], snippet
+    assert "not a sandbox" in result["content"], snippet
+    assert spy_daemon == []
+
+
+@pytest.mark.parametrize("snippet", _ALLOWED_SNIPPETS)
+async def test_allowed_snippets_pass_python_guard(snippet):
+    assert main._check_r_code(snippet) is None, snippet
+
+
+def test_new_writer_patterns_rejected_by_r_guard():
+    """Defense in depth: smartcyto_run_code_denied matches every writer."""
+    results = _r_guard_hits(_WRITER_SNIPPETS)
     missed = [
-        snippet for snippet, hits in zip(_NEW_WRITER_SNIPPETS, results) if not hits
+        snippet for snippet, hits in zip(_WRITER_SNIPPETS, results) if not hits
     ]
     assert missed == [], f"R guard missed: {missed}"
 
-    allowed = [
-        'cat("hello from cat\\n")',
-        'cat(paste("a", "b"), "\\n")',
-        'print(1:3)',
-        'table(seurat_obj$Group)',
-        'overwrite_flag <- TRUE; overwrite_flag',
-        'autosave <- 1; autosave',
+    nested_hits = _r_guard_hits(_NESTED_CAT_FILE_SNIPPETS)
+    for snippet, hits in zip(_NESTED_CAT_FILE_SNIPPETS, nested_hits):
+        assert "cat(file=)" in hits, (snippet, hits)
+
+    ok_results = _r_guard_hits(_ALLOWED_SNIPPETS)
+    false_pos = [
+        (snippet, hits)
+        for snippet, hits in zip(_ALLOWED_SNIPPETS, ok_results)
+        if hits
     ]
-    proc_ok = subprocess.run(
+    assert false_pos == [], f"R guard false positives: {false_pos}"
+
+
+def test_python_and_r_denylists_are_in_parity():
+    r_expr = (
+        f"source('{RUN_CODE_R}'); "
+        "cat(jsonlite::toJSON(as.list(smartcyto_run_code_denylist), auto_unbox = TRUE))"
+    )
+    proc = subprocess.run(
         ["Rscript", "-e", r_expr],
-        input=json.dumps(allowed),
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert proc_ok.returncode == 0, proc_ok.stderr
-    ok_results = json.loads(proc_ok.stdout)
-    false_pos = [
-        (snippet, hits) for snippet, hits in zip(allowed, ok_results) if hits
-    ]
-    assert false_pos == [], f"R guard false positives: {false_pos}"
+    assert proc.returncode == 0, proc.stderr
+    r_denylist = json.loads(proc.stdout)
+    py_denylist = main._R_CODE_DENYLIST
+
+    assert set(py_denylist) - set(r_denylist) == {
+        ".GlobalEnv",
+        "relative path",
+        "absolute path",
+        "source(abs)",
+    }
+    assert set(r_denylist) - set(py_denylist) == {"source(/ or ~)"}
+    shared = set(py_denylist) & set(r_denylist)
+    mismatched = {
+        key: (py_denylist[key], r_denylist[key])
+        for key in shared
+        if py_denylist[key] != r_denylist[key]
+    }
+    assert mismatched == {}
 
 
 async def test_r_side_recheck_rejects_fwrite_via_daemon(session_id):

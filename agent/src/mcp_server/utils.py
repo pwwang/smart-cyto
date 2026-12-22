@@ -26,6 +26,31 @@ PREVIEW_ROWS = 10
 # ---------------------------------------------------------------------------
 
 
+def validate_session_id(session_id: str) -> str:
+    """Validate ``session_id`` is a single safe path segment.
+
+    Session ids become directory names under ``.smart-cyto``; anything that
+    could climb out or redirect the containment root (empty values, ``.``,
+    ``..``, path separators, drive prefixes, NUL/control characters) is
+    refused before it is ever joined to the user's root.
+    """
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or "/" in session_id
+        or "\\" in session_id
+        or any(ch in session_id for ch in ("\x00", "\n", "\r"))
+        or re.match(r"^[A-Za-z]:", session_id)
+    ):
+        raise ValueError(f"Invalid session id: {session_id!r}")
+    if session_id in (".", ".."):
+        raise ValueError(f"Invalid session id: {session_id!r}")
+    parts = Path(session_id).parts
+    if len(parts) != 1 or parts[0] in (".", ".."):
+        raise ValueError(f"Invalid session id: {session_id!r}")
+    return session_id
+
+
 async def workdir(session_id: str) -> Path:
     """Return and ensure the session working directory exists under the active user's root."""
     d = session_dir(session_id)
@@ -37,6 +62,7 @@ def session_dir(session_id: str) -> Path:
     """The session working directory without creating it (sync readers)."""
     from src.mcp_server import identity
 
+    validate_session_id(session_id)
     uid = identity.effective_user(session_id)
     return identity.user_root(uid) / ".smart-cyto" / session_id
 
