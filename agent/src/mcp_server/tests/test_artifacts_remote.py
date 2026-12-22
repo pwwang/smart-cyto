@@ -294,21 +294,55 @@ def test_every_status_is_forwarded_verbatim(client, remote, no_local_walk):
         assert res.content == b"from the remote"
 
 
-def test_has_files_comes_from_the_remote_listing(client, remote, monkeypatch, no_local_walk):
+def test_has_files_comes_from_the_remote_exists_probe(client, remote, monkeypatch, no_local_walk):
     monkeypatch.setattr(
         session_server, "list_sessions",
         lambda limit, offset: [{"thread_id": "with"}, {"thread_id": "empty"}],
     )
-    remote.routes["/artifacts/with"] = (
-        200, {"content-type": "application/json"}, b'[{"name": "samples.tsv"}]'
+    remote.routes["/artifacts/with/exists"] = (
+        200, {"content-type": "application/json"}, b'{"has_files": true}'
     )
-    remote.routes["/artifacts/empty"] = (200, {"content-type": "application/json"}, b"[]")
+    remote.routes["/artifacts/empty/exists"] = (
+        200, {"content-type": "application/json"}, b'{"has_files": false}'
+    )
 
     rows = client.get("/sessions").json()
 
     assert [r["has_files"] for r in rows] == [True, False], remote.urls
     assert remote.urls == [
+        "http://mcp.test/main/artifacts/with/exists",
+        "http://mcp.test/main/artifacts/empty/exists",
+    ]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_has_files_falls_back_to_listing_on_missing_exists_route(
+    client, remote, monkeypatch, no_local_walk, status
+):
+    monkeypatch.setattr(
+        session_server, "list_sessions",
+        lambda limit, offset: [{"thread_id": "with"}, {"thread_id": "empty"}],
+    )
+    remote.routes["/artifacts/with/exists"] = (
+        status, {"content-type": "application/json"}, b'{"detail": "unavailable"}'
+    )
+    remote.routes["/artifacts/empty/exists"] = (
+        status, {"content-type": "application/json"}, b'{"detail": "unavailable"}'
+    )
+    remote.routes["/artifacts/with"] = (
+        200, {"content-type": "application/json"}, b'[{"name": "samples.tsv"}]'
+    )
+    remote.routes["/artifacts/empty"] = (
+        200, {"content-type": "application/json"}, b"[]"
+    )
+
+    rows = client.get("/sessions").json()
+
+    assert [r["has_files"] for r in rows] == [True, False], remote.urls
+    assert remote.urls == [
+        "http://mcp.test/main/artifacts/with/exists",
         "http://mcp.test/main/artifacts/with",
+        "http://mcp.test/main/artifacts/empty/exists",
         "http://mcp.test/main/artifacts/empty",
     ]
 
@@ -386,8 +420,25 @@ def mcp_client(local_dir):
 
 def test_routes_sit_under_the_mount_path(mcp_client):
     paths = {route.path for route in main.mcp.streamable_http_app().routes}
-    assert {"/main/resource/{path:path}", "/main/artifacts/{session_id}",
-            "/main/artifacts/{session_id}/preview"} <= paths
+    assert {
+        "/main/resource/{path:path}",
+        "/main/artifacts/{session_id}",
+        "/main/artifacts/{session_id}/exists",
+        "/main/artifacts/{session_id}/preview",
+    } <= paths
+
+
+def test_route_exists_checks_populated_empty_and_missing_sessions(mcp_client, local_dir):
+    (local_dir.parent / "empty").mkdir()
+
+    populated = mcp_client.get("/main/artifacts/sess-1/exists")
+    assert (populated.status_code, populated.json()) == (200, {"has_files": True})
+
+    empty = mcp_client.get("/main/artifacts/empty/exists")
+    assert (empty.status_code, empty.json()) == (200, {"has_files": False})
+
+    missing = mcp_client.get("/main/artifacts/nope/exists")
+    assert (missing.status_code, missing.json()) == (200, {"has_files": False})
 
 
 def test_route_listing_is_the_local_listing(mcp_client, local):

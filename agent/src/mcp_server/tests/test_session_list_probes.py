@@ -47,9 +47,29 @@ class RecordingTransport(httpx.AsyncBaseTransport):
             if self.fail:
                 raise httpx.ConnectError("connection refused", request=request)
             await asyncio.sleep(self.delay)
+            if request.url.path.endswith("/exists"):
+                return httpx.Response(200, json={"has_files": False})
             return httpx.Response(200, json=[])
         finally:
             self.in_flight -= 1
+
+
+class FallbackFailureTransport(httpx.AsyncBaseTransport):
+    """Returns 404 on /exists, then fails or hangs on the listing fallback."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.urls: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.urls.append(str(request.url))
+        if request.url.path.endswith("/exists"):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        if self.mode == "error":
+            raise httpx.ConnectError("connection refused", request=request)
+        timeouts = [v for v in (request.extensions.get("timeout") or {}).values() if v]
+        await asyncio.sleep((max(timeouts) if timeouts else 10) + 0.5)
+        return httpx.Response(200, json=[])
 
 
 class HangingTransport(httpx.AsyncBaseTransport):
@@ -135,3 +155,40 @@ def test_a_hanging_probe_times_out_shortly(client, monkeypatch):
     assert len(rows) == 3
     assert all(r["has_files"] is False for r in rows)
     assert len(transport.urls) == 1
+
+
+def test_remote_probes_allow_more_than_ten_in_flight(client, monkeypatch):
+    monkeypatch.setattr(
+        session_server, "list_sessions", lambda limit, offset: _rows(20)
+    )
+    transport = RecordingTransport(delay=0.1)
+    _point_at(monkeypatch, transport)
+
+    rows = client.get("/sessions").json()
+
+    assert len(rows) == 20
+    assert all(r["has_files"] is False for r in rows)
+    assert transport.max_in_flight > 10
+
+
+@pytest.mark.parametrize("mode", ["error", "hang"])
+def test_fallback_failure_marks_hub_unreachable_and_short_circuits(
+    client, monkeypatch, mode
+):
+    monkeypatch.setattr(
+        session_server, "list_sessions", lambda limit, offset: _rows(3)
+    )
+    transport = FallbackFailureTransport(mode=mode)
+    _point_at(monkeypatch, transport)
+
+    start = time.monotonic()
+    rows = client.get("/sessions").json()
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 5.0
+    assert len(rows) == 3
+    assert all(r["has_files"] is False for r in rows)
+    assert transport.urls == [
+        "http://mcp.test/main/artifacts/s0/exists",
+        "http://mcp.test/main/artifacts/s0",
+    ]

@@ -887,37 +887,66 @@ def _remote_identity_headers(request: Request | None, user_id: str) -> dict[str,
 
 
 _PROBE_TIMEOUT_S = 2.0
-_PROBE_CONCURRENCY = 10
+_PROBE_CONCURRENCY = 32
 
 
 async def _probe_has_files_remote(
     session_id: str,
     request: Request | None = None,
     user_id: str = users.LOCAL_USER_ID,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[bool, bool]:
-    """Return ``(has_files, unreachable)`` for one remote listing probe.
+    """Return ``(has_files, unreachable)`` for one remote existence probe.
 
-    ``unreachable`` is True when the request failed before any HTTP response
-    (connection error, timeout) — the signal that the hub is down. A non-200
-    answer is just "no files", not an unreachable hub.
+    Hits ``GET {REMOTE}/artifacts/{session_id}/exists`` first (a cheap
+    top-level ``iterdir()`` check returning ``{"has_files": bool}``). When the
+    hub answers ``404`` or ``405`` (for instance, before the hub is
+    redeployed), falls back to ``GET {REMOTE}/artifacts/{session_id}`` on the
+    same client.
+
+    ``unreachable`` is True when either request fails before any HTTP response
+    (connection error, timeout) — the signal that the hub is down. Any other
+    non-200 answer or malformed JSON is just "no files", not an unreachable
+    hub.
     """
+    if client is None:
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S) as local_client:
+            return await _probe_has_files_remote(
+                session_id, request, user_id, client=local_client
+            )
     try:
         headers = _remote_identity_headers(request, user_id)
-        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S) as client:
-            # wait_for bounds the probe even when a transport ignores the
-            # client timeout (e.g. a stalled stub).
-            res = await asyncio.wait_for(
+        # wait_for bounds the probe even when a transport ignores the
+        # client timeout (e.g. a stalled stub).
+        res = await asyncio.wait_for(
+            client.get(f"{REMOTE}/artifacts/{session_id}/exists", headers=headers),
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except Exception:
+        return False, True
+    if res.status_code == 200:
+        try:
+            body = res.json()
+        except Exception:
+            return False, False
+        if isinstance(body, dict) and "has_files" in body:
+            return bool(body["has_files"]), False
+        return False, False
+    if res.status_code in (404, 405):
+        try:
+            fallback = await asyncio.wait_for(
                 client.get(f"{REMOTE}/artifacts/{session_id}", headers=headers),
                 timeout=_PROBE_TIMEOUT_S,
             )
-    except Exception:
-        return False, True
-    if res.status_code != 200:
-        return False, False
-    try:
-        return bool(res.json()), False
-    except Exception:
-        return False, False
+        except Exception:
+            return False, True
+        if fallback.status_code != 200:
+            return False, False
+        try:
+            return bool(fallback.json()), False
+        except Exception:
+            return False, False
+    return False, False
 
 
 async def _session_has_files_remote(
@@ -925,10 +954,10 @@ async def _session_has_files_remote(
     request: Request | None = None,
     user_id: str = users.LOCAL_USER_ID,
 ) -> bool:
-    """`_session_has_files` on the MCP server, via one-line listings.
+    """`_session_has_files` on the MCP server, via ``/exists`` with listing fallback.
 
-    Remote listings are always 200 (an unknown session is an empty list), so
-    something listed is the answer; a failed request is said to have none.
+    Queries ``/artifacts/{session_id}/exists`` (falling back to the full
+    listing on ``404``/``405``); a failed request is said to have no files.
     """
     has_files, _unreachable = await _probe_has_files_remote(
         session_id, request, user_id
@@ -967,36 +996,37 @@ async def handle_list_sessions(request: Request):
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
 
     if REMOTE:
-        # Probe the first row alone: if that fails at the transport level the
-        # hub is unreachable, and the rest get False without spawning a
-        # timeout's worth of requests. The state is per-request, so the next
-        # /sessions call probes again once the hub is back.
-        first = rows[0]
-        has_files, unreachable = await _probe_has_files_remote(
-            first["thread_id"], request, user_id
-        )
-        first["has_files"] = has_files
-        if unreachable:
-            for row in rows[1:]:
-                row["has_files"] = False
-            return JSONResponse(rows)
-
-        stop = False
-
-        async def probe(row: dict) -> None:
-            nonlocal stop
-            async with sem:
-                if stop:
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S) as client:
+            # Probe the first row alone: if that fails at the transport level the
+            # hub is unreachable, and the rest get False without spawning a
+            # timeout's worth of requests. The state is per-request, so the next
+            # /sessions call probes again once the hub is back.
+            first = rows[0]
+            has_files, unreachable = await _probe_has_files_remote(
+                first["thread_id"], request, user_id, client=client
+            )
+            first["has_files"] = has_files
+            if unreachable:
+                for row in rows[1:]:
                     row["has_files"] = False
-                    return
-                has_files, unreachable = await _probe_has_files_remote(
-                    row["thread_id"], request, user_id
-                )
-                row["has_files"] = has_files
-                if unreachable:
-                    stop = True
+                return JSONResponse(rows)
 
-        await asyncio.gather(*(probe(row) for row in rows[1:]))
+            stop = False
+
+            async def probe(row: dict) -> None:
+                nonlocal stop
+                async with sem:
+                    if stop:
+                        row["has_files"] = False
+                        return
+                    has_files, unreachable = await _probe_has_files_remote(
+                        row["thread_id"], request, user_id, client=client
+                    )
+                    row["has_files"] = has_files
+                    if unreachable:
+                        stop = True
+
+            await asyncio.gather(*(probe(row) for row in rows[1:]))
     else:
         async def probe_local(row: dict) -> None:
             async with sem:

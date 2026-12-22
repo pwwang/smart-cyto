@@ -503,6 +503,11 @@ def register_routes(mcp: FastMCP) -> None:
         except ArtifactError as e:
             return JSONResponse({"detail": e.detail}, status_code=e.status_code)
 
+    @mcp.custom_route(prefix + "/artifacts/{session_id}/exists", methods=["GET"])
+    async def artifacts_exists(request: Request) -> Response:
+        has_files = await asyncio.to_thread(has_artifacts, request.path_params["session_id"])
+        return JSONResponse({"has_files": has_files})
+
     @mcp.custom_route(prefix + "/artifacts/{session_id}/preview", methods=["GET"])
     async def preview(request: Request) -> Response:
         try:
