@@ -178,11 +178,50 @@ smartcyto_merge_samples <- function(object_list) {
   obj
 }
 
+# Sample labels for LoadSeuratSamples, always a character vector.
+#
+# The daemon hands `samples` over as a list (a JSON array) or NULL when the
+# caller omitted it. LoadSeuratSamples defaults NULL to meta$Sample, which
+# leaves numeric-looking labels ("71") as integers and passes one to
+# CreateSeuratObject(project = sam) — rejecting a non-character project.name.
+# Coerce explicit labels to character and derive omitted ones from meta the
+# same way, as character. Ordinary string labels pass through unchanged.
+smartcyto_sample_labels <- function(meta, samples = NULL) {
+  meta_labels <- if (inherits(meta, "Seurat")) {
+    meta@meta.data$Sample
+  } else {
+    as.data.frame(meta)$Sample
+  }
+  if (is.null(samples) || length(samples) == 0L) {
+    return(as.character(meta_labels))
+  }
+  as.character(unlist(samples))
+}
+
 # Load the named sample into .GlobalEnv as `seurat_obj` (merging the samples
 # if there are several) and save it — the load stage, without QC. QC is
 # smartcyto_run_qc (stage_tools.R), run on the merged object.
 # Returns FALSE when no sample produced data, so the tool can report why.
-smartcyto_load_seurat <- function(meta, qs2_file, samples, ...) {
+smartcyto_load_seurat <- function(meta, qs2_file, samples = NULL, ...) {
+  meta_samples <- is.null(samples) || length(samples) == 0L
+  samples <- smartcyto_sample_labels(meta, samples)
+  # Keep meta's Sample labels character too, so the `meta$Sample == sam`
+  # comparisons and the copied metadata stay string-typed for numeric-looking
+  # labels rather than integer columns.
+  if (inherits(meta, "Seurat")) {
+    if ("Sample" %in% colnames(meta@meta.data)) {
+      meta@meta.data$Sample <- as.character(meta@meta.data$Sample)
+    }
+    # Mirror LoadSeuratSamples' own dedupe of meta-derived Seurat labels.
+    if (meta_samples) {
+      samples <- unique(samples)
+    }
+  } else {
+    meta <- as.data.frame(meta)
+    if ("Sample" %in% colnames(meta)) {
+      meta$Sample <- as.character(meta$Sample)
+    }
+  }
   object_list <- biopipen.utils::LoadSeuratSamples(
     meta, samples = samples, ...
   )

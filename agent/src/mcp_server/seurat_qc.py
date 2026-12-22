@@ -314,11 +314,29 @@ async def load_seurat(
     wdir = await workdir(session_id)
     qs2_file = wdir / "seurat_object.qs2"
 
+    # `samples=[]` means the whole table. Enumerate its Sample labels here as
+    # text (the table was read with Sample as str) instead of sending JSON
+    # null: R's LoadSeuratSamples would then default to meta$Sample, which
+    # read.csv parses as integer for numeric-looking labels ("71") and
+    # passes to CreateSeuratObject(project = ...), rejecting a non-character
+    # name.
+    if named_samples:
+        load_samples = named_samples
+    elif "Sample" in table.columns:
+        load_samples = [
+            str(s) for s in table["Sample"].tolist()
+            if pd.notna(s) and str(s).strip()
+        ]
+    else:
+        load_samples = []
+
     # Reading the table is the load's business (biopipen does it anyway);
-    # from here on the stage helpers own the object and its qs2 file.
+    # from here on the stage helpers own the object and its qs2 file. Read
+    # Sample as text so labels like "71" or "02" keep their string form.
     setup = (
         f"library(biopipen.utils)\n"
-        f"samples <- read.csv('{table_path}', sep='\\t', check.names=FALSE)\n"
+        f"samples <- read.csv('{table_path}', sep='\\t', check.names=FALSE, "
+        f"colClasses = c(Sample = 'character'))\n"
         f"source('{PERSIST_R}')\n"
         f"smartcyto_register_qs2('{qs2_file}')\n"
     )
@@ -326,7 +344,7 @@ async def load_seurat(
     # The sample table data frame is the primary input
     r_args["meta"] = "r:samples"
     r_args["qs2_file"] = str(qs2_file)
-    r_args["samples"] = named_samples or None
+    r_args["samples"] = load_samples
 
     result, error = await _call_stage(
         session_id, "smartcyto_load_seurat", r_args, setup, timeout=1200,
