@@ -2358,5 +2358,176 @@ async def build_report(
     }
 
 
+# -- Cell-type composition summary -------------------------------------------
+
+_COMPOSITION_DIR = "composition-output"
+
+
+@mcp.tool()
+@recorded_tool("summarise_composition")
+async def summarise_composition(
+    session_id: str = "",
+    celltype_col: str = "celltype",
+    group_col: str = "",
+    sample_col: str = "",
+    filter_col: str = "",
+    filter_values: str = "",
+    write_csv: bool = False,
+) -> dict:
+    """Summarise cell-type composition counts and percentages from ``meta.data``.
+
+    Read-only inspection of the session's Seurat object (never mutates
+    ``.GlobalEnv$seurat_obj`` or ``seurat_object.qs2``). Filtering uses exact
+    string matching on ``filter_col`` (no arbitrary R evaluation). When both
+    ``group_col`` and ``sample_col`` are supplied and at least two groups have
+    at least two uniquely-mapped samples, also returns descriptive per-group
+    mean/SD/median of per-sample cell-type fractions (no p-values).
+
+    Args:
+        session_id: Session ID provided in your task description.
+        celltype_col: Metadata column holding cell-type or cluster labels
+            (default ``"celltype"``).
+        group_col: Optional metadata column defining experimental groups.
+        sample_col: Optional metadata column defining samples/donors.
+        filter_col: Optional metadata column to filter cells on before counting.
+        filter_values: Optional JSON array of exact string values to keep in
+            ``filter_col`` (required when ``filter_col`` is non-empty).
+        write_csv: When ``True``, write atomic CSV tables under
+            ``composition-output/`` and return session-relative paths.
+
+    Returns:
+        Dict with ``status``, ``object_modified`` (``False``), and ``content``
+        containing ``n_cells_unfiltered``, ``n_cells_total``, ``overall``,
+        ``group_totals``, ``by_group``, ``by_sample``,
+        ``group_fraction_summary``, ``group_fraction_note``, and
+        ``output_paths``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    if not isinstance(celltype_col, str) or not celltype_col.strip():
+        return {"status": "error", "content": "`celltype_col` must be a non-empty string."}
+    if not all(isinstance(v, str) for v in (group_col, sample_col, filter_col, filter_values)):
+        return {
+            "status": "error",
+            "content": "`group_col`, `sample_col`, `filter_col`, and `filter_values` must be strings.",
+        }
+    if not isinstance(write_csv, bool):
+        return {"status": "error", "content": "`write_csv` must be a boolean."}
+
+    fc = filter_col.strip()
+    fv_raw = filter_values.strip()
+    fv_json = ""
+    if fc and not fv_raw:
+        return {
+            "status": "error",
+            "content": "`filter_values` (a non-empty JSON array of strings) is required when `filter_col` is given.",
+        }
+    if fv_raw and not fc:
+        return {
+            "status": "error",
+            "content": "`filter_col` is required when `filter_values` is given.",
+        }
+    if fv_raw:
+        try:
+            parsed_fv = json.loads(fv_raw)
+        except json.JSONDecodeError as e:
+            return {"status": "error", "content": f"`filter_values` must be valid JSON. {e}"}
+        if (
+            not isinstance(parsed_fv, list)
+            or not parsed_fv
+            or not all(isinstance(item, str) for item in parsed_fv)
+        ):
+            return {
+                "status": "error",
+                "content": "`filter_values` must be a non-empty JSON array of strings.",
+            }
+        fv_json = json.dumps(parsed_fv)
+
+    wdir = await workdir(session_id)
+    wdir_root = wdir.resolve()
+    qs2_file = active_qs2_path(wdir)
+    if not qs2_file.exists():
+        return {
+            "status": "error",
+            "content": (
+                f"No seurat_object.qs2 found for session '{session_id}'. "
+                "Load and prepare the object via preprocessing_agent first."
+            ),
+        }
+
+    out_dir_str = ""
+    if write_csv:
+        out_dir = (wdir_root / _COMPOSITION_DIR).resolve()
+        if out_dir == wdir_root or not out_dir.is_relative_to(wdir_root):
+            return {
+                "status": "error",
+                "content": f"Output directory '{_COMPOSITION_DIR}' resolves outside the session directory.",
+            }
+        out_dir_str = str(out_dir)
+
+    seurat_dir = Path(__file__).parent / "seurat"
+    setup = (
+        f"source({json.dumps(str(seurat_dir / 'summary.R'))})\n"
+        f"source({json.dumps(str(seurat_dir / 'seurat_persist.R'))})\n"
+        f"smartcyto_register_qs2({json.dumps(str(qs2_file))})\n"
+        f"smartcyto_reload_seurat({json.dumps(str(qs2_file))})\n"
+    )
+
+    try:
+        result = await call_rfunction(
+            rfunction="smartcyto_summarise_composition",
+            args={
+                "object": "r:seurat_obj",
+                "celltype_col": celltype_col.strip(),
+                "group_col": group_col.strip(),
+                "sample_col": sample_col.strip(),
+                "filter_col": fc,
+                "filter_values_json": fv_json,
+                "write_csv": write_csv,
+                "out_dir": out_dir_str,
+                "out_rel_dir": _COMPOSITION_DIR,
+            },
+            tag="seurat_analysis",
+            setup=setup,
+            force_setup=True,
+            session_id=session_id,
+            _timeout=300,
+        )
+    except TimeoutError:
+        return {
+            "status": "error",
+            "content": "summarise_composition timed out (5 minute limit).",
+        }
+    except RuntimeError as e:
+        return {
+            "status": "error",
+            "content": f"R error in summarise_composition: {e}",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "content": f"Unexpected error: {type(e).__name__}: {e}",
+        }
+
+    if isinstance(result, dict):
+        if result.get("group_totals") == []:
+            result["group_totals"] = {}
+        for key in ("filter_values", "output_paths"):
+            val = result.get(key)
+            if isinstance(val, str):
+                result[key] = [val]
+            elif val is None:
+                result[key] = []
+
+    return {
+        "status": "success",
+        "content": result,
+        "object_modified": False,
+    }
+
+
 if __name__ == "__main__":
     http.run(mcp)

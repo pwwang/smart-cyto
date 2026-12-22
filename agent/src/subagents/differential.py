@@ -5,7 +5,11 @@ Async subagent for markers, differential expression and enrichment
 Tools from the seurat_prep server:
 - ``get_cluster_markers`` — each cluster's top positive markers
 - ``get_de_args`` / ``run_de`` — marker mode (per group of a column) or
-  contrast mode (two groups), written as a table
+  contrast mode (two groups), written as a table (with exact FDR05 and
+  FDR05+LFC05 threshold counts)
+- ``summarise_de`` / ``compare_de_sets`` — pure-Python CSV tools to summarise
+  a DE table at custom thresholds or compare two DE contrast tables (overlap,
+  direction concordance, Jaccard, zero-hit flags) without ``seurat_object.qs2``
 - ``list_enrichment_gene_sets`` / ``get_enrichment_args`` /
   ``run_enrichment`` — over-representation over a gene list, e.g. one
   group's DE result (the stage-12 loop)
@@ -15,8 +19,9 @@ Tools from the seurat_prep server:
 One agent for the family because markers, DE and enrichment are one analysis
 loop. None of these modifies the Seurat object on disk; the Seurat analysis
 tools append to ``commands``, while ``pseudobulk_*`` only write artifacts
-under ``pseudobulk-output/`` and do not modify ``seurat_object.qs2`` or append
-to ``commands``.
+under ``pseudobulk-output/`` and ``summarise_de`` / ``compare_de_sets`` read
+CSVs directly (optionally writing comparison CSVs under ``differential-output/``)
+without modifying ``seurat_object.qs2`` or appending to ``commands``.
 """
 from __future__ import annotations
 
@@ -42,6 +47,8 @@ _DIFFERENTIAL_TOOLS = (
     "get_cluster_markers",
     "get_de_args",
     "run_de",
+    "summarise_de",
+    "compare_de_sets",
     "list_enrichment_gene_sets",
     "get_enrichment_args",
     "run_enrichment",
@@ -64,7 +71,8 @@ graph = create_deep_agent(
 spec = AsyncSubAgent(
     name="differential_agent",
     description=(
-        "Marker genes, differential expression, donor-level pseudobulk "
+        "Marker genes, differential expression, DE CSV summary and set "
+        "comparison (summarise_de, compare_de_sets), donor-level pseudobulk "
         "aggregation/edgeR-QLF/support checks, and pathway enrichment on the "
         "session's Seurat object: per-group markers, two-group contrasts, and "
         "over-representation of a gene list (e.g. one group's DE result) "

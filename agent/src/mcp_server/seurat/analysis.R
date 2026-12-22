@@ -64,25 +64,73 @@ smartcyto_de_row <- function(row) {
   out
 }
 
-# A compact summary of a DE/marker table: rows, the group values and the top
-# genes per group (by adjusted p-value, then descending log2 fold change).
-# `top_stats` is the same rows with their statistics, index-aligned to
-# `top_genes`, so the agent can report significance and fold changes.
+# Exact DE threshold counts for a DE table slice (handles NA/NaN/Inf and
+# 0-row tables cleanly). `n_sig_fdr05` counts finite `p_val_adj < 0.05`;
+# up/down require finite non-zero `avg_log2FC`.
+.smartcyto_de_threshold_counts <- function(df) {
+  n_rows <- as.integer(nrow(df))
+  if (n_rows == 0L) {
+    return(list(
+      n_rows = 0L,
+      n_sig_fdr05 = 0L,
+      n_up_fdr05 = 0L,
+      n_down_fdr05 = 0L,
+      n_sig_fdr05_lfc05 = 0L,
+      n_up_fdr05_lfc05 = 0L,
+      n_down_fdr05_lfc05 = 0L
+    ))
+  }
+  padj <- if ("p_val_adj" %in% colnames(df)) {
+    suppressWarnings(as.numeric(df[["p_val_adj"]]))
+  } else {
+    rep(NA_real_, n_rows)
+  }
+  lfc <- if ("avg_log2FC" %in% colnames(df)) {
+    suppressWarnings(as.numeric(df[["avg_log2FC"]]))
+  } else {
+    rep(NA_real_, n_rows)
+  }
+  valid_p <- !is.na(padj) & is.finite(padj)
+  valid_lfc <- !is.na(lfc) & is.finite(lfc)
+  sig05 <- valid_p & (padj < 0.05)
+  sig05_lfc05 <- sig05 & valid_lfc & (abs(lfc) > 0.5)
+  list(
+    n_rows = n_rows,
+    n_sig_fdr05 = as.integer(sum(sig05)),
+    n_up_fdr05 = as.integer(sum(sig05 & valid_lfc & (lfc > 0))),
+    n_down_fdr05 = as.integer(sum(sig05 & valid_lfc & (lfc < 0))),
+    n_sig_fdr05_lfc05 = as.integer(sum(sig05_lfc05)),
+    n_up_fdr05_lfc05 = as.integer(sum(sig05_lfc05 & (lfc > 0))),
+    n_down_fdr05_lfc05 = as.integer(sum(sig05_lfc05 & (lfc < 0)))
+  )
+}
+
+# A compact summary of a DE/marker table: rows, threshold counts (overall and
+# per group), the group values and the top genes per group (by adjusted
+# p-value, then descending log2 fold change). `top_stats` is the same rows with
+# their statistics, index-aligned to `top_genes`, so the agent can report
+# significance and fold changes.
 smartcyto_summarise_de <- function(de, group_by, out_csv, selected = NULL) {
-  groups <- if (group_by %in% colnames(de)) {
-    sort(unique(as.character(de[[group_by]])))
+  has_group <- group_by %in% colnames(de)
+  grp_vals <- if (has_group) as.character(de[[group_by]]) else character(0)
+  groups <- if (has_group) {
+    sort(unique(grp_vals[!is.na(grp_vals)]))
   } else {
     character(0)
   }
+  overall_counts <- .smartcyto_de_threshold_counts(de)
+  per_group_counts <- stats::setNames(list(), character(0))
   top <- list()
   top_stats <- list()
   for (g in groups) {
-    sub <- de[as.character(de[[group_by]]) == g, , drop = FALSE]
+    sub <- de[!is.na(grp_vals) & grp_vals == g, , drop = FALSE]
     if (nrow(sub) == 0L) next
-    skip <- ifelse(is.na(sub$p_val_adj), sub$p_val, sub$p_val_adj)
+    per_group_counts[[g]] <- .smartcyto_de_threshold_counts(sub)
+    p_vals <- if ("p_val" %in% colnames(sub)) sub$p_val else rep(NA_real_, nrow(sub))
+    skip <- ifelse(is.na(sub$p_val_adj), p_vals, sub$p_val_adj)
     # "Top markers" are up-regulated: a cluster's negative-log2FC genes are
     # other groups' markers and must not head its label prompt.
-    up <- sub$avg_log2FC > 0
+    up <- !is.na(sub$avg_log2FC) & sub$avg_log2FC > 0
     if (any(up)) {
       sub <- sub[up, , drop = FALSE]
       skip <- skip[up]
@@ -98,6 +146,13 @@ smartcyto_summarise_de <- function(de, group_by, out_csv, selected = NULL) {
     group_by = group_by,
     groups = as.list(groups),
     n_rows = nrow(de),
+    n_sig_fdr05 = overall_counts$n_sig_fdr05,
+    n_up_fdr05 = overall_counts$n_up_fdr05,
+    n_down_fdr05 = overall_counts$n_down_fdr05,
+    n_sig_fdr05_lfc05 = overall_counts$n_sig_fdr05_lfc05,
+    n_up_fdr05_lfc05 = overall_counts$n_up_fdr05_lfc05,
+    n_down_fdr05_lfc05 = overall_counts$n_down_fdr05_lfc05,
+    per_group_counts = per_group_counts,
     top_genes = top,
     top_stats = top_stats,
     de_head = lapply(seq_len(min(5L, nrow(de))), function(i) {

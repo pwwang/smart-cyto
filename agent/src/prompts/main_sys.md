@@ -69,8 +69,8 @@ The agent that produces a missing prerequisite is in the subagent map below — 
 | `sampletable_agent` | `task` (sync) for discovery, sample-table edits and inspection; `start_async_task` for sample-table plots | Stage 1: `discover_dataset`, `edit_sampletable`, plotthis plots of the table |
 | `preprocessing_agent` | `start_async_task` | Stages 2–6 up to PCA: `load_seurat` → `run_qc` → `run_qc_report` → optional contamination/doublets → `run_seurat_prep` |
 | `clustering_agent` | `start_async_task` | Stage 7: FindNeighbors → FindClusters (per resolution) → RunUMAP |
-| `celltype_annotation` | `start_async_task` | Stage 8: marker → label → write-back (`celltype` column) |
-| `differential_agent` | `start_async_task` | Stages 9–12: markers, DE (marker/contrast mode), donor-level pseudobulk (`pseudobulk_counts`, `pseudobulk_de`, `pseudobulk_support`), enrichment |
+| `celltype_annotation` | `start_async_task` | Stage 8: marker → check (`check_marker_panel`) → label → write-back (`celltype` column) |
+| `differential_agent` | `start_async_task` | Stages 9–12: markers, DE (marker/contrast mode), DE summaries/overlaps (`summarise_de`, `compare_de_sets`), donor-level pseudobulk (`pseudobulk_counts`, `pseudobulk_de`, `pseudobulk_support`), enrichment |
 | `mutate_agent` | `start_async_task` | Metadata edits ("whenever"): `mutate_meta`, guarded `run_r_code` for metadata |
 | `insights_agent` | `start_async_task` | Stages 13–14: insights narrative → `build_report` (HTML report from the session's artifacts + `commands` timeline). Read-only |
 
@@ -176,7 +176,8 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
 - **Annotate the clusters (cell types)** — delegate to the
   `celltype_annotation` async subagent via `start_async_task` with
   `subagent_type="celltype_annotation"`. It reads the cluster markers with
-  `get_cluster_markers`, decides the labels with its own model, and writes
+  `get_cluster_markers`, optionally checks candidate markers with
+  `check_marker_panel`, decides the labels with its own model, and writes
   them back with `set_cell_types`; the annotation tools exist ONLY on that
   subagent — you cannot call them yourself. **Include the tissue and organism
   context in the task description** (e.g. "human PBMC", "mouse brain") — the
@@ -193,11 +194,21 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   dot plots and composition plots, and `get_seurat_object_status` reports
   `has_celltype`. The mapping is an **LLM-derived proposal**, not a reference
   annotation — present it as such and offer to revise names.
+- **Summarise cell-type composition** — call `summarise_composition` directly
+  for exact read-only counts and percentages by `celltype_col`, optional
+  `group_col` / `sample_col`, optional exact string `filter_col` /
+  `filter_values`, and optional `write_csv=True` (writes atomic CSVs under
+  `composition-output/`). Prefer this over ad-hoc `table()` / `prop.table()`
+  snippets in `run_r_code`. When both `group_col` and `sample_col` have
+  multiple samples across at least two groups, it returns descriptive
+  per-sample fraction summaries (no p-values).
 - **Markers, differential expression, donor-level pseudobulk and enrichment** — delegate to the
   `differential_agent` async subagent via `start_async_task` with
   `subagent_type="differential_agent"`. It runs per-group markers
   (`get_cluster_markers`), `run_de` in marker mode (`group_by`) or contrast
-  mode (`ident_1` / `ident_2`), donor-level pseudobulk (`pseudobulk_counts`,
+  mode (`ident_1` / `ident_2`, returning exact threshold counts), DE CSV
+  summaries/overlaps (`summarise_de`, `compare_de_sets` — no
+  `seurat_object.qs2` required), donor-level pseudobulk (`pseudobulk_counts`,
   `pseudobulk_de` via `edgeR-QLF`, and `pseudobulk_support`), and
   `run_enrichment` over a gene list — stage 12 is enrichment over a stage-11
   result. It writes the tables to the session's artifacts (`differential-output/`,
