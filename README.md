@@ -24,32 +24,38 @@ Requests flow: **browser → `/api/copilotkit` → LangGraph agent → MCP tools
 
 Key components:
 
-- **Main agent** (`agent/main.py`) — deepagents ReAct agent with 16 MCP tools
+- **Main agent** (`agent/main.py`) — deepagents ReAct agent using MCP tools
   (sample table editing, Seurat function calls, scplotter visualizations,
-  artifact listing and preview) plus seven grouped subagents: sample table,
-  preprocessing, clustering, cell-type annotation, differential expression,
-  metadata mutation, and insights/report.
+  artifact listing and preview, and user memory) plus eight grouped subagents:
+  sample table (synchronous discovery and async plotting), preprocessing,
+  clustering, cell-type annotation, differential expression, metadata mutation,
+  and insights/report.
 - **Ask-the-user (HITL)** — an `ask_user_question` frontend tool registered by
   `useHumanInTheLoop` (`src/hooks/use-ask-user-question.tsx`). The agent pops
   up an inline card with 2–4 options (+ Other free text + Skip) when a choice
   determines what it does next, and the answer returns as the tool result.
-- **MCP servers** (`agent/src/mcp_server/`) — five FastMCP servers that run
-  either as local STDIO subprocesses or over streamable HTTP for cloud
-  deployment.
-- **R daemon** — a long-lived R subprocess (SQLite-backed IPC) that keeps
-  Seurat objects and loaded packages in memory across tool calls, avoiding
-  30–60s reloads on every call.
-- **Sessions** — SQLite-backed checkpoints and session metadata; conversation
-  state survives server restarts.
+- **MCP servers** (`agent/src/mcp_server/`) — six FastMCP servers (`main`,
+  `discover_dataset`, `prepare_dataset`, `visualize_sampletable`, `seurat_qc`,
+  and `seurat_prep`). When `SC_MCP_SERVER` is unset, the agent spawns them as
+  local STDIO subprocesses; when `SC_MCP_SERVER` is set, it connects over
+  streamable HTTP (optionally with bearer authentication). Each tool call passes
+  through an interceptor that injects the session id and user header from the
+  LangGraph runtime so subagents share the parent session's working directory.
+- **R daemon** (`agent/src/mcp_server/daemon.R`) — a long-lived R subprocess
+  communicating over a per-session SQLite IPC queue (`calls` and `daemon_state`
+  tables). It keeps the loaded Seurat object (`seurat_obj` in `.GlobalEnv`) and
+  packages in memory across tool calls, avoiding 30–60s reloads on every call,
+  persists updates to `seurat_object.qs2` with an accompanying
+  `seurat_object.json` stage sidecar, and exits after an idle timeout.
+- **Sessions and state persistence** — SQLite-backed LangGraph checkpoints and
+  session metadata survive server restarts. Per-session artifacts live under
+  the session working directory on the agent server, scoped by user when auth
+  is enabled.
 - **Artifact panel** — a right-hand sidebar listing every file the session has
   produced (sample table, Seurat object, plots, QC report, logs), built by
   walking the session's working directory on the agent server
   (`/artifacts/{session_id}`). Plot thumbnails enlarge on click, every row
-  downloads, and the list refreshes while the agent works. See
-  [docs/design/artifact-panel.md](docs/design/artifact-panel.md).
-
-See [CLAUDE.md](CLAUDE.md) for the full architecture: the R daemon protocol,
-MCP transport modes, subagent design, state persistence, and API routes.
+  downloads, and the list refreshes while the agent works.
 
 ## Prerequisites
 
@@ -57,8 +63,10 @@ MCP transport modes, subagent design, state persistence, and API routes.
 - Python 3.13 and [uv](https://docs.astral.sh/uv/) (Python package manager)
 - An LLM API key — the model is configured via `SC_LLM_*` env vars (any
   OpenAI-compatible endpoint; DeepSeek thinking models supported)
-- Optional: an R installation with Seurat / plotthis / scplotter for the
-  analysis tools
+- Optional: R with `Seurat`, `SeuratObject`, `biopipen.utils`, `scplotter`,
+  `plotthis`, `enrichit`, `qs2`, `edgeR`, `Matrix`, `jsonlite`, `DBI`,
+  `RSQLite`, `rlang`, and `dplyr` for the analysis tools (package requirements
+  depend on which workflows you run)
 
 ## Getting started
 
@@ -68,9 +76,8 @@ cp .env.example .env # then fill in SC_LLM_MODEL and SC_LLM_API_KEY
 npm run dev          # starts Next.js on :3000 + agent on :8123
 ```
 
-Environment variables: see [.env.example](.env.example) and the table in
-[CLAUDE.md](CLAUDE.md#environment-variables). `SC_LLM_MODEL` is required;
-set `SC_TESTING=true` to run with a mock LLM.
+Environment variables: see [.env.example](.env.example). `SC_LLM_MODEL` is
+required; set `SC_TESTING=true` to run with a mock LLM.
 
 ## Available scripts
 
@@ -105,9 +112,10 @@ set `SC_TESTING=true` to run with a mock LLM.
 │   ├── langgraph.json      # Graph/checkpointer/env config
 │   └── src/
 │       ├── config.py       # SC_* env-driven model configuration
-│       ├── mcp_server/     # FastMCP servers, R daemon, QC report
-│       ├── subagents/      # discover_dataset, visualize_sampletable,
-│       │                   #   seurat_qc, seurat_prep
+│       ├── mcp_server/     # Six FastMCP servers, R daemon, QC report
+│       ├── subagents/      # sampletable, preprocessing, clustering,
+│       │                   #   celltype_annotation, differential, mutate,
+│       │                   #   insights, suggest
 │       ├── patches/        # Import-time library patches
 │       └── session_server.py  # Sessions REST API + /resource/ serving
 ├── scripts/                # Agent setup/run scripts + R catalog refresh
@@ -116,21 +124,21 @@ set `SC_TESTING=true` to run with a mock LLM.
 
 ## Testing
 
-The agent has 281 pytest tests across 27 files, one skipped (R-daemon IPC, the discovery
-merge, autosave/stage, the `run_r_code` guards — including the
-differential-expression delegation guard — the missing-feature warnings,
-cell-type annotation, the prep pipeline's UMAP step, the documented-argument
-guard, the artifact listing/preview with their agent⇄MCP proxy tests, and the
-literature search/synthesis plus report evidence lanes).
+The agent has 818 pytest tests collected across 76 files (last full run: 811
+passed, 7 skipped) covering R-daemon IPC, discovery merge, autosave/stage
+persistence, `run_r_code` and delegation guards, cell-type annotation, prep
+pipeline steps, documented-argument checks, artifact listing/preview and proxy
+routes, literature search/synthesis, and report evidence lanes.
 From `agent/`:
 
 ```bash
 SC_TESTING=true .venv/bin/python -m pytest src/mcp_server/tests/ -v
 ```
 
-The frontend has a vitest suite (16 files, 139 tests) covering session state,
+The frontend has a vitest suite (37 files / 346 tests) covering session state,
 the subagent monitor, the chat layout (report popup), the AskUserQuestion
-card, the artifact panel and its hook, and the artifact proxy route:
+card, the artifact panel and its hook, message rendering, auth controls, and
+proxy routes:
 
 ```bash
 npm test
@@ -147,6 +155,16 @@ mock LLM.
 
 ## Documentation
 
-- [CLAUDE.md](CLAUDE.md) — detailed architecture and environment reference
 - [LangGraph Documentation](https://langchain-ai.github.io/langgraph/)
 - [CopilotKit Documentation](https://docs.copilotkit.ai)
+
+## Licence
+
+MIT License — Copyright (c) 2026 pwwang. Portions derived from the CopilotKit
+LangGraph starter template are Copyright (c) Atai Barkai and used under the MIT
+License. See [LICENSE](LICENSE) for the full text.
+
+## Research Use Only
+
+Smart-Cyto is intended for research use only. It is not a medical device and is
+not intended for clinical diagnosis, prognosis, or treatment decisions.

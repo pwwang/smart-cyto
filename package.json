@@ -1,6 +1,12 @@
 {
-  "name": "copilotkit-langgraph-template",
+  "name": "smart-cyto",
   "version": "0.1.0",
+  "description": "AI agent for single-cell RNA-seq analysis",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pwwang/smart-cyto.git"
+  },
   "private": true,
   "scripts": {
     "dev": "concurrently \"npm run dev:ui\" \"npm run dev:agent\" --names ui,agent --prefix-colors blue,green --kill-others",

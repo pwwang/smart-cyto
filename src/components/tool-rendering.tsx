@@ -24,7 +24,7 @@ interface ToolReasoningProps {
  * payload instead, see `isErrorResult`.
  *
  * No timestamp or duration is passed down either, which is why these rows carry
- * no elapsed time: see docs/design/message-blocks.md.
+ * no elapsed time.
  */
 const RUNNING_STATUSES = new Set(["inProgress", "executing"]);
 

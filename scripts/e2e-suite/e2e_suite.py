@@ -128,10 +128,11 @@ def git_short_sha() -> str:
 
 
 def resolve_password(username: str) -> str:
-    """Demo-account password: E2E_<USER>_PASSWORD, else the fresh-DB default.
+    """Demo-account password: E2E_<USER>_PASSWORD, else a test-only default.
 
-    The shared store already holds demo_a/demo_b with random passwords, so a
-    fixed default only works against a private DB root (see README).
+    The fallback default is for private/fresh test stores only and must be
+    overridden via E2E_<USER>_PASSWORD when running against a shared store
+    (see README).
     """
     env_key = f"E2E_{username.upper()}_PASSWORD"
     return os.environ.get(env_key) or f"{username}_e2e_default_pass"

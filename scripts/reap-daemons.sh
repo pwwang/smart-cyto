@@ -3,7 +3,7 @@
 #
 # Each daemon holds its loaded Seurat object resident (~1 GB) for up to
 # --stop-after seconds of idle time (default 3600), so a few abandoned ones
-# are enough to OOM the machine. See CLAUDE.md, "Memory-efficient R daemon".
+# are enough to OOM the machine.
 #
 # Usage:
 #   scripts/reap-daemons.sh                 # list all, kill those idle > 10 min

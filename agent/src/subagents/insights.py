@@ -11,8 +11,8 @@ Tools from the main server:
 - ``write_literature_synthesis`` — validates and persists the sources,
   findings and proposed follow-up analyses
 
-Its own agent because interpretation feeds a document (DESIGN.md stages
-13-14): the narrative is written from what is actually on disk, external
+Its own agent because interpretation feeds the final report document: the
+narrative is written from what is actually on disk, external
 evidence is kept separate from dataset-derived results, and it proposes
 follow-up analyses for the user to approve — it does not dispatch other
 agents, and nothing here runs analysis.

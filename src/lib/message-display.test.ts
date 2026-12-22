@@ -29,9 +29,7 @@ describe("displayPaths", () => {
   });
 
   it("shortens any other repo path to a repo-relative path", () => {
-    expect(displayPaths(`${REPO}/docs/design/data-object-lifecycle.md`)).toBe(
-      "docs/design/data-object-lifecycle.md"
-    );
+    expect(displayPaths(`${REPO}/docs/example.md`)).toBe("docs/example.md");
   });
 
   it("keeps workdir paths outside .smart-cyto repo-relative", () => {

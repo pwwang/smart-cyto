@@ -3,6 +3,9 @@ name="smart-cyto-agent"
 version="0.1.0"
 description="Smart-Cyto scRNA-seq analysis agent"
 requires-python=">=3.12"
+authors = [{name = "pwwang"}]
+license = {text = "MIT"}
+urls = {Repository = "https://github.com/pwwang/smart-cyto"}
 dependencies=[
   "langchain>=1.2.15",
   "langgraph>=1.1.6",

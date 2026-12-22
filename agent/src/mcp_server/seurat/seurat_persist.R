@@ -28,8 +28,8 @@ smartcyto_write_stage_sidecar <- function(qs2_file, stage) {
       n_cells = ncol(seurat_obj),
       n_features = nrow(seurat_obj),
       reductions = as.list(names(seurat_obj@reductions)),
-      # The stage history — authoritative (DESIGN.md, "Status-first
-      # planning"). Every object-returning biopipen stage writes its name
+      # The stage history — authoritative for planning. Every object-returning
+      # biopipen stage writes its name
       # here, so this is what tells a QC'd object from a clustered one.
       commands = smartcyto_commands(),
       has_clusters = length(cluster_cols) > 0L,
@@ -230,7 +230,7 @@ smartcyto_load_seurat <- function(meta, qs2_file, samples = NULL, ...) {
   }
   n_samples <- length(object_list)
   object <- smartcyto_merge_samples(object_list)
-  # LoadSeuratSamples records no command of its own. DESIGN.md's stage table
+  # LoadSeuratSamples records no command of its own. The stage pipeline
   # makes `LoadSeuratSamples` the prerequisite for QC, and a synthesized
   # answer disappears as soon as the next stage writes a command — so the
   # load wrapper records it for real. Every later save carries it forward.

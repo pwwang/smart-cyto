@@ -38,7 +38,7 @@
 
   --radius: 0.75rem;
   /* Deliberately much squarer than --radius: chips and detail surfaces in the
-     transcript's tool blocks (see docs/design/message-blocks.md). */
+     transcript's tool blocks. */
   --radius-block: 0.125rem;
 
   /* Override CopilotKit font */
@@ -58,7 +58,7 @@
      face as well, so the two mono tokens cannot drift apart. */
   --font-mono: var(--font-code);
 
-  /* Transcript type scale — see docs/design/typography.md. */
+  /* Transcript type scale. */
   --text-body: 15px;
   /* Unitless on purpose: inline code inherits this *number* and re-resolves it
      against its own smaller size, which is what keeps its inline box inside

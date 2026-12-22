@@ -1,4 +1,4 @@
-"""Per-stage summaries, persisted for the report (DESIGN.md stage 14).
+"""Per-stage summaries, persisted for the final report.
 
 Each stage tool records the summary it already returns, so ``build_report``
 can show the numbers behind the ``commands`` timeline. One JSON file per

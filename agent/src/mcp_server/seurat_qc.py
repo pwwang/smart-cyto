@@ -1,7 +1,7 @@
 """
 MCP server for the preprocessing stage tools (stages 2-5).
 
-One tool per stage (DESIGN.md, "Atomicity is the point"), so any stage can be
+One tool per stage, so any stage can be
 re-run on its own:
 - ``get_load_seurat_args`` — load_seurat parameter documentation
 - ``load_seurat`` — load the sample table into one Seurat object (no QC)

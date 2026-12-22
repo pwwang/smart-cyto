@@ -119,6 +119,6 @@ wider than the subset. Scenarios that never load data carry `subset: null`.
 - `E2E_PORT` — isolated LangGraph server port (default `8125`).
 - `E2E_OUT_DIR` — output directory for `<scenario>.json`, `results.json`, `report.md` and `run.log` (default `/tmp/smart-cyto-e2e/results`).
 - `E2E_TMP_DIR` — temporary directory for `lg.env`, `suite.pid`, and `suite-server.log` (default `/tmp/smart-cyto-e2e`).
-- `E2E_SEED_SESSION` — source session id under `workdir/.smart-cyto/` copied for `seed="finished"` scenarios (default `00000000-0000-0000-0000-000000000000`).
+- `E2E_SEED_SESSION` — source session id under `workdir/.smart-cyto/` copied for `seed="finished"` scenarios (placeholder default `00000000-0000-0000-0000-000000000000`; set this to a real seeded session id before running seeded scenarios).
 - `SC_WORKING_DIRECTORY` — session DB root (default `~/.smart-cyto`). When a dev stack is running against the default, point this at a private directory for the suite (see above).
-- `E2E_DEMO_A_PASSWORD`, `E2E_DEMO_B_PASSWORD` — passwords for the `demo_a` / `demo_b` accounts. With the shared store (`~/.smart-cyto`) those accounts already exist with random passwords, so the `isolation` scenario needs these set (or a private DB root where it can register the default password).
+- `E2E_DEMO_A_PASSWORD`, `E2E_DEMO_B_PASSWORD` — passwords for the `demo_a` / `demo_b` accounts. Always set these env vars when targeting a shared store (where those accounts already exist); otherwise the suite falls back to a test-only default suitable only for a private/fresh test DB root.

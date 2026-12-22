@@ -62,3 +62,9 @@ workdir/
 agent/diagnostics/
 /.hermes/
 docs/funding/
+
+# internal working docs (untracked in the public repo)
+CLAUDE.md
+DESIGN.md
+PROGRESS-*.md
+/docs/
