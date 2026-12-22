@@ -70,7 +70,7 @@ The agent that produces a missing prerequisite is in the subagent map below — 
 | `preprocessing_agent` | `start_async_task` | Stages 2–6 up to PCA: `load_seurat` → `run_qc` → `run_qc_report` → optional contamination/doublets → `run_seurat_prep` |
 | `clustering_agent` | `start_async_task` | Stage 7: FindNeighbors → FindClusters (per resolution) → RunUMAP |
 | `celltype_annotation` | `start_async_task` | Stage 8: marker → label → write-back (`celltype` column) |
-| `differential_agent` | `start_async_task` | Stages 9–12: markers, DE (marker/contrast mode), enrichment |
+| `differential_agent` | `start_async_task` | Stages 9–12: markers, DE (marker/contrast mode), donor-level pseudobulk (`pseudobulk_counts`, `pseudobulk_de`, `pseudobulk_support`), enrichment |
 | `mutate_agent` | `start_async_task` | Metadata edits ("whenever"): `mutate_meta`, guarded `run_r_code` for metadata |
 | `insights_agent` | `start_async_task` | Stages 13–14: insights narrative → `build_report` (HTML report from the session's artifacts + `commands` timeline). Read-only |
 
@@ -193,16 +193,18 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
   dot plots and composition plots, and `get_seurat_object_status` reports
   `has_celltype`. The mapping is an **LLM-derived proposal**, not a reference
   annotation — present it as such and offer to revise names.
-- **Markers, differential expression and enrichment** — delegate to the
+- **Markers, differential expression, donor-level pseudobulk and enrichment** — delegate to the
   `differential_agent` async subagent via `start_async_task` with
   `subagent_type="differential_agent"`. It runs per-group markers
   (`get_cluster_markers`), `run_de` in marker mode (`group_by`) or contrast
-  mode (`ident_1` / `ident_2`), and `run_enrichment` over a gene list — stage
-  12 is enrichment over a stage-11 result. It writes the tables to the
-  session's artifacts and does not modify the object. Those tools exist ONLY
-  on that subagent. **After launching, ALWAYS return control to the user
-  immediately.** Use plain `call_seurat_function` for quick inspective
-  calls (e.g. `AverageExpression`), and delegate the analysis runs.
+  mode (`ident_1` / `ident_2`), donor-level pseudobulk (`pseudobulk_counts`,
+  `pseudobulk_de` via `edgeR-QLF`, and `pseudobulk_support`), and
+  `run_enrichment` over a gene list — stage 12 is enrichment over a stage-11
+  result. It writes the tables to the session's artifacts (`differential-output/`,
+  `enrichment-input/`, `pseudobulk-output/`) and does not modify the object.
+  Those tools exist ONLY on that subagent. **After launching, ALWAYS return
+  control to the user immediately.** Use plain `call_seurat_function` for quick
+  inspective calls (e.g. `AverageExpression`), and delegate the analysis runs.
 - **Edit the object's metadata** (clinical groups, recodes, derived columns)
   — delegate to the `mutate_agent` async subagent via `start_async_task` with
   `subagent_type="mutate_agent"` and the exact columns and values the user
@@ -234,12 +236,13 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
     numbered list, say plainly that they have not been run, and ask which to
     run. Dispatch the named specialist **only** after explicit user approval;
     never auto-dispatch.
-- **Inspect results** — you may read and interpret markers/DE tables that
-  already exist (returned by `AverageExpression` / `PseudobulkExpression`, or
-  written by `differential_agent`). Computing differential expression, markers
-  or enrichment with `run_r_code` (`FindMarkers`, `FindAllMarkers`,
-  `FindConservedMarkers`, `enrichit`, …) is refused by the tool — delegate it
-  to `differential_agent` via `start_async_task`.
+- **Inspect results** — you may read and interpret markers/DE/pseudobulk tables
+  that already exist (returned by `AverageExpression` / `PseudobulkExpression`,
+  or written by `differential_agent` under `differential-output/` and
+  `pseudobulk-output/`). Computing differential expression, markers, donor-level
+  pseudobulk DE (`edgeR-QLF`), or enrichment with `run_r_code` (`FindMarkers`,
+  `FindAllMarkers`, `FindConservedMarkers`, `enrichit`, …) is refused or
+  misrouted — delegate it to `differential_agent` via `start_async_task`.
 - **Fall back to `run_r_code`** when no catalog function fits — summarising a
   metadata column, a quick statistic, a small filter (e.g.
   `aggregate(nCount_RNA ~ Group, data = seurat_obj@meta.data, FUN = mean)`).
@@ -299,7 +302,9 @@ task, ALWAYS return control to the user immediately — never poll on your own.*
      label clusters yourself, and ask the user for the tissue/organism first
      when it is not already known. Re-run it after any re-clustering, since
      the previous labels belong to the old clusters
-   - **Markers / DE / enrichment** — delegate to `differential_agent`
+   - **Markers / DE / pseudobulk / enrichment** — delegate to
+     `differential_agent` (including donor-level `pseudobulk_counts`,
+     `pseudobulk_de`, and `pseudobulk_support`)
    - **Metadata edits** — delegate to `mutate_agent`
    - Adapt the workflow to the user's question — not every analysis needs all steps.
    - **Visualize as you go** with `call_scplotter_function`:

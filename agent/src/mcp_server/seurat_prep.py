@@ -33,7 +33,7 @@ import re
 import shutil
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from mcp.server.fastmcp import FastMCP
 from src.mcp_server import http
@@ -1448,6 +1448,140 @@ def _resolve_session_subdir(wdir: Path, rel_dir: str, name: str) -> tuple[Path |
     return resolved, None
 
 
+def _clean_rel_dir(rel_dir: str) -> str:
+    """Normalize a validated session-relative directory string to clean POSIX form."""
+    return PurePosixPath(rel_dir.strip().replace("\\", "/")).as_posix().strip("/")
+
+
+def _validate_nonempty_str(value, name: str) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return f"`{name}` must be a non-empty string."
+    return None
+
+
+def _validate_min_cells(min_cells) -> tuple[int | None, str | None]:
+    if min_cells is None:
+        return None, None
+    if isinstance(min_cells, bool) or not isinstance(min_cells, int) or min_cells < 1:
+        return None, "`min_cells` must be a positive integer or None."
+    return min_cells, None
+
+
+def _validate_finite_float(
+    value,
+    name: str,
+    *,
+    low: float,
+    low_inclusive: bool,
+    high: float | None = None,
+) -> tuple[float | None, str | None]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, f"`{name}` must be a finite number."
+    num = float(value)
+    if not math.isfinite(num):
+        return None, f"`{name}` must be a finite number."
+    if (num < low) or (not low_inclusive and num == low):
+        op = ">=" if low_inclusive else ">"
+        return None, f"`{name}` must be {op} {low}."
+    if high is not None and num > high:
+        bracket = "(" if not low_inclusive else "["
+        return None, f"`{name}` must be in {bracket}{low}, {high}]."
+    return num, None
+
+
+def _normalize_pb_empty_maps(result, *, kind: str):
+    if not isinstance(result, dict):
+        return result
+    if kind == "counts":
+        items = result.get("celltypes")
+        keys = ("cells_per_donor", "groups")
+    else:
+        items = result.get("results")
+        keys = ("cells_per_donor", "n_donors_by_group", "n_cells_by_group")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                for key in keys:
+                    if item.get(key) == []:
+                        item[key] = {}
+    return result
+
+
+def _normalize_pb_de_outcome(result) -> tuple[str, object]:
+    result = _normalize_pb_empty_maps(result, kind="de")
+    if not isinstance(result, dict):
+        return "not_computed", {
+            "computed": False,
+            "reason": "No result returned from smartcyto_pseudobulk_de.",
+            "missing_packages": [],
+        }
+    n_computed = result.get("n_contrasts_computed")
+    computed = bool(result.get("computed")) and (n_computed is None or n_computed > 0)
+    if computed:
+        return "success", result
+    raw_missing = result.get("missing_packages")
+    if isinstance(raw_missing, str):
+        missing_pkgs = [raw_missing] if raw_missing else []
+    elif isinstance(raw_missing, list):
+        missing_pkgs = [str(p) for p in raw_missing if p]
+    else:
+        missing_pkgs = []
+    result["missing_packages"] = missing_pkgs
+    reason = result.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        if "edgeR" in missing_pkgs:
+            reason = "edgeR package is not installed on the R daemon; no substitute test was run."
+        else:
+            per_reasons: list[str] = []
+            for entry in result.get("results") or []:
+                if isinstance(entry, dict):
+                    r = entry.get("reason")
+                    if isinstance(r, str) and r.strip() and r.strip() not in per_reasons:
+                        per_reasons.append(r.strip())
+            reason = (
+                f"No contrasts computed: {'; '.join(per_reasons)}"
+                if per_reasons
+                else "No contrasts were computed."
+            )
+        result["reason"] = reason
+    return "not_computed", result
+
+
+def _parse_celltype_map(raw: str) -> tuple[dict[str, str] | None, str | None]:
+    if not raw or not raw.strip():
+        return {}, None
+    try:
+        parsed_map = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return None, f"`celltype_map` must be valid JSON. {e}"
+    if not isinstance(parsed_map, dict):
+        return None, "`celltype_map` must be a JSON object mapping strings to strings."
+    ct_map: dict[str, str] = {}
+    for k, v in parsed_map.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+            return None, "`celltype_map` must map non-empty strings to non-empty strings."
+        k_s, v_s = k.strip(), v.strip()
+        if "\x00" in k_s or "\x00" in v_s:
+            return None, "`celltype_map` entries cannot contain NUL bytes."
+        if "/" in v_s or "\\" in v_s or ".." in v_s:
+            return None, (
+                f"`celltype_map` value {v_s!r} cannot contain path separators or '..'."
+            )
+        if not re.sub(r"[^A-Za-z0-9_-]+", "_", k_s).strip("_"):
+            return None, f"`celltype_map` key {k_s!r} is empty after normalization."
+        if not re.sub(r"[^A-Za-z0-9_-]+", "_", v_s).strip("_"):
+            return None, f"`celltype_map` value {v_s!r} is empty after normalization."
+        norm_k = _pb_safe_key(k_s)
+        norm_v = _pb_safe_key(v_s)
+        if norm_k in ct_map and ct_map[norm_k] != norm_v:
+            return None, (
+                f"`celltype_map` key collision after normalization: '{norm_k}' maps to "
+                f"both '{ct_map[norm_k]}' and '{norm_v}'."
+            )
+        ct_map[norm_k] = norm_v
+    return ct_map, None
+
+
 def _parse_float(value) -> float | None:
     if value is None:
         return None
@@ -1521,20 +1655,29 @@ async def pseudobulk_counts(
         ("layer", layer),
         ("assay", assay),
     ):
-        if not isinstance(val, str) or not val.strip():
-            return {"status": "error", "content": f"`{name}` must be a non-empty string."}
-    if min_cells is not None and (isinstance(min_cells, bool) or int(min_cells) < 1):
-        return {"status": "error", "content": "`min_cells` must be a positive integer or None."}
+        err = _validate_nonempty_str(val, name)
+        if err:
+            return {"status": "error", "content": err}
+    mc, err = _validate_min_cells(min_cells)
+    if err:
+        return {"status": "error", "content": err}
     ct_list, err = _parse_json_str_list(celltypes, "celltypes")
     if err:
         return {"status": "error", "content": err}
 
     wdir = await workdir(session_id)
+    wdir_root = wdir.resolve()
     qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "pseudobulk_counts")
 
-    out_dir = wdir / _PSEUDOBULK_DIR
+    out_dir = wdir_root / _PSEUDOBULK_DIR
+    out_resolved = out_dir.resolve()
+    if out_resolved == wdir_root or not out_resolved.is_relative_to(wdir_root):
+        return {
+            "status": "error",
+            "content": f"Output directory '{_PSEUDOBULK_DIR}' resolves outside the session directory.",
+        }
     res_var = f".smartcyto_pb_counts_res_{uuid.uuid4().hex[:12]}"
     call = ",\n    ".join([
         "object = seurat_obj",
@@ -1545,7 +1688,7 @@ async def pseudobulk_counts(
         f"layer = {_r_str(layer.strip())}",
         f"assay = {_r_str(assay.strip())}",
         f"celltypes = {_r_lit(ct_list)}",
-        f"min_cells = {_r_lit(int(min_cells) if min_cells is not None else None)}",
+        f"min_cells = {_r_lit(mc)}",
         f"out_rel_dir = {_r_str(_PSEUDOBULK_DIR)}",
     ])
     code = f"{res_var} <- smartcyto_pseudobulk_counts(\n    {call}\n)\n"
@@ -1571,7 +1714,7 @@ async def pseudobulk_counts(
 
     return {
         "status": "success",
-        "content": result,
+        "content": _normalize_pb_empty_maps(result, kind="counts"),
         "object_modified": False,
     }
 
@@ -1636,6 +1779,16 @@ async def pseudobulk_de(
             "status": "error",
             "content": "`session_id` is required. It was provided in your task description.",
         }
+    for name, val in (
+        ("celltype_col", celltype_col),
+        ("sample_col", sample_col),
+        ("group_col", group_col),
+        ("layer", layer),
+        ("assay", assay),
+    ):
+        err = _validate_nonempty_str(val, name)
+        if err:
+            return {"status": "error", "content": err}
     if test != "edgeR-QLF":
         return {
             "status": "error",
@@ -1663,19 +1816,29 @@ async def pseudobulk_de(
     ct_list, err = _parse_json_str_list(celltypes, "celltypes")
     if err:
         return {"status": "error", "content": err}
-    if min_cells is not None and (isinstance(min_cells, bool) or int(min_cells) < 1):
-        return {"status": "error", "content": "`min_cells` must be a positive integer or None."}
-    if not (0.0 < float(padj) <= 1.0):
-        return {"status": "error", "content": "`padj` must be in (0, 1]."}
-    if float(lfc) < 0.0:
-        return {"status": "error", "content": "`lfc` must be >= 0."}
+    mc, err = _validate_min_cells(min_cells)
+    if err:
+        return {"status": "error", "content": err}
+    padj_f, err = _validate_finite_float(padj, "padj", low=0.0, low_inclusive=False, high=1.0)
+    if err:
+        return {"status": "error", "content": err}
+    lfc_f, err = _validate_finite_float(lfc, "lfc", low=0.0, low_inclusive=True)
+    if err:
+        return {"status": "error", "content": err}
 
     wdir = await workdir(session_id)
+    wdir_root = wdir.resolve()
     qs2_file = active_qs2_path(wdir)
     if not qs2_file.exists():
         return _no_seurat_object(session_id, "pseudobulk_de")
 
-    out_dir = wdir / _PSEUDOBULK_DIR
+    out_dir = wdir_root / _PSEUDOBULK_DIR
+    out_resolved = out_dir.resolve()
+    if out_resolved == wdir_root or not out_resolved.is_relative_to(wdir_root):
+        return {
+            "status": "error",
+            "content": f"Output directory '{_PSEUDOBULK_DIR}' resolves outside the session directory.",
+        }
     res_var = f".smartcyto_pb_de_res_{uuid.uuid4().hex[:12]}"
     call = ",\n    ".join([
         "object = seurat_obj",
@@ -1690,9 +1853,9 @@ async def pseudobulk_de(
         f"design = {_r_str(design.strip())}",
         f"covariates = {_r_lit(cov_list)}",
         f"test = {_r_str(test)}",
-        f"min_cells = {_r_lit(int(min_cells) if min_cells is not None else None)}",
-        f"padj = {_r_lit(float(padj))}",
-        f"lfc = {_r_lit(float(lfc))}",
+        f"min_cells = {_r_lit(mc)}",
+        f"padj = {_r_lit(padj_f)}",
+        f"lfc = {_r_lit(lfc_f)}",
         f"out_rel_dir = {_r_str(_PSEUDOBULK_DIR)}",
     ])
     code = f"{res_var} <- smartcyto_pseudobulk_de(\n    {call}\n)\n"
@@ -1716,10 +1879,10 @@ async def pseudobulk_de(
     except Exception as e:
         return _stage_error("pseudobulk_de", e)
 
-    status = "success" if isinstance(result, dict) and result.get("computed") else "not_computed"
+    status, norm_result = _normalize_pb_de_outcome(result)
     return {
         "status": status,
-        "content": result,
+        "content": norm_result,
         "object_modified": False,
     }
 
@@ -1767,30 +1930,21 @@ async def pseudobulk_support(
             "status": "error",
             "content": "`session_id` is required. It was provided in your task description.",
         }
-    if not (0.0 < float(padj) <= 1.0):
-        return {"status": "error", "content": "`padj` must be in (0, 1]."}
-    if float(lfc) < 0.0:
-        return {"status": "error", "content": "`lfc` must be >= 0."}
+    padj_f, err = _validate_finite_float(padj, "padj", low=0.0, low_inclusive=False, high=1.0)
+    if err:
+        return {"status": "error", "content": err}
+    lfc_f, err = _validate_finite_float(lfc, "lfc", low=0.0, low_inclusive=True)
+    if err:
+        return {"status": "error", "content": err}
+    assert padj_f is not None and lfc_f is not None
 
-    ct_map: dict[str, str] = {}
-    if celltype_map and celltype_map.strip():
-        try:
-            parsed_map = json.loads(celltype_map)
-        except json.JSONDecodeError as e:
-            return {"status": "error", "content": f"`celltype_map` must be valid JSON. {e}"}
-        if not isinstance(parsed_map, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
-            for k, v in parsed_map.items()
-        ):
-            return {
-                "status": "error",
-                "content": "`celltype_map` must be a JSON object mapping strings to strings.",
-            }
-        ct_map = {k.strip(): v.strip() for k, v in parsed_map.items()}
-        for k, v in list(ct_map.items()):
-            ct_map.setdefault(_pb_safe_key(k), _pb_safe_key(v))
+    ct_map, err = _parse_celltype_map(celltype_map)
+    if err:
+        return {"status": "error", "content": err}
+    assert ct_map is not None
 
     wdir = await workdir(session_id)
+    wdir_root = wdir.resolve()
     de_path, err = _resolve_session_subdir(wdir, de_dir, "de_dir")
     if err:
         return {"status": "error", "content": err}
@@ -1799,30 +1953,70 @@ async def pseudobulk_support(
         return {"status": "error", "content": err}
     assert de_path is not None and pb_path is not None
 
+    de_rel_dir = _clean_rel_dir(de_dir)
+    pb_rel_dir = _clean_rel_dir(pseudobulk_dir)
+    de_root = de_path.resolve()
+    pb_root = pb_path.resolve()
+
+    if not de_path.exists():
+        return {
+            "status": "error",
+            "content": f"DE directory '{de_rel_dir}' does not exist in this session.",
+        }
+    if not de_path.is_dir():
+        return {
+            "status": "error",
+            "content": f"DE directory '{de_rel_dir}' is not a directory.",
+        }
     if not pb_path.exists():
         return {
             "status": "error",
-            "content": f"Pseudobulk directory '{pseudobulk_dir}' does not exist in this session.",
+            "content": f"Pseudobulk directory '{pb_rel_dir}' does not exist in this session.",
+        }
+    if not pb_path.is_dir():
+        return {
+            "status": "error",
+            "content": f"Pseudobulk directory '{pb_rel_dir}' is not a directory.",
         }
 
-    edger_files: list[tuple[str, str, Path]] = []
-    for item in sorted(pb_path.iterdir()):
-        if not item.is_file():
-            continue
+    out_dir = wdir_root / _PSEUDOBULK_DIR
+    out_resolved = out_dir.resolve()
+    if out_resolved == wdir_root or not out_resolved.is_relative_to(wdir_root):
+        return {
+            "status": "error",
+            "content": f"Output directory '{_PSEUDOBULK_DIR}' resolves outside the session directory.",
+        }
+
+    edger_files: list[tuple[str, str, str, Path]] = []
+    try:
+        entries = sorted(pb_path.iterdir())
+    except OSError as e:
+        return {
+            "status": "error",
+            "content": f"Failed to list pseudobulk directory '{pb_rel_dir}': {e}",
+        }
+    for item in entries:
         match = _EDGER_FILE_RE.match(item.name)
-        if match:
-            edger_files.append((match.group(1), match.group(2), item))
+        if not match:
+            continue
+        resolved_pb = item.resolve()
+        if not resolved_pb.is_relative_to(pb_root):
+            return {
+                "status": "error",
+                "content": f"Pseudobulk file '{pb_rel_dir}/{item.name}' resolves outside '{pb_rel_dir}'.",
+            }
+        if not resolved_pb.is_file():
+            return {
+                "status": "error",
+                "content": f"Pseudobulk path '{pb_rel_dir}/{item.name}' is not a regular file.",
+            }
+        edger_files.append((match.group(1), match.group(2), item.name, resolved_pb))
 
     if not edger_files:
         return {
             "status": "error",
-            "content": f"No edgeR@<celltype>@<contrast>.csv files found in '{pseudobulk_dir}'.",
+            "content": f"No edgeR@<celltype>@<contrast>.csv files found in '{pb_rel_dir}'.",
         }
-
-    de_rel_dir = de_dir.strip().replace("\\", "/").strip("/")
-    pb_rel_dir = pseudobulk_dir.strip().replace("\\", "/").strip("/")
-    padj_f = float(padj)
-    lfc_f = float(lfc)
 
     rows: list[dict] = []
     zero_hit_contrasts: list[dict] = []
@@ -1835,13 +2029,39 @@ async def pseudobulk_support(
     n_zero_pb = 0
     n_zero_sc = 0
 
-    for pb_ct, contrast, pb_file in edger_files:
-        de_ct = ct_map.get(pb_ct) or ct_map.get(_pb_safe_key(pb_ct)) or _pb_safe_key(pb_ct)
+    for pb_ct, contrast, pb_name, pb_file in edger_files:
+        de_ct = ct_map.get(_pb_safe_key(pb_ct)) or _pb_safe_key(pb_ct)
         de_fname = f"de.{de_ct}@{contrast}.csv"
         de_file = de_path / de_fname
-        pb_rel = f"{pb_rel_dir}/{pb_file.name}"
+        pb_rel = f"{pb_rel_dir}/{pb_name}"
+        de_rel = f"{de_rel_dir}/{de_fname}"
 
-        if not de_file.exists():
+        de_resolved = de_file.resolve()
+        if not de_resolved.is_relative_to(de_root):
+            return {
+                "status": "error",
+                "content": f"DE file '{de_rel}' resolves outside '{de_rel_dir}'.",
+            }
+
+        try:
+            with pb_file.open(newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                if not reader.fieldnames or not {"gene", "FDR", "logFC"} <= set(reader.fieldnames):
+                    return {
+                        "status": "error",
+                        "content": (
+                            f"Pseudobulk file '{pb_rel}' must contain columns gene, FDR, logFC. "
+                            f"Found: {reader.fieldnames}"
+                        ),
+                    }
+                pb_rows = list(reader)
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            return {
+                "status": "error",
+                "content": f"Failed to read pseudobulk file '{pb_rel}': {e}",
+            }
+
+        if not de_resolved.exists():
             n_missing_de += 1
             rows.append({
                 "celltype": pb_ct,
@@ -1862,30 +2082,29 @@ async def pseudobulk_support(
             })
             continue
 
-        with pb_file.open(newline="", encoding="utf-8") as fh:
-            reader = csv.DictReader(fh)
-            if not reader.fieldnames or not {"gene", "FDR", "logFC"} <= set(reader.fieldnames):
-                return {
-                    "status": "error",
-                    "content": (
-                        f"Pseudobulk file '{pb_rel}' must contain columns gene, FDR, logFC. "
-                        f"Found: {reader.fieldnames}"
-                    ),
-                }
-            pb_rows = list(reader)
+        if not de_resolved.is_file():
+            return {
+                "status": "error",
+                "content": f"DE path '{de_rel}' is not a regular file.",
+            }
 
-        de_rel = f"{de_rel_dir}/{de_fname}"
-        with de_file.open(newline="", encoding="utf-8") as fh:
-            reader = csv.DictReader(fh)
-            if not reader.fieldnames or not {"gene", "p_val_adj", "avg_log2FC"} <= set(reader.fieldnames):
-                return {
-                    "status": "error",
-                    "content": (
-                        f"DE file '{de_rel}' must contain columns gene, p_val_adj, avg_log2FC. "
-                        f"Found: {reader.fieldnames}"
-                    ),
-                }
-            de_rows = list(reader)
+        try:
+            with de_resolved.open(newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                if not reader.fieldnames or not {"gene", "p_val_adj", "avg_log2FC"} <= set(reader.fieldnames):
+                    return {
+                        "status": "error",
+                        "content": (
+                            f"DE file '{de_rel}' must contain columns gene, p_val_adj, avg_log2FC. "
+                            f"Found: {reader.fieldnames}"
+                        ),
+                    }
+                de_rows = list(reader)
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            return {
+                "status": "error",
+                "content": f"Failed to read DE file '{de_rel}': {e}",
+            }
 
         pb_sig: dict[str, float | None] = {}
         for r in pb_rows:
@@ -1983,24 +2202,15 @@ async def pseudobulk_support(
         ),
     }
 
-    out_dir = wdir / _PSEUDOBULK_DIR
-    out_dir.mkdir(parents=True, exist_ok=True)
     out_csv = out_dir / "pseudobulk_support.csv"
     totals_json = out_dir / "pseudobulk_support_totals.json"
+    if not out_csv.resolve().is_relative_to(out_resolved) or not totals_json.resolve().is_relative_to(out_resolved):
+        return {
+            "status": "error",
+            "content": f"Output file in '{_PSEUDOBULK_DIR}' resolves outside the session directory.",
+        }
     out_csv_rel = f"{_PSEUDOBULK_DIR}/pseudobulk_support.csv"
     totals_rel = f"{_PSEUDOBULK_DIR}/pseudobulk_support_totals.json"
-
-    with out_csv.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=_PSEUDOBULK_SUPPORT_COLUMNS)
-        writer.writeheader()
-        for row in rows:
-            serial = {
-                k: (
-                    "true" if v is True else "false" if v is False else "" if v is None else v
-                )
-                for k, v in row.items()
-            }
-            writer.writerow(serial)
 
     payload = {
         "output_path": out_csv_rel,
@@ -2019,7 +2229,26 @@ async def pseudobulk_support(
         "zero_hit_contrasts": zero_hit_contrasts,
         "totals": totals,
     }
-    totals_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with out_csv.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=_PSEUDOBULK_SUPPORT_COLUMNS)
+            writer.writeheader()
+            for row in rows:
+                serial = {
+                    k: (
+                        "true" if v is True else "false" if v is False else "" if v is None else v
+                    )
+                    for k, v in row.items()
+                }
+                writer.writerow(serial)
+        totals_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError as e:
+        return {
+            "status": "error",
+            "content": f"Failed to write pseudobulk support outputs: {e}",
+        }
 
     return {
         "status": "success",

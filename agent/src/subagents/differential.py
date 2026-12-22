@@ -13,8 +13,10 @@ Tools from the seurat_prep server:
   donor-level pseudobulk aggregation, edgeR-QLF DE, and DEG-support comparison
 
 One agent for the family because markers, DE and enrichment are one analysis
-loop. None of these modifies the object on disk; each run is appended to
-``commands``.
+loop. None of these modifies the Seurat object on disk; the Seurat analysis
+tools append to ``commands``, while ``pseudobulk_*`` only write artifacts
+under ``pseudobulk-output/`` and do not modify ``seurat_object.qs2`` or append
+to ``commands``.
 """
 from __future__ import annotations
 
