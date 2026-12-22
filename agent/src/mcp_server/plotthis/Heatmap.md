@@ -2,15 +2,12 @@ Heatmap
 
 Description:
 
-     Heatmap is a popular way to visualize data in matrix format. It is
-     widely used in biology to visualize gene expression data in
-     microarray and RNA-seq data. The heatmap is a matrix where rows
-     represent the samples and columns represent the features. The
-     color of each cell represents the value of the feature in the
-     sample. The color can be continuous or discrete. The heatmap can
-     be split by the columns or rows to show the subgroups in the data.
-     The heatmap can also be annotated by the columns or rows to show
-     the additional information of the samples or features.
+     Draw a heatmap to visualise data in matrix form.  This is the
+     public, exported interface — it accepts data in multiple input
+     formats (matrix, wide, or long), preprocesses it via
+     ‘process_heatmap_data’, and delegates to ‘HeatmapAtomic’ for
+     rendering.  Commonly used in biology to visualise gene expression,
+     but applicable to any matrix-structured data.
 
 Usage:
 
@@ -51,7 +48,7 @@ Usage:
        pie_group_by_sep = "_",
        pie_palette = "Spectral",
        pie_palcolor = NULL,
-       bars_sample = 100,
+       bars_sample = 1,
        label = identity,
        label_size = 10,
        label_color = "black",
@@ -87,20 +84,20 @@ Usage:
        na_col = "grey85",
        row_names_side = "right",
        column_names_side = "bottom",
-       column_annotation = NULL,
-       column_annotation_side = "top",
-       column_annotation_palette = "Paired",
-       column_annotation_palcolor = NULL,
-       column_annotation_type = "auto",
-       column_annotation_params = list(),
-       column_annotation_agg = NULL,
        row_annotation = NULL,
-       row_annotation_side = "left",
-       row_annotation_palette = "Paired",
+       row_annotation_side = NULL,
+       row_annotation_palette = NULL,
        row_annotation_palcolor = NULL,
-       row_annotation_type = "auto",
-       row_annotation_params = list(),
+       row_annotation_type = NULL,
+       row_annotation_params = NULL,
        row_annotation_agg = NULL,
+       column_annotation = NULL,
+       column_annotation_side = NULL,
+       column_annotation_palette = NULL,
+       column_annotation_palcolor = NULL,
+       column_annotation_type = NULL,
+       column_annotation_params = NULL,
+       column_annotation_agg = NULL,
        flip = FALSE,
        alpha = 1,
        seed = 8525,
@@ -125,39 +122,16 @@ Usage:
      
 Arguments:
 
-    data: A data frame or matrix containing the data to be plotted.
-          Based on the ‘in_form’, the data can have the following
-          formats:
-
-            • ‘matrix’: A matrix with rows and columns directly
-              representing the heatmap.
-
-            • ‘long’: A data frame in long format with columns for
-              values, rows, and columns.
-
-            • ‘wide-rows’: A data frame in wide format with columns for
-              heatmap rows and values, and a single column for heatmap
-              columns.
-
-            • ‘wide-columns’: A data frame in wide format with columns
-              for heatmap columns and values, and a single column for
-              heatmap rows.
-
-            • ‘auto’: Automatically inferred from the data format. When
-              ‘data’ is a matrix, ‘in_form’ is set to ‘"matrix"’. When
-              ‘columns_by’ has more than one column, ‘in_form’ is set
-              to ‘"wide-columns"’. When ‘rows_by’ has more than one
-              column, ‘in_form’ is set to ‘"wide-rows"’. Otherwise, it
-              is set to ‘"long"’.
+    data: A data frame or matrix.  When a matrix, it is melted to long
+          format internally (requires row and column names).
 
 values_by: A character of column name in ‘data’ that contains the
           values to be plotted. This is required when ‘in_form’ is
           ‘"long"’. For other formats, the values are pivoted into a
           column named by ‘values_by’.
 
-values_fill: A value to fill in the missing values in the heatmap. When
-          there is missing value in the data, the cluster_rows and
-          cluster_columns will fail.
+values_fill: A value used to fill missing cells in the matrix. Default
+          ‘NA’.  Missing values prevent clustering when not filled.
 
     name: A character string to name the heatmap (will be used to
           rename ‘values_by’).
@@ -216,12 +190,18 @@ columns_data: A data frame containing additional data for columns,
           ‘split_by’ exists in ‘columns_data’. This is useful for
           adding additional information to the columns of the heatmap.
 
- keep_na: Whether we should keep NA groups in rows, columns and
-          split_by variables. Default is FALSE. FALSE to remove NA
-          groups; TRUE to keep NA groups. A vector of column names can
-          also be provided to specify which columns to keep NA groups.
-          Note that the record will be removed if any of the grouping
-          columns has NA and is not specified to keep NA.
+ keep_na: A logical value or a character to replace the NA values in
+          the data. It can also take a named list to specify different
+          behavior for different columns. If TRUE or NA, NA values will
+          be replaced with NA. If FALSE, NA values will be removed from
+          the data before plotting. If a character string is provided,
+          NA values will be replaced with the provided string. If a
+          named vector/list is provided, the names should be the column
+          names to apply the behavior to, and the values should be one
+          of TRUE, FALSE, or a character string. Without a named
+          vector/list, the behavior applies to categorical/character
+          columns used on the plot, for example, the ‘x’, ‘group_by’,
+          ‘fill_by’, etc.
 
 keep_empty: One of FALSE, TRUE and "level". It can also take a named
           list to specify different behavior for different columns.
@@ -273,27 +253,23 @@ rows_split_name: A character string to rename the column created by
           ‘rows_split_by’, which will be reflected in the name of the
           annotation or legend.
 
- palette: A character string specifying the palette of the heatmap
-          cells.
+ palette: A character string naming a palette (see ‘show_palettes’) or
+          a character vector of colours for the main heatmap colour
+          scale.  Default ‘"RdBu"’.
 
-palcolor: A character vector of colors to override the palette of the
-          heatmap cells.
+palcolor: A custom colour vector overriding ‘palette’.
 
 palreverse: A logical value indicating whether to reverse the palette.
           Default is FALSE.
 
-pie_size_name: A character string specifying the name of the legend for
-          the pie size.
+pie_size_name: Legend title for the pie size.
 
-pie_size: A numeric value or a function specifying the size of the pie
-          chart. If it is a function, the function should take ‘count’
-          as the argument and return the size.
+pie_size: A numeric value or function returning the pie radius. When a
+          function, it receives the count of groups in the pie.
 
-pie_values: A function or character that can be converted to a function
-          by ‘match.arg()’ to calculate the values for the pie chart.
-          Default is "length". The function should take a vector of
-          values as the argument and return a single value, for each
-          group in ‘pie_group_by’.
+pie_values: A function or string (convertible via ‘match.arg’) to
+          compute the value represented by each pie slice.  Default
+          ‘"length"’ counts observations per group.
 
 pie_name: A character string to rename the column created by
           ‘pie_group_by’, which will be reflected in the name of the
@@ -306,149 +282,66 @@ pie_group_by: A character of column name in ‘data’ that contains the
 pie_group_by_sep: A character string to concat multiple columns in
           ‘pie_group_by’.
 
-pie_palette: A character string specifying the palette of the pie
-          chart.
+pie_palette, pie_palcolor: Palette and custom colours for pie slice
+          fill colours.
 
-pie_palcolor: A character vector of colors to override the palette of
-          the pie chart.
+bars_sample: Fraction of each cell's observations (0 < x <= 1; ‘1’ uses
+          all data) or a whole count > 1 sampled per cell when
+          ‘cell_type = "bars"’.  Column widths are proportional to the
+          number of bars drawn per column, so a numeric count gives
+          equal column widths and a fraction gives widths proportional
+          to the column data sizes.  Proportional widths are skipped
+          when ‘columns_split_by’ is given, and column clustering is
+          disabled in proportional mode.  Default 1 (all data).
 
-bars_sample: An integer specifying the number of samples to draw the
-          bars.
+   label: A function to compute text labels when ‘cell_type = "label"’
+          (or ‘"label+mark"’).  Receives the aggregated value for a
+          cell and optionally row/column indices and names.  See below
+          for the full dispatch contract.
 
-   label: A function to calculate the labels for the heatmap cells. It
-          can take either 1, 3, or 5 arguments. The first argument is
-          the aggregated value for a single cell. If it takes 3
-          arguments, the second and third arguments are the row and
-          column indices of that cell. If it takes 5 arguments, the
-          second and third arguments are the row and column indices,
-          and the fourth and fifth arguments are the row and column
-          names. The function should return one of:
+label_size: Default point size for label text (used as fallback when
+          the ‘label’ function does not return a ‘size’ field).
 
-            • ‘NA’ — no label is drawn for this cell.
+label_color: Default colour for label text (fallback).
 
-            • A character scalar — used as the label text; ‘label_size’
-              and ‘label_color’ are used for size and color.
+label_name: Legend title for the label colour scale.  The legend is
+          shown automatically when the ‘label’ function returns a
+          ‘legend’ field for at least one cell.
 
-            • A named list with any of the following fields:
+    mark: A function to compute mark symbols when ‘cell_type = "mark"’
+          (or ‘"label+mark"’).  Same dispatch contract as ‘label’.  The
+          returned mark string must be a supported mark type: the
+          primitives ‘-’, ‘|’, ‘+’, ‘/’, ‘\’, ‘x’, ‘o’, ‘()’, ‘<>’ and
+          ‘{}’.  A primitive can be wrapped in ‘[]’, ‘()’, ‘<>’ or ‘{}’
+          to add a border shape, and wrappers can be nested, for
+          example ‘"[x]"’, ‘"(o)"’, ‘"<+>"’ or ‘"[(|)]"’.  ‘"*"’ is not
+          a valid mark type.  See the *Supported mark types* section of
+          ‘HeatmapAtomic’ for the full list of combinations.
 
-                • ‘label’: character scalar for the label text.
+mark_color: Default mark colour (fallback).
 
-                • ‘size’: numeric pt size (overrides ‘label_size’).
+mark_size: Default mark stroke width (‘lwd’) in pt (fallback).
 
-                • ‘color’: character color string (overrides
-                  ‘label_color’).
+mark_name: Legend title for the mark colour scale.
 
-                • ‘legend’: character string used as the legend entry
-                  for this cell's color/label combination.
+violin_fill: A character vector of colours to use as fill for violin
+          plots when ‘cell_type = "violin"’.  If ‘NULL’, the annotation
+          colour is used.
 
-                • ‘order’: integer controlling the position of this
-                  legend entry — smaller values appear first (top) in
-                  the legend. Entries without an ‘order’ are appended
-                  after all explicitly ordered entries. For the
-                  indices, if you have the same dimension of data (same
-                  order of rows and columns) as the heatmap, you need
-                  to use ‘ComplexHeatmap::pindex()’ to get the correct
-                  values.
+boxplot_fill: A character vector of colours to use as fill for boxplots
+          when ‘cell_type = "boxplot"’.  If ‘NULL’, the annotation
+          colour is used.
 
-label_size: A numeric value specifying the default size (pt) of the
-          labels when ‘cell_type = "label"’. Used as fallback when the
-          ‘label’ function does not return a ‘size’ field.
+dot_size: Dot size when ‘cell_type = "dot"’.  Can be a numeric value or
+          a function.
 
-label_color: A character string specifying the default color of the
-          labels when ‘cell_type = "label"’. Used as fallback when the
-          ‘label’ function does not return a ‘color’ field. Default is
-          ‘"black"’.
+dot_size_name: Legend title for the dot size.
 
-label_name: A character string specifying the title of the label
-          legend. Default is ‘"label"’. The legend is shown
-          automatically when the ‘label’ function returns a list with a
-          ‘legend’ field for at least one cell — no extra configuration
-          needed. Set ‘legend.position = "none"’ to suppress all
-          legends.
+legend_items: A named numeric vector specifying custom legend entries
+          for the main colour scale.  Names become the displayed
+          labels.
 
-    mark: A function to calculate the marks drawn on top of heatmap
-          cells when ‘cell_type = "mark"’. Same dispatch rules as
-          ‘label’ (1, 3, or 5 arguments). The function should return
-          one of:
-
-            • ‘NA’ — no mark is drawn for this cell.
-
-            • A character scalar — the mark type string; ‘mark_color’
-              and ‘mark_size’ are used for appearance.
-
-            • A named list with any of the following fields:
-
-                • ‘mark’ (or first unnamed element): character scalar,
-                  the mark type string.
-
-                • ‘size’: numeric stroke width (lwd), overrides
-                  ‘mark_size’.
-
-                • ‘color’: character color string, overrides
-                  ‘mark_color’.
-
-                • ‘legend’: character string used as the legend entry
-                  key.
-
-                • ‘order’: integer controlling legend entry position
-                  (smaller = higher). *Supported mark types:*
-
-            • Primitives: ‘-’ (h-line), ‘|’ (v-line), ‘+’ (cross), ‘/’
-              (l-diag), \ (r-diag), ‘x’ (both diags), ‘o’ (circle with
-              gap), () (circle touching edge), <> (diamond).
-
-            • With rectangular border: [], [-], [|], [+], [/], [\],
-              [x], [o], [()], [<>].
-
-            • With full circle: (-), (|), (+), (/), (\), ‘(x)’, ‘(o)’,
-              (<>).
-
-            • With diamond: <->, <|>, <+>, </>, <\>, <x>, <o>.
-
-            • Octagon (standalone or wrapper): ‘{}’, {-}, {|}, {+},
-              {/}, {\\}, ‘{x}’, ‘{o}’, {()}, {<>}.
-
-            • Combinations: e.g. [(|)], [(-)], [(+)], [(/)], [(\)],
-              [(x)], [(o)], [(<>)].
-
-          []: R:%5C [x]: R:x [o]: R:o [()]: R:() [<>]: R:%3C%3E [(|)]:
-          R:(%7C) [(-)]: R:(-) [(+)]: R:(+) [(/)]: R:(/) [(\)]:
-          R:(%5C%5C) [(x)]: R:(x) [(o)]: R:(o) [(<>)]: R:(%3C%3E)
-
-mark_color: A character string specifying the default color of the
-          marks when ‘cell_type = "mark"’. Used as fallback when the
-          ‘mark’ function does not return a ‘color’ field. Default is
-          ‘"black"’.
-
-mark_size: A numeric value specifying the default stroke width (lwd) of
-          the marks when ‘cell_type = "mark"’. Used as fallback when
-          the ‘mark’ function does not return a ‘size’ field. Default
-          is ‘1’.
-
-mark_name: A character string specifying the title of the mark legend.
-          Default is ‘"mark"’. The legend is shown automatically when
-          the ‘mark’ function returns a list with a ‘legend’ field.
-
-violin_fill: A character vector of colors to override the fill color of
-          the violin plot. If NULL, the fill color will be the same as
-          the annotion.
-
-boxplot_fill: A character vector of colors to override the fill color
-          of the boxplot. If NULL, the fill color will be the same as
-          the annotion.
-
-dot_size: A numeric value specifying the size of the dot or a function
-          to calculate the size from the values in the cell or a
-          function to calculate the size from the values in the cell.
-
-dot_size_name: A character string specifying the name of the legend for
-          the dot size. If NULL, the dot size legend will not be shown.
-
-legend_items: A numeric vector with names to specifiy the items in the
-          main legend. The names will be working as the labels of the
-          legend items.
-
-legend_discrete: A logical value indicating whether the main legend is
+legend_discrete: Logical; if ‘TRUE’, treat the main colour scale as
           discrete.
 
 legend.position: A character string specifying the position of the
@@ -458,288 +351,210 @@ legend.position: A character string specifying the position of the
 legend.direction: A character string specifying the direction of the
           legend.
 
-lower_quantile, upper_quantile, lower_cutoff, upper_cutoff: Vector of
-          minimum and maximum cutoff values or quantile values for each
-          feature. It's applied to aggregated values when aggregated
-          values are used (e.g. plot_type tile, label, etc). It's
-          applied to raw values when raw values are used (e.g.
-          plot_type bars, etc).
+lower_quantile, upper_quantile, lower_cutoff, upper_cutoff: Quantile or
+          explicit cutoffs for clipping the colour scale.  Applied to
+          aggregated values for ‘tile’ / ‘label’ cell types; applied to
+          raw values for ‘bars’ / ‘violin’ / ‘boxplot’ types.
 
-  add_bg: A logical value indicating whether to add a background to the
-          heatmap. Does not work with ‘cell_type = "bars"’ or
-          ‘cell_type = "tile"’.
+  add_bg: Logical; if ‘TRUE’, add a background fill behind non-tile
+          cell types.  Not used for ‘cell_type = "tile"’ or ‘"bars"’.
 
-bg_alpha: A numeric value between 0 and 1 specifying the transparency
-          of the background.
+bg_alpha: Numeric in [0, 1] for background transparency.
 
-add_reticle: A logical value indicating whether to add a reticle to the
-          heatmap.
+add_reticle: Logical; if ‘TRUE’, draw a reticle (crosshair pattern)
+          over the heatmap.
 
-reticle_color: A character string specifying the color of the reticle.
+reticle_color: Colour for the reticle lines.
 
-cluster_columns: A logical value indicating whether to cluster the
-          columns. If TRUE and columns_split_by is provided, the
-          clustering will only be applied to the columns within the
-          same split.
+cluster_columns: Logical; cluster the columns.  If ‘TRUE’ and
+          ‘columns_split_by’ is provided, clustering is applied within
+          each split group.
 
-cluster_rows: A logical value indicating whether to cluster the rows.
-          If TRUE and rows_split_by is provided, the clustering will
-          only be applied to the rows within the same split.
+cluster_rows: Logical; cluster the rows.  If ‘TRUE’ and ‘rows_split_by’
+          is provided, clustering is applied within each split group.
 
-show_row_names: A logical value indicating whether to show the row
-          names. If TRUE, the legend of the row group annotation will
-          be hidden.
+show_row_names: Logical or character vector; show row names.  If
+          ‘TRUE’, the legend of the row group annotation is hidden.
+          ‘FALSE’ only hides the in-place names.  Alternatively, a
+          character vector combining the display modes ‘"inplace"’
+          (in-place names, same as ‘TRUE’), ‘"legend"’ (row group
+          annotation with legend), ‘"simple"’ (row group annotation
+          without legend), ‘"anno"’ (alias ‘"annotation"’; label
+          annotation showing the row names as text) and ‘"none"’ (no
+          names, annotation, or legend). Modes are lower-priority
+          defaults: explicit ‘row_annotation’ entries (e.g. ‘.row’)
+          still win.
 
-show_column_names: A logical value indicating whether to show the
-          column names. If TRUE, the legend of the column group
-          annotation will be hidden.
+show_column_names: Logical or character vector; show column names. See
+          ‘show_row_names’ for the display modes.
 
-  border: A logical value indicating whether to draw the border of the
-          heatmap. If TRUE, the borders of the slices will be also
-          drawn.
+  border: A logical value indicating whether to draw borders around the
+          heatmap.  If ‘TRUE’, slice borders are also drawn.  Default
+          ‘TRUE’.
 
-   title: The global (column) title of the heatmap
+   title: The global (column) title of the heatmap.
 
-column_title: A character string/vector of the column name(s) to use as
-          the title of the column group annotation.
+column_title: Character string/vector used as the column group
+          annotation title.  A character vector consisting entirely of
+          the display modes ‘"inplace"’ (per-slice split titles),
+          ‘"legend"’ (split annotation with legend, no title),
+          ‘"simple"’ (split annotation, no legend/title), ‘"anno"’
+          (alias ‘"annotation"’; label block annotation) and ‘"none"’
+          (no title, annotation, or legend) controls how the split
+          titles are displayed.  A literal title identical to a mode
+          keyword is interpreted as a mode.
 
-row_title: A character string/vector of the column name(s) to use as
-          the title of the row group annotation.
+row_title: Character string/vector used as the row group annotation
+          title.  See ‘column_title’ for the display modes.
 
-  na_col: A character string specifying the color for missing values.
-          The default is "grey85".
+  na_col: Colour for ‘NA’ cells.  Default ‘"grey85"’.
 
-row_names_side: A character string specifying the side of the row
-          names. The default is "right".
+row_names_side: Side for row names.  Default ‘"right"’.
 
-column_names_side: A character string specifying the side of the column
-          names. The default is "bottom".
+column_names_side: Side for column names.  Default ‘"bottom"’.
 
-column_annotation: A character string/vector of the column name(s) to
-          use as the column annotation. Or a list with the keys as the
-          names of the annotation and the values as the column names.
+row_annotation: A structured list specifying row annotations. Same
+          format as ‘column_annotation’.  Sides default to ‘"left"’.
+          Aliases: ‘.row’/‘.rows’ for ‘rows_by’,
+          ‘.row.split’/‘.rows.split’ for ‘rows_split_by’.
 
-column_annotation_side: A character string or named list specifying
-          which side each column annotation is placed on. Accepts
-          ‘"top"’ (default) or ‘"bottom"’.
+row_annotation_side: *Deprecated*: use ‘row_annotation’ with the ‘side’
+          sub-key instead.
 
-            • *String:* All column annotations go to that side (e.g.
-              ‘"bottom"’).
+row_annotation_palette: *Deprecated*: use ‘row_annotation’ with the
+          ‘palette’ sub-key instead.
 
-            • *Named list:* Per-annotation side control. Keys are
-              annotation names or aliases (‘.col’, ‘.col.split’, etc.).
-              Values are ‘"top"’ or ‘"bottom"’. Use the special
-              ‘.default’ key to set the side for unspecified
-              annotations (e.g. ‘list(.default = "top", my_anno =
-              "bottom")’).
+row_annotation_palcolor: *Deprecated*: use ‘row_annotation’ with the
+          ‘palcolor’ sub-key instead.
 
-            • *Ordering within each side:* Name annotations
-              (‘columns_by’) are always placed closest to the heatmap
-              body; split annotations (‘columns_split_by’) are placed
-              farthest away; user-defined annotations sit in between.
+row_annotation_type: *Deprecated*: use ‘row_annotation’ with the ‘type’
+          sub-key instead.
 
-          *Note:* Placing column annotations on ‘"bottom"’ conflicts
-          with ‘legend.position = "bottom"’ — the legend may overlap
-          the annotation names. Consider using a different legend
-          position in that case.
+row_annotation_params: *Deprecated*: use ‘row_annotation’ with the
+          ‘params’ sub-key instead.
 
-column_annotation_palette: A character string specifying the palette of
-          the column annotation. The default is "Paired". Could be a
-          list with the keys as the names of the annotation and the
-          values as the palettes.
+row_annotation_agg: *Deprecated*: use ‘row_annotation’ with the ‘agg’
+          sub-key instead.
 
-column_annotation_palcolor: A character vector of colors to override
-          the palette of the column annotation. Could be a list with
-          the keys as the names of the annotation and the values as the
-          palcolors.
+column_annotation: A structured list specifying column annotations.
+          Each entry is a named list with sub-keys:
 
-column_annotation_type: A character string specifying the type of the
-          column annotation. The default is "auto". Other options are
-          "simple", "pie", "ring", "bar", "violin", "boxplot",
-          "density", "label". Could be a list with the keys as the
-          names of the annotation and the values as the types. If the
-          type is "auto", the type will be determined by the type and
-          number of the column data. For split or name annotations, use
-          aliases (e.g. ‘.col.split’, ‘.col’) to set the type.
+          ‘col’ Column name in ‘data’ supplying the annotation values.
+              If omitted, the entry name is used as the column name.
 
-            • ‘"simple"’ — simple annotation via ‘anno_simple()’ (for
-              split/name annotations)
+          ‘side’ ‘"top"’ or ‘"bottom"’.
 
-            • ‘"label"’ — Text label annotation via
-              ‘anno_simple()’/‘anno_block()’ (for split/name
-              annotations)
+          ‘palette’ Palette name (see ‘show_palettes’).
 
-column_annotation_params: A list of parameters passed to the annotation
-          function. Could be a list with the keys as the names of the
-          annotation and the values as the parameters. For the
-          name/split annotations, use aliases:
-          ‘.col’/‘.cols’/‘.column’/‘.columns’ for ‘columns_by’,
-          ‘.col.split’/‘.cols.split’/‘.column.split’/‘.columns.split’
-          for ‘columns_split_by’. Setting a key to ‘FALSE’ disables
-          that annotation. $<key>$show_legend controls the legend for
-          that annotation. For ‘"label"’ type annotations, use
-          ‘labels_gp’ to style the label text (e.g. ‘labels_gp =
-          grid::gpar(col = "white", fontsize = 12)’). See ‘anno_pie()’,
-          ‘anno_ring()’, ‘anno_bar()’, ‘anno_violin()’,
-          ‘anno_boxplot()’, ‘anno_density()’, ‘anno_simple()’,
-          ‘anno_points()’, ‘anno_lines()’ and ‘anno_block()’ for the
-          parameters of each annotation function.
+          ‘palcolor’ Custom colour vector overriding ‘palette’.
 
-column_annotation_agg: A function or named list of functions to
-          aggregate values for each column annotation. If a single
-          function, it applies to all annotations. If a named list,
-          keys are annotation names. Defaults vary by annotation type:
-          ‘dplyr::first’ for ‘"simple"’/‘"points"’/‘"lines"’,
-          ‘function(x) paste(unique(x), collapse = ", ")’ for
-          ‘"label"’, and no aggregation for others (e.g. ‘"pie"’,
-          ‘"violin"’).
+          ‘type’ Annotation type: ‘"auto"’, ‘"simple"’, ‘"pie"’,
+              ‘"ring"’, ‘"bar"’, ‘"violin"’, ‘"boxplot"’, ‘"density"’,
+              ‘"label"’, ‘"rownames"’, ‘"points"’, ‘"lines"’. For split
+              annotations, ‘"rownames"’ (row splits) / ‘"colnames"’
+              (column splits) is like ‘"label"’ but labels each split
+              block with the concatenated row/column names; ‘"names"’
+              and ‘"dimnames"’ are aliases. ‘params$sep’ (default ‘"
+              "’) controls the separator and ‘params$wrap_by’ the
+              number of names per line. For name annotations (the
+              built-in ‘rows_by’/‘columns_by’ annotation),
+              ‘"rownames"’/‘"colnames"’ renders the row/column names as
+              text labels (this is what ‘show_row_names = "anno"’
+              uses).
 
-row_annotation: A character string/vector of the column name(s) to use
-          as the row annotation. Or a list with the keys as the names
-          of the annotation and the values as the column names.
+          ‘params’ A list of additional parameters passed to the
+              annotation constructor.  ‘FALSE’ disables the annotation.
+              ‘$show_legend’ controls legend visibility.  See
+              ‘HeatmapAnnotation’.
 
-row_annotation_side: A character string or named list specifying which
-          side each row annotation is placed on. Accepts ‘"left"’
-          (default) or ‘"right"’.
+          ‘agg’ A function to aggregate values for the annotation.
 
-            • *String:* All row annotations go to that side (e.g.
-              ‘"right"’).
+          ‘name’ Display name for the annotation, shown next to the
+              annotation bar and used as the legend title.  ‘FALSE’
+              hides the displayed name.  Defaults to the annotation key
+              (column name).
 
-            • *Named list:* Per-annotation side control. Keys are
-              annotation names or aliases (‘.row’, ‘.rows.split’,
-              etc.). Values are ‘"left"’ or ‘"right"’. Use the special
-              ‘.default’ key to set the side for unspecified
-              annotations (e.g. ‘list(.default = "left", .row =
-              "right")’).
+          *Shortcuts:*
 
-            • *Ordering within each side:* Name annotations (‘rows_by’)
-              are always placed closest to the heatmap body; split
-              annotations (‘rows_split_by’) are placed farthest away;
-              user-defined annotations sit in between.
+            • ‘column_annotation = list(Score = "score")’ is short for
+              ‘list(Score = list(col = "score"))’.
 
-row_annotation_palette: A character string specifying the palette of
-          the row annotation. The default is "Paired". Could be a list
-          with the keys as the names of the annotation and the values
-          as the palettes.
+            • ‘column_annotation = TRUE’ enables annotations with
+              defaults.  ‘FALSE’ disables all column annotations.
 
-row_annotation_palcolor: A character vector of colors to override the
-          palette of the row annotation. Could be a list with the keys
-          as the names of the annotation and the values as the
-          palcolors.
+          *Special keys:*
 
-row_annotation_type: A character string specifying the type of the row
-          annotation. The default is "auto". Other options are
-          "simple", "pie", "ring", "bar", "violin", "boxplot",
-          "density", "label". Could be a list with the keys as the
-          names of the annotation and the values as the types. If the
-          type is "auto", the type will be determined by the type and
-          number of the row data. For split or name annotations, use
-          aliases (e.g. ‘.rows.split’, ‘.row’) to set the type.
+            • ‘.default’ — default values inherited by all entries.
+              ‘params’ is merged recursively; other keys are inherited
+              only when the entry does not already specify them.
 
-            • ‘"simple"’ — Simple annotation via ‘anno_simple()’. Only
-              valid for row/column name and split label annotation
+            • ‘.col’ / ‘.cols’ / ‘.column’ / ‘.columns’ — alias for
+              ‘columns_by’ (the built-in name annotation).
 
-            • ‘"label"’ — Text label annotation via
-              ‘anno_simple()’/‘anno_block()’ (for split/name
-              annotations)
+            • ‘.col.split’ / ‘.cols.split’ / ‘.column.split’ /
+              ‘.columns.split’ — alias for ‘columns_split_by’ (the
+              built-in split annotation).
 
-row_annotation_params: A list of parameters passed to the annotation
-          function. Could be a list with the keys as the names of the
-          annotation and the values as the parameters. For the
-          name/split annotations, use aliases: ‘.row’/‘.rows’ for
-          ‘rows_by’, ‘.rows.split’/‘.row.split’ for ‘rows_split_by’.
-          Setting a key to ‘FALSE’ disables that annotation.
-          $<key>$show_legend controls the legend. For ‘"label"’ type
-          row (name) annotations, use ‘label_rot’ to control text
-          rotation (default ‘-90’ on the left side, ‘90’ on the right
-          side). For ‘"label"’ type, use ‘labels_gp’ to style the label
-          text. Same structure as ‘column_annotation_params’.
+            • ‘.row’ / ‘.rows’ — alias for ‘rows_by’.
 
-row_annotation_agg: A function or named list of functions to aggregate
-          values for each row annotation. Same behavior as
-          ‘column_annotation_agg’.
+            • ‘.row.split’ / ‘.rows.split’ — alias for ‘rows_split_by’.
 
-    flip: A logical value indicating whether to flip the heatmap. The
-          idea is that, you can simply set ‘flip = TRUE’ to flip the
-          heatmap. You don't need to swap the arguments related to rows
-          and columns, except those you specify via ‘...’ that are
-          passed to ‘ComplexHeatmap::Heatmap()’ directly.
+column_annotation_side: *Deprecated*: use ‘column_annotation’ with the
+          ‘side’ sub-key instead.
 
-   alpha: A numeric value between 0 and 1 specifying the transparency
-          of the heatmap cells.
+column_annotation_palette: *Deprecated*: use ‘column_annotation’ with
+          the ‘palette’ sub-key instead.
+
+column_annotation_palcolor: *Deprecated*: use ‘column_annotation’ with
+          the ‘palcolor’ sub-key instead.
+
+column_annotation_type: *Deprecated*: use ‘column_annotation’ with the
+          ‘type’ sub-key instead.
+
+column_annotation_params: *Deprecated*: use ‘column_annotation’ with
+          the ‘params’ sub-key instead.
+
+column_annotation_agg: *Deprecated*: use ‘column_annotation’ with the
+          ‘agg’ sub-key instead.
+
+    flip: Logical; if ‘TRUE’, swap rows and columns transparently.  The
+          caller does not need to swap row- and column-related
+          arguments manually.
+
+   alpha: Alpha transparency for heatmap cells in [0, 1].
 
     seed: The random seed to use. Default is 8525.
 
- padding: A numeric vector of length 4 specifying the padding of the
-          heatmap in the order of top, right, bottom, left. Like
-          padding in css. Note that it is different than the ‘padding’
-          argument in ‘ComplexHeatmap::draw()’, which is the padding in
-          the order of bottom, left, top, right. It also support 1, 2,
-          3 values like css padding. When 1 element is provided, it
-          will be used for all sides. When 2 elements are provided, the
-          first one will be used for top and bottom, and the second one
-          will be used for left and right. When 3 elements are
-          provided, the first one will be used for top, the second one
-          will be used for left and right, and the third one will be
-          used for bottom. When 4 elements are provided, they will be
-          used for top, right, bottom, and left respectively. If no
-          unit is provided, the default unit will be "mm".
+ padding: Padding around the heatmap in CSS order (top, right, bottom,
+          left).  Supports 1–4 values.  Default 15 (mm).  Note that
+          this is different from ‘ComplexHeatmap::draw()’'s ‘padding’
+          argument which uses bottom-left-top-right order.
 
 base_size: A positive numeric scalar used as a scaling factor for the
-          overall heatmap size. Default is ‘1’ (no scaling). Values
-          greater than 1 enlarge the heatmap; values less than 1 shrink
-          it. Internally, all calculated cell dimensions are multiplied
-          by this factor.
+          overall heatmap size.  Default 1 (no scaling).  Values > 1
+          enlarge all cell dimensions proportionally.
 
-aspect.ratio: A positive numeric scalar giving the height-to-width
-          ratio of a single heatmap cell. When ‘NULL’ (default),
-          sensible per-‘cell_type’ defaults are used:
-
-            • ‘tile’, ‘label’, ‘dot’: square cells (ratio = 1).
-
-            • ‘bars’: wider-than-tall cells (ratio = 0.5) so individual
-              bars are legible.
-
-            • ‘violin’, ‘boxplot’, ‘pie’: square cells with a larger
-              base size (0.5 in) so embedded sub-plots have enough
-              room. Provide an explicit value to override these
-              defaults (e.g. ‘aspect.ratio = 2’ for portrait cells,
-              ‘aspect.ratio = 0.5’ for landscape cells). Note that for
-              ‘cell_type = "pie"’ the cells are always drawn square by
-              ComplexHeatmap regardless of this setting; use it
-              primarily to budget the figure size. Note that the aspect
-              ratio is not guaranteed to be perfectly preserved; it
-              will also be restricted by the size and height/width
-              ratio of the entire plot itself.
+aspect.ratio: Height-to-width ratio of a single heatmap cell. When
+          ‘NULL’ (default), sensible per-‘cell_type’ defaults are used:
+          1 for ‘tile’/‘label’/‘dot’, 0.5 for ‘bars’, and 2 for
+          ‘violin’/‘boxplot’/‘pie’.  The ratio is constrained by the
+          overall plot dimensions.
 
 draw_opts: A named list of additional arguments passed to
-          ‘ComplexHeatmap::draw()’. Arguments already managed
-          internally (‘annotation_legend_list’, ‘padding’,
-          ‘show_annotation_legend’, ‘annotation_legend_side’,
-          ‘column_title’) take precedence over any values supplied
-          here. See
-          <https://jokergoo.github.io/ComplexHeatmap/reference/draw-HeatmapList-method.html>
-          for available options.
+          ‘draw,HeatmapList-method’.  Internally managed arguments take
+          precedence.
 
-layer_fun_callback: A function to add additional layers to the heatmap.
-          The function should have the following arguments: ‘j’, ‘i’,
-          ‘x’, ‘y’, ‘w’, ‘h’, ‘fill’, ‘sr’ and ‘sc’. Please also refer
-          to the ‘layer_fun’ argument in ‘ComplexHeatmap::Heatmap’.
+layer_fun_callback: A function to add custom graphical layers on top of
+          each heatmap cell.  Receives ‘j’, ‘i’, ‘x’, ‘y’, ‘w’, ‘h’,
+          ‘fill’, ‘sr’, ‘sc’. See ‘Heatmap’ for details.
 
-cell_type: A character string specifying the type of the heatmap cells.
-          The default is "tile" Other options are "bars", "label",
-          "mark", "label+mark" (or equivalently "mark+label"), "dot",
-          "violin", "boxplot" and "pie". Use "label+mark" to render
-          both marks (drawn first, as background) and text labels
-          (drawn on top) in each cell simultaneously, combining all
-          label_* and mark_* parameters. Note that for pie chart, the
-          values under columns specified by ‘rows’ will not be used
-          directly. Instead, the values will just be counted in
-          different ‘pie_group_by’ groups. ‘NA’ values will not be
-          counted.
+cell_type: The type of cell to render.  One of ‘"tile"’ (default),
+          ‘"bars"’, ‘"label"’, ‘"mark"’, ‘"label+mark"’ (or
+          ‘"mark+label"’), ‘"dot"’, ‘"violin"’, ‘"boxplot"’, ‘"pie"’.
+          See the *Cell types* section for details.
 
-cell_agg: A function to aggregate the values in the cell, for the cell
-          type "tile" and "label". The default is ‘mean’.
+cell_agg: A function to aggregate values within each cell when
+          ‘cell_type = "tile"’ or ‘"label"’.  Default is ‘mean’.
 
  combine: Whether to combine the plots into one when facet is FALSE.
           Default is TRUE.
@@ -795,16 +610,46 @@ axis_titles: A string specifying how axis titltes should be treated.
           ‘ncol’, and ‘byrow’ are ignored. See
           ‘patchwork::wrap_plots()’ for more details.
 
-     ...: Other arguments passed to ‘ComplexHeatmap::Heatmap()’ When
-          ‘row_names_max_width’ is passed, a unit is expected. But you
-          can also pass a numeric values, with a default unit "inches",
-          or a string like "5inches" to specify the number and unit
-          directly. Unmatched arguments will be warned and ignored.
+     ...: Additional arguments passed to ‘HeatmapAtomic’, which in turn
+          forwards them to ‘Heatmap’.
+
+Value:
+
+     A ‘patchwork’ object (class ‘wrap_plots’) with ‘height’ and
+     ‘width’ attributes (in inches).  When ‘combine = FALSE’, a named
+     list of such objects, one per ‘split_by’ level.
+
+Input formats:
+
+     The ‘in_form’ parameter controls how the input ‘data’ is
+     interpreted:
+
+        • ‘"auto"’ (default) — detects the format automatically.
+
+        • ‘"matrix"’ — ‘data’ is a matrix with row and column names.
+          It is melted to long form internally.
+
+        • ‘"wide-rows"’ — each row is a feature, columns are samples.
+
+        • ‘"wide-columns"’ — each column is a feature, rows are
+          samples.
+
+        • ‘"long"’ — tidy/long format with one observation per row.
+
+Split-by support:
+
+     When ‘split_by’ is provided, the data is partitioned into subsets
+     and an independent heatmap is produced for each level.  Results
+     are combined via ‘wrap_plots’ according to ‘nrow’, ‘ncol’,
+     ‘byrow’, and ‘design’.  Per-split ‘palette’, ‘palcolor’,
+     ‘legend.position’, and ‘legend.direction’ can be specified as
+     named lists keyed by split level.
 
 See Also:
 
-     ‘anno_simple’, ‘anno_points’, ‘anno_lines’, ‘anno_pie’,
-     ‘anno_violin’, ‘anno_boxplot’, ‘anno_density’
+     ‘HeatmapAtomic’, ‘LinkedHeatmap’, ‘anno_simple’, ‘anno_points’,
+     ‘anno_lines’, ‘anno_pie’, ‘anno_violin’, ‘anno_boxplot’,
+     ‘anno_density’
 
 Examples:
 
@@ -842,9 +687,7 @@ Examples:
             group = sample(c("X", "Y", "Z"), 6, replace = TRUE)
          )
          Heatmap(matrix_data, rows_data = rows_data,
-             row_annotation = list(Group = "group"),
-             row_annotation_type = list(Group = "simple"),
-             row_annotation_palette = list(Group = "Spectral")
+             row_annotation = list(Group = list(col = "group", palette = "Spectral"))
          )
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
@@ -856,12 +699,14 @@ Examples:
          # use label annotation for split groups (shows group labels inside colored blocks)
          Heatmap(matrix_data, rows_data = rows_data,
              rows_split_by = "group",
-             row_annotation_params = list(.rows.split = list(
-                 border = FALSE,
-                 labels_gp = grid::gpar(col = "white", fontsize = 12),
-                 labels_rot = 0
-             )),
-             row_annotation_type = list(.rows.split = "label")
+             row_annotation = list(.row.split = list(
+                 type = "label",
+                 params = list(
+                     border = FALSE,
+                     labels_gp = grid::gpar(col = "white", fontsize = 12),
+                     labels_rot = 0
+                 )
+             ))
          )
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
@@ -872,19 +717,56 @@ Examples:
          )
          Heatmap(matrix_data, columns_data = columns_data,
              columns_split_by = "batch",
-             column_annotation_type = list(.col.split = "label")
+             column_annotation = list(.col.split = list(type = "label"))
+         )
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         # "rownames" annotation for row splits: show the concatenated row names
+         # of each split group, wrapped every 3 names (row names and the split
+         # title are hidden/shown by default accordingly)
+         Heatmap(matrix_data, rows_data = rows_data,
+             rows_split_by = "group",
+             row_annotation = list(.row.split = list(
+                 type = "rownames",
+                 params = list(sep = ", ", wrap_by = 3)
+             ))
+         )
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         # same for column splits with type = "colnames"
+         Heatmap(matrix_data, columns_data = columns_data,
+             columns_split_by = "batch",
+             column_annotation = list(.col.split = list(
+                 type = "colnames",
+                 params = list(wrap_by = 3)
+             ))
+         )
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         # split title modes: per-slice titles plus the split annotation
+         # legend; and "anno" mode using label blocks instead of titles
+         Heatmap(matrix_data, rows_data = rows_data,
+             rows_split_by = "group",
+             row_title = c("inplace", "legend")
+         )
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         Heatmap(matrix_data, rows_data = rows_data,
+             rows_split_by = "group",
+             row_title = "anno"
          )
      }
      rownames(matrix_data)[1] <- "R12345"
      if (requireNamespace("cluster", quietly = TRUE)) {
          # label annotation for name annotations: show row/column names as colored labels
          Heatmap(matrix_data, rows_data = rows_data,
-             row_annotation_type = list(.row = "label"),
-             column_annotation_type = list(.col = "label"),
-             column_annotation_params = list(.col = list(labels_rot = 90)),
-             row_annotation_palette = list(.row = "Set2"),
-             row_annotation_side = list(.row = "right"),
-             row_annotation_params = list(.row = list(labels_rot = 150))
+             row_annotation = list(.row = list(
+                 type = "label", palette = "Set2", side = "right",
+                 params = list(labels_rot = 150)
+             )),
+             column_annotation = list(.col = list(
+                 type = "label", params = list(labels_rot = 90)
+             ))
          )
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
@@ -969,10 +851,10 @@ Examples:
          Heatmap(
              go,
              # Do not cluster rows and columns and hide the name annotations
-             # Use .row/.col aliases (or the actual rows_name/columns_name) in annotation_params
+             # Use .row/.col aliases to disable the built-in name annotations
              cluster_rows = FALSE, cluster_columns = FALSE,
-             row_annotation_params = list(.row = FALSE),
-             column_annotation_params = list(.col = FALSE),
+             row_annotation = list(.row = list(params = FALSE)),
+             column_annotation = list(.col = list(params = FALSE)),
              show_row_names = FALSE, show_column_names = FALSE,
              # Set the legend items
              values_by = "Players", legend_discrete = TRUE,
@@ -989,21 +871,24 @@ Examples:
      if (requireNamespace("cluster", quietly = TRUE)) {
          # Make the row/column name annotation thicker using the .row/.col aliases
          Heatmap(matrix_data,
-             column_annotation_params = list(.col = list(height = 5)),
-             row_annotation_params = list(.row = list(width = 5)))
+             column_annotation = list(.col = list(params = list(height = 5))),
+             row_annotation = list(.row = list(params = list(width = 5))))
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
          # Per-annotation side control: row name annotation on the right,
          # all other row annotations on the left (.default)
          rows_data2 <- data.frame(
-             rows = paste0("R", 1:6),
-             group = sample(c("X", "Y"), 6, replace = TRUE),
-             score = runif(6)
+             rows = sample(paste0("R", 1:6), 60, replace = TRUE),
+             group = sample(c("X", "Y"), 60, replace = TRUE),
+             score = runif(60)
          )
          Heatmap(matrix_data, rows_data = rows_data2,
              rows_split_by = "group",
-             row_annotation = list(Score = "score"),
-             row_annotation_side = list(.default = "left", .row = "right"),
+             row_annotation = list(
+                 .default = list(side = "left"),
+                 .row = list(side = "right"),
+                 Score = "score"
+             ),
              show_row_names = TRUE
          )
      }
@@ -1011,8 +896,10 @@ Examples:
          # Move all row annotations to the right side
          Heatmap(matrix_data, rows_data = rows_data2,
              rows_split_by = "group",
-             row_annotation = list(Score = "score"),
-             row_annotation_side = "right",
+             row_annotation = list(
+                 .default = list(side = "right"),
+                 Score = "score"
+             ),
              show_row_names = TRUE
          )
      }
@@ -1021,16 +908,19 @@ Examples:
          # split annotation on the default left, name annotation on the right
          Heatmap(matrix_data, rows_data = rows_data2,
              rows_split_by = "group",
-             row_annotation_side = list(.default = "left", .row = "right"),
+             row_annotation = list(
+                 .default = list(side = "left"),
+                 .row = list(side = "right")
+             ),
              show_row_names = TRUE
          )
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
          # Row name label annotation on the right side (text rotated 90° clockwise)
          Heatmap(matrix_data, rows_data = rows_data2,
-             row_annotation_type = list(.row = "label"),
-             row_annotation_palette = list(.row = "Set2"),
-             row_annotation_side = list(.row = "right"),
+             row_annotation = list(.row = list(
+                 type = "label", palette = "Set2", side = "right"
+             )),
              show_row_names = TRUE
          )
      }
@@ -1053,6 +943,14 @@ Examples:
              rows_split_by = "p", columns_split_by = "q", show_column_names = TRUE)
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
+         # display modes: in-place row names plus the row group annotation
+         # legend; and "anno" mode showing the column names as text labels
+         Heatmap(data, rows_by = "r", columns_by = "c", values_by = "value",
+             show_row_names = c("inplace", "legend"),
+             show_column_names = "anno"
+         )
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
          # split into multiple heatmaps
          Heatmap(data,
              values_by = "value", columns_by = "c", rows_by = "r", split_by = "p",
@@ -1066,13 +964,34 @@ Examples:
              cell_type = "bars")
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
+         # column widths are proportional to the number of bars per column
+         # (columns c1 and c2 have 10 and 4 data points)
+         bars_data <- data.frame(
+             value = rnorm(14),
+             r = c(rep("r1", 8), rep("r2", 6)),
+             c = c(rep("c1", 6), rep("c2", 2), rep("c1", 4), rep("c2", 2))
+         )
+         Heatmap(bars_data, values_by = "value", rows_by = "r", columns_by = "c",
+             cell_type = "bars")
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         # a fraction uses that fraction of each cell's data
+         Heatmap(bars_data, values_by = "value", rows_by = "r", columns_by = "c",
+             cell_type = "bars", bars_sample = 0.5)
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
+         # a whole count samples that many per cell -> equal column widths
+         Heatmap(bars_data, values_by = "value", rows_by = "r", columns_by = "c",
+             cell_type = "bars", bars_sample = 3)
+     }
+     if (requireNamespace("cluster", quietly = TRUE)) {
          p <- Heatmap(data, values_by = "value", rows_by = "r", columns_by = "c",
              cell_type = "dot", dot_size = length, dot_size_name = "data points",
              add_bg = TRUE, add_reticle = TRUE)
          p
      }
      if (requireNamespace("cluster", quietly = TRUE)) {
-         dot_size_data <- p@data
+         dot_size_data <- as.matrix(p$data)
          # Make it big so we can see if we get the right indexing
          # for dot_size function
          dot_size_data["A", "a"] <- max(dot_size_data) * 2
@@ -1099,16 +1018,19 @@ Examples:
      if (requireNamespace("cluster", quietly = TRUE)) {
          Heatmap(data,
              values_by = "value", rows_by = "r", columns_by = "c",
-             column_annotation = list(r1 = "p", r2 = "q", r3 = "p1"),
-             column_annotation_type = list(r1 = "ring", r2 = "bar", r3 = "violin"),
-             column_annotation_params = list(
-                 r1 = list(height = grid::unit(10, "mm"), show_legend = FALSE),
-                 r3 = list(height = grid::unit(18, "mm"))
+             column_annotation = list(
+                 r1 = list(col = "p", type = "ring",
+                           params = list(height = grid::unit(10, "mm"), show_legend = FALSE)),
+                 r2 = list(col = "q", type = "bar"),
+                 r3 = list(col = "p1", type = "violin",
+                           params = list(height = grid::unit(18, "mm")))
              ),
-             row_annotation = c("q", "p2", "a"),
-             row_annotation_side = "right",
-             row_annotation_type = list(q = "pie", p2 = "density", a = "simple"),
-             row_annotation_params = list(q = list(width = grid::unit(12, "mm"))),
+             row_annotation = list(
+                 .default = list(side = "right"),
+                 q = list(type = "pie", params = list(width = grid::unit(12, "mm"))),
+                 p2 = list(type = "density"),
+                 a = list(type = "simple")
+             ),
              show_row_names = TRUE, show_column_names = TRUE
          )
      }

@@ -76,6 +76,9 @@ Usage:
        group_by_sep = "_",
        metric = "p.adjust",
        cutoff = NULL,
+       sig_metric = NULL,
+       order_by = NULL,
+       select = NULL,
        palette = "Spectral",
        xlab = NULL,
        ylab = NULL,
@@ -90,12 +93,12 @@ Arguments:
           processed through ‘plotthis::prepare_enrichr_result()’. The
           function auto-detects the format based on column names.
 
-top_term: Integer. Number of top terms (by significance) to display per
-          group/facet combination. Default: ‘6’ for all plot types
-          except ‘"enrichmap"’ which defaults to ‘100’. Note that terms
-          are not filtered globally — the top terms are selected
-          independently within each combination of ‘split_by’,
-          ‘group_by’, and ‘facet_by’ levels.
+top_term: Integer. Number of rows to keep per combination of
+          ‘split_by’, ‘group_by’, and ‘facet_by’ levels, after ordering
+          by ‘order_by’. Default: ‘6’ for all plot types except
+          ‘"enrichmap"’ which defaults to ‘100’. Ignored with a warning
+          when ‘select’ is supplied. See the _Term ordering and
+          selection_ section.
 
 plot_type: Character. The type of plot to generate. One of: ‘"bar"’,
           ‘"dot"’, ‘"lollipop"’, ‘"network"’, ‘"enrichmap"’,
@@ -118,9 +121,9 @@ fill_cutoff_name: Character. Legend label for terms that exceed the
           ‘"Non-significant"’ when ‘cutoff’ is set).
 
 fill_name: Character. Legend title for the fill color scale (the
-          significance metric). Applies to ‘"comparison"’, ‘"dot"’, and
-          ‘"lollipop"’ plot types. Default: ‘NULL’ (auto-generated as
-          ‘"-log10(metric)"’).
+          coloring metric). Applies to ‘"comparison"’, ‘"dot"’, and
+          ‘"lollipop"’ plot types. Default: ‘NULL’ (auto-generated from
+          ‘metric’, e.g. ‘"-log10(p.adjust)"’ or ‘"zScore"’).
 
 values_fill: Numeric. The fill value for missing entries in the heatmap
           matrix. Used only for ‘"heatmap"’ plot type. Default: ‘0’.
@@ -177,31 +180,83 @@ group_by_sep: Character. Separator used when concatenating multiple
           ‘group_by’ columns. Used only for ‘"comparison"’ plot type.
           Default: ‘"_"’.
 
-  metric: Character. The column name in ‘data’ to use as the
-          significance metric for ordering and coloring terms. Common
-          choices are ‘"p.adjust"’ (default), ‘"pvalue"’, or
-          ‘"qvalue"’. When the metric is a p-value column, a -log_{10}
-          transformation is applied automatically so that more
-          significant terms have higher values.
+  metric: Character. The column name in ‘data’ to use for coloring
+          terms. ‘"p.adjust"’ (default), ‘"pvalue"’, and ‘"qvalue"’ are
+          transformed with -log_{10} so that more significant terms
+          have higher values; other columns are used as-is. Use
+          ‘sig_metric’ to mark by a different significance column. The
+          deprecated two-column form ‘"color:significance"’ (e.g.
+          ‘"zScore:p.adjust"’) still works but warns; use ‘metric =
+          "zScore", sig_metric = "p.adjust"’ instead. A single column
+          without ‘sig_metric’ is shorthand for ‘"column:p.adjust"’
+          (the significance column is resolved as described for
+          ‘sig_metric’). See the _Metric transformation_ section.
 
-  cutoff: Numeric. A significance threshold to mark on the plot.
-          Default: ‘NULL’ (no marking). The behavior depends on
-          ‘plot_type’:
+  cutoff: Numeric. A significance threshold applied to the significance
+          metric (‘sig_metric’). It *marks* cells and never changes
+          which rows are displayed; filtering is the job of ‘select’,
+          ‘top_term’, and ‘.term_rank’. Default: ‘NULL’ (no marking).
+          The mark depends on ‘plot_type’:
 
             • ‘"bar"’ — Adds a vertical dashed line at the transformed
-              cutoff (e.g., -log_{10}(0.05)).
+              cutoff (e.g., -log_{10}(0.05)). No line is drawn when the
+              significance metric differs from the coloring metric,
+              since it would sit on a different scale.
 
-            • ‘"dot"’, ‘"lollipop"’, ‘"comparison"’ — Terms above the
-              cutoff are colored gray with the legend label from
-              ‘fill_cutoff_name’.
+            • ‘"dot"’, ‘"lollipop"’, ‘"comparison"’ — Terms that fail
+              the cutoff are colored gray with the legend label from
+              ‘fill_cutoff_name’, while fill color still follows the
+              coloring metric.
 
-            • ‘"heatmap"’ — Adds asterisk (‘*’) labels to cells where
-              the metric exceeds the cutoff.
+            • ‘"heatmap"’ — Adds asterisk (‘*’) labels to cells whose
+              significance metric passes the cutoff, plus a legend
+              entry labelled ‘"<significance metric> < <cutoff>"’
+              (legend title from ‘label_name’, default
+              ‘"Significance"’).
 
-            • ‘"network"’, ‘"enrichmap"’, ‘"wordcloud"’ — No effect.
+            • ‘"network"’, ‘"enrichmap"’, ‘"wordcloud"’ — Not
+              supported: these plots draw no cell to mark, so a
+              non-‘NULL’ ‘cutoff’ raises an error.
 
-          This parameter only marks terms — it does not filter them.
-          Use ‘top_term’ to control how many terms are shown.
+          The displayed rows are identical to the same call with
+          ‘cutoff = NULL’: a term that fails the cutoff everywhere is
+          still plotted, just without a mark. Use ‘select’ (e.g.,
+          ‘select = ".term_rank <= 10"’), ‘top_term’, or ‘order_by’ to
+          choose which terms are shown.
+
+sig_metric: Character. The significance column used by ‘cutoff’. This
+          is the supported alternative to the deprecated
+          ‘"color:significance"’ form of ‘metric’, and it wins when
+          both are given. When ‘NULL’, a ‘":column"’ suffix on ‘metric’
+          is used (with a deprecation warning); otherwise the function
+          picks the first of ‘p.adjust’, ‘Adjusted.P.value’, ‘qvalue’,
+          ‘pvalue’ and ‘P.value’ that the data has (falling back to the
+          coloring metric). It also provides the default ‘order_by’.
+          This makes a single metric behave like ‘"column:p.adjust"’
+          for both ‘clusterProfiler’ and ‘enrichR’ input. Default:
+          ‘NULL’.
+
+order_by: Character. Comma-separated ‘dplyr::arrange()’ expressions
+          used to rank rows before selection. A bare p-value column
+          (‘pvalue’, ‘p.adjust’, ‘qvalue’), enrichR's
+          ‘P.value’/‘Adjusted.P.value’, or ‘Rank’ is ordered ascending,
+          any other bare column descending; explicit expressions such
+          as ‘"desc(zScore)"’ are used as-is. The fill metric
+          (descending) and ‘Description’ (ascending) are appended as
+          tie-breakers when not already named. Default: ‘NULL’, which
+          uses the detected significance column (‘sig_metric’).
+
+  select: Character. A row-level predicate evaluated with
+          ‘dplyr::filter()’ after ordering, per
+          ‘split_by’/‘group_by’/‘facet_by’ group. It may reference any
+          column plus ‘row_number()’, ‘n()’, ‘.row_number’, ‘.n_rows’,
+          and ‘.term_rank’. For example, ‘"row_number() <= 2"’ keeps
+          two rows per group, ‘".row_number <= 2"’ keeps two rows
+          overall, and ‘".term_rank <= 10"’ keeps the 10 best terms
+          with all of their rows. Conditions are applied to the same
+          rows, so a second condition does not renumber after the
+          first. When supplied, it replaces ‘top_term’. Default:
+          ‘NULL’.
 
  palette: Character. Color palette name for the fill scale. See
           ‘plotthis::show_palettes()’ for available palettes. Default:
@@ -258,12 +313,21 @@ Input data formats:
 
 Metric transformation:
 
-     When the ‘metric’ is a p-value column (‘pvalue’, ‘p.adjust’, or
+     When a metric column is a p-value column (‘pvalue’, ‘p.adjust’, or
      ‘qvalue’), the function applies a -log_{10} transformation so that
      more significant terms have higher values on the plot. The
-     transformed metric is stored internally as ‘.metric’. When
-     ‘cutoff’ is specified, it is also transformed (e.g., ‘p.adjust =
-     0.05’ becomes a line at -log_{10}(0.05) = 1.3).
+     transformed metric is stored internally as ‘.metric’. Other
+     columns are used as-is.
+
+     ‘metric’ is the supported way to give the coloring column, with
+     ‘sig_metric’ naming the significance column. For example, ‘metric
+     = "zScore", sig_metric = "p.adjust"’ colors cells by raw ‘zScore’
+     and marks the ones with ‘p.adjust < cutoff’; both columns are
+     transformed independently. A single metric without ‘sig_metric’
+     behaves like ‘"column:p.adjust"’ (see ‘sig_metric’). The older
+     ‘metric = "color_column:significance_column"’ form (e.g.
+     ‘"zScore:p.adjust"’) still works, but it is deprecated and emits a
+     warning. Row selection is governed by ‘order_by’, not by ‘metric’.
 
      For "bar", "dot", "lollipop", "comparison", and "heatmap" plot
      types, ‘GeneRatio’ (stored as strings like ‘"38/225"’) and
@@ -271,14 +335,70 @@ Metric transformation:
 
 Term ordering and selection:
 
-     For each unique combination of ‘split_by’, ‘group_by’, and
-     ‘facet_by’ levels, the function selects the ‘top_term’ terms with
-     the smallest metric values (i.e., most significant). This ensures
-     that each facet or split shows its own most relevant terms rather
-     than the globally most significant ones. The default ‘top_term’ is
-     6 for most plot types and 100 for "enrichmap" (which benefits from
-     showing more terms to reveal the network structure of gene set
-     relationships).
+     Rows are ranked once, before any selection, by ‘order_by’, which
+     defaults to the detected significance column (‘sig_metric’): a
+     comma-separated list of ‘dplyr::arrange()’ expressions. A bare
+     column name is ordered ascending when it is a p-value column
+     (‘pvalue’, ‘p.adjust’, ‘qvalue’), enrichR's
+     ‘P.value’/‘Adjusted.P.value’, or ‘Rank’, and descending otherwise;
+     wrap it in ‘desc()’ (or use any other expression ‘arrange()’
+     accepts) to control the direction explicitly. So ‘metric =
+     "zScore", sig_metric = "qvalue"’ ranks rows by ‘qvalue’ unless
+     ‘order_by’ says otherwise. Two deterministic tie-breakers are
+     appended when the user did not name them: the fill metric
+     (descending) and ‘Description’ (ascending). This makes
+     ‘row_number()’ stable.
+
+     Selection then happens in one of two ways:
+
+       1. ‘select’, if given, keeps the rows where the predicate is
+          ‘TRUE’. It replaces ‘top_term’.
+
+       2. Otherwise ‘top_term’ keeps the first ‘top_term’ rows.
+
+     The predicate in ‘select’ is evaluated per group, where a group is
+     one combination of ‘split_by’, ‘group_by’, and ‘facet_by’ levels.
+     Inside it, ‘row_number()’ counts rows within the group and ‘n()’
+     is the group size. The package-supplied columns ‘.row_number’ and
+     ‘.n_rows’ count across the whole table instead, so ‘select =
+     ".row_number <= 2"’ keeps two rows overall while ‘select =
+     "row_number() <= 2"’ keeps two rows per group. The
+     package-supplied column ‘.term_rank’ ranks each term
+     (‘Description’) once, on the incoming data before any selection:
+     one rank per distinct term, by that term's best ‘sig_metric’ value
+     anywhere in the table (smallest first for p-value columns, largest
+     first otherwise), with ties broken by ‘Description’ ascending. It
+     is therefore the rank among the incoming terms, not among the rows
+     that survive ‘select’ — no single-pass predicate can rank the
+     survivors. ‘select = ".term_rank <= 10"’ keeps the 10 best terms
+     with every row of each kept.
+
+     Conditions in one predicate all see the same pre-filter rows and
+     intersect; a second condition does not renumber after the first.
+     For example, ‘select = ".term_rank <= 10 & row_number() <= 3"’
+     keeps the first three rows of each group for the top 10 terms.
+
+     There are four ways to select terms, from narrowest to broadest
+     scope:
+
+        • ‘top_term’ — the first N *rows* in each
+          ‘split_by’/‘group_by’/‘facet_by’ group.
+
+        • ‘select’ — a predicate over the same grouped rows.
+
+        • ‘.row_number’/‘.n_rows’ — the same predicate, counted across
+          the whole table, to select rows overall.
+
+        • ‘.term_rank’ — the same predicate, ranking *terms* overall
+          and keeping every row of each selected term.
+
+     A row is one term in one group, so ‘top_term = 10’ and ‘select =
+     ".term_rank <= 10"’ count different things when terms occur in
+     several groups.
+
+     ‘cutoff’ marks cells and never changes which rows are displayed;
+     row and term selection is the job of ‘order_by’, ‘select’, and
+     ‘top_term’ (see ‘cutoff’).
 
 Note:
 
@@ -288,9 +408,13 @@ Note:
           from a different pipeline, pre-process them with
           ‘plotthis::prepare_enrichr_result()’.
 
-        • The ‘cutoff’ parameter only *marks* terms — it does not
-          filter them. To reduce the number of displayed terms, use
-          ‘top_term’.
+        • The ‘cutoff’ parameter only *marks* cells; it never changes
+          which rows are displayed. To choose which rows or terms are
+          displayed, use ‘select’, ‘top_term’, or ‘.term_rank’.
+
+        • The package-supplied columns ‘.row_number’, ‘.n_rows’, and
+          ‘.term_rank’ are added to ‘data’ for ‘select’. Any columns
+          with those names already in ‘data’ are overwritten.
 
         • ‘GeneRatio’ strings (e.g., ‘"38/225"’) and ‘BgRatio’ strings
           are automatically converted to numeric values by dividing the
@@ -332,6 +456,35 @@ Examples:
      enrich_example$Description <- enrich_example$ID
      EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
       show_row_names = TRUE, show_column_names = TRUE, cutoff = 0.05)
+     
+     # Color by zScore, and mark the cells whose p.adjust passes the cutoff
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      metric = "zScore", sig_metric = "p.adjust", cutoff = 0.05)
+     EnrichmentPlot(enrich_example, plot_type = "dot",
+      metric = "zScore", sig_metric = "p.adjust", cutoff = 1e-9)
+     
+     # Rows are ranked by the significance column unless `order_by` says otherwise
+     EnrichmentPlot(enrich_example, plot_type = "bar", top_term = 10,
+      order_by = "desc(zScore)")
+     
+     # `select` is a predicate over the ranked rows. `row_number()` counts within
+     # each group and `n()` is the group size
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      select = "row_number() <= 2")
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      select = "row_number() <= 0.5 * n()")
+     
+     # `.row_number` counts across the whole table instead of per group
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      select = ".row_number <= 10")
+     
+     # `.term_rank` keeps the N best terms together with all of their cells
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      select = ".term_rank <= 5")
+     
+     # `cutoff` only marks cells: it never removes rows, even when nothing passes
+     EnrichmentPlot(enrich_example, plot_type = "heatmap", group_by = "Group",
+      metric = "zScore", sig_metric = "p.adjust", cutoff = 1e-9)
      
      # Multiple databases#'
      EnrichmentPlot(enrich_multidb_example, facet_by = "Database", facet_nrow = 2)

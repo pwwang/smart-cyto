@@ -8,12 +8,17 @@ per-sample or on the whole object.
 ## Arguments
 
 - **meta** — (REQUIRED, auto-injected) Metadata of the samples. Required columns:
-  `Sample`, `RNAData`. The `RNAData` column should contain:
-  - A directory containing `barcodes.tsv.gz`, `features.tsv.gz`, `matrix.mtz.gz`
-    (10X Genomics), loaded by `Seurat::Read10X` or `Seurat::ReadParseBio`
-  - A `.loom` file, loaded by `SeuratDisk::Connect()`
-  - A `.h5` file, loaded by `Seurat::Read10X_h5()`
-  - A Seurat object with a "Sample" column in `meta.data`
+  `Sample`, `RNAData`. The `RNAData` column should contain the path to the 10X
+  or ParseBio data, either a directory or a file:
+  - A directory containing `barcodes.tsv.gz`, `features.tsv.gz`, `matrix.mtx.gz`
+    (10X Genomics), loaded by `Seurat::Read10X`, `Seurat::ReadParseBio`, or the
+    HIVE data. Prefixed filenames such as `'<prefix>.barcodes.tsv.gz'` are also
+    supported.
+  - A `.loom` file, loaded by `SeuratDisk::Connect()` and converted to a Seurat
+    object.
+  - A `.h5` file, loaded by `Seurat::Read10X_h5()`.
+  - A Seurat object to perform QC on. It requires the `"Sample"` column in
+    `meta.data` specifying the sample for each cell.
 
   **This argument is automatically injected by the tool from the session's
   sample table. Do NOT pass it in `params`.**
@@ -32,9 +37,9 @@ per-sample or on the whole object.
   rename features. If a file path, it should be a TAB-delimited file with two
   columns (no header, `#`-comments ignored): original name, new name.
 
-- **samples** (default: `null`) — Samples to load. If `null`, all samples in the
-  sample table are loaded. Pass a character vector of sample names to load a
-  subset.
+- **samples** (default: `null`) — Samples to load. If `null`, all samples in
+  the sample table are loaded. Pass a character vector of sample names to load
+  a subset.
 
 - **cell_qc** (default: `null`) — Cell QC filtering criteria as an R expression
   string for `dplyr::filter()`. You can also pass a named list with per-sample
@@ -54,7 +59,9 @@ per-sample or on the whole object.
   Supported values: `"decontx"` (celda package), `"sccdc"` (scCDC package).
 
 - **decontXArgs** (default: `{}`) — Arguments passed to `celda::decontX()` when
-  `contam_correction = "decontx"`.
+  `contam_correction = "decontx"`. See `?celda::decontX` for details. `batch`,
+  if supplied, must be a per-cell vector, not a metadata column name; see
+  `RunContamCorrection()`.
 
 - **scCDCArgs** (default: `{"Detection": {}, "Quantification": {}, "Correction": {}}`) —
   Arguments for the scCDC pipeline when `contam_correction = "sccdc"`. A list

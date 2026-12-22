@@ -1,11 +1,59 @@
-Dot Plot / Scatter Plot / Lollipop Plot
+Dot Plot, Scatter Plot, and Lollipop Plot
 
 Description:
 
-     For ‘DotPlot’, X-axis and Y-axis could be either numeric or
-     factor/character. When x-axis and y-axis are both numeric, the
-     plot works as a scatter plot. ‘LollipopPlot’ is an alias of
-     ‘DotPlot’ when ‘lollipop’ = TRUE.
+     ‘DotPlot()’ renders a matrix of filled circles (dot plot) where
+     dot size encodes one numeric variable and fill colour encodes
+     another. Either axis can be numeric or factor, enabling four
+     layout combinations:
+
+        • *Both axes factor* — a classic dot matrix (e.g. genes × cell
+          types), where each cell is a dot whose size reflects
+          expression magnitude and whose colour reflects a summary
+          statistic.
+
+        • *Both axes numeric* — a scatter plot, with dots positioned by
+          x/y coordinates, sized by a third variable, and coloured by a
+          fourth.
+
+        • *One numeric, one factor* — a strip plot or (with ‘lollipop =
+          TRUE’) a lollipop chart.
+
+     ‘LollipopPlot()’ is a convenience wrapper that sets ‘lollipop =
+     TRUE’, producing horizontal bars from the y-axis to each data
+     point, capped by filled dots. It expects a numeric ‘x’ and a
+     factor/character ‘y’.
+
+     Key features:
+
+        • *Auto-count:* when ‘size_by = NULL’, the per-combination
+          observation count is computed automatically.
+
+        • *fill_cutoff:* values in ‘fill_by’ matching a threshold
+          expression (e.g. ‘"< 18"’) are greyed out with a dedicated
+          legend entry.
+
+        • *Background stripes:* ‘add_bg = TRUE’ draws alternating
+          background bands along the discrete axis for visual grouping.
+
+        • *Border modes:* ‘border_color’ can track the fill gradient
+          (‘TRUE’), use a constant colour (‘"black"’), or be suppressed
+          (‘FALSE’).
+
+        • *Colour scale trimming:* ‘lower_quantile’ / ‘upper_quantile’
+          (or explicit ‘lower_cutoff’ / ‘upper_cutoff’) trim the
+          continuous fill scale extremes.
+
+     ‘LollipopPlot()’ is a convenience wrapper around ‘DotPlot()’ that
+     sets ‘lollipop = TRUE’. It renders a horizontal bar extending from
+     the y-axis (‘x = 0’) to each data point, capped by a filled dot.
+     The bar has a two-layer construction: an outer shadow (black or
+     custom colour) and an inner coloured segment that follows the
+     ‘fill_by’ gradient. Dot size scales by ‘size_by’ (or the
+     per-combination observation count when ‘size_by = NULL’).
+
+     Expects ‘x’ to be a numeric column and ‘y’ to be a factor or
+     character column.
 
 Usage:
 
@@ -29,6 +77,7 @@ Usage:
        size_by = NULL,
        fill_by = NULL,
        fill_cutoff = NULL,
+       fill_cutoff_by = NULL,
        palreverse = FALSE,
        size_min = 1,
        size_max = 10,
@@ -37,6 +86,13 @@ Usage:
        palette = "Spectral",
        palcolor = NULL,
        alpha = 1,
+       border_color = "black",
+       border_size = 0.5,
+       border_alpha = 1,
+       lower_quantile = 0,
+       upper_quantile = 0.99,
+       lower_cutoff = NULL,
+       upper_cutoff = NULL,
        facet_by = NULL,
        facet_scales = "fixed",
        facet_ncol = NULL,
@@ -78,6 +134,7 @@ Usage:
        size_by = NULL,
        fill_by = NULL,
        fill_cutoff = NULL,
+       fill_cutoff_by = NULL,
        palreverse = FALSE,
        size_min = 1,
        size_max = 10,
@@ -86,6 +143,13 @@ Usage:
        palette = "Spectral",
        palcolor = NULL,
        alpha = 1,
+       border_color = "black",
+       border_size = 0.5,
+       border_alpha = 1,
+       lower_quantile = 0,
+       upper_quantile = 0.99,
+       lower_cutoff = NULL,
+       upper_cutoff = NULL,
        facet_by = NULL,
        facet_scales = "fixed",
        facet_ncol = NULL,
@@ -117,74 +181,105 @@ Arguments:
 
     data: A data frame.
 
-       x: A character vector specifying the column to use for the
-          x-axis. A numeric column is expected.
+       x: A character string naming the column for the x-axis. Must be
+          a numeric column (bars extend from 0 to the data value).
 
-       y: A character vector specifying the column to use for the
-          y-axis. A factor/character column is expected.
+       y: A character string naming the column for the y-axis. Must be
+          a factor or character column (each level gets a lollipop
+          bar).
 
-   x_sep: A character vector to concatenate multiple columns in x.
-          Default is "_".
+   x_sep: A character string used to join multiple ‘x’ column values
+          into a single factor level. Only used when x is non-numeric
+          and multiple columns are provided. Default: ‘"_"’.
 
-   y_sep: A character vector to concatenate multiple columns in y.
-          Default is "_".
+   y_sep: A character string used to join multiple ‘y’ column values
+          into a single factor level. Only used when y is non-numeric
+          and multiple columns are provided. Default: ‘"_"’.
 
-    flip: A logical value indicating whether to flip the x and y axes.
-          Default is FALSE.
+    flip: A logical value. If ‘TRUE’, the x and y axes are swapped via
+          ‘coord_flip()’. Dimension calculation accounts for the flip.
+          Default: ‘FALSE’.
 
-split_by: The column(s) to split data by and plot separately.
+split_by: The column(s) to split data by and generate separate plots
+          for each level. The split column is processed for ‘keep_na’ /
+          ‘keep_empty’ before splitting.
 
-split_by_sep: The separator for multiple split_by columns. See
-          ‘split_by’
+split_by_sep: A character string used to concatenate multiple
+          ‘split_by’ column values. Default: ‘"_"’.
 
-size_name: A character vector specifying the name for the size legend.
+size_name: A character string for the size legend title. When ‘NULL’
+          (the default), the ‘size_by’ column name is used.
 
-fill_name: A character vector specifying the name for the fill legend.
+fill_name: A character string for the fill colour-bar legend title.
+          When ‘NULL’ (the default), the ‘fill_by’ column name is used.
 
-fill_cutoff_name: A character vector specifying the name for the fill
-          cutoff legend.
+fill_cutoff_name: A character string for the fill cutoff legend title
+          (shown when ‘fill_cutoff’ is active). Defaults to ‘"<fill_by>
+          <fill_cutoff>"’, e.g. ‘"mpg < 18"’.
 
-  add_bg: A logical value indicating whether to add a background color
-          to the plot. Default is FALSE.
+  add_bg: A logical value. If ‘TRUE’, alternating background stripes
+          are drawn behind the points via ‘bg_layer()’. The striped
+          axis is determined by ‘bg_direction’. Requires the striped
+          axis to be non-numeric. Default: ‘FALSE’.
 
-bg_palette: A character vector specifying the palette for the
-          background color. Default is "stripe".
+bg_palette: A character string specifying the palette for the
+          background stripe colours. Passed to ‘bg_layer()’. Default:
+          ‘"stripe"’.
 
-bg_palcolor: A character vector specifying the color for the background
-          color.
+bg_palcolor: A character vector of colours for the background stripes.
+          Passed to ‘bg_layer()’. When ‘NULL’ (default), colours are
+          derived from ‘bg_palette’.
 
-bg_alpha: A numeric value specifying the alpha for the background
-          color. Default is 0.2.
+bg_alpha: A numeric value in ‘[0, 1]’ for the transparency of the
+          background stripes. Default: ‘0.2’.
 
-bg_direction: A character vector specifying the direction for the
-          background color. Default is "vertical". Other options are
-          "horizontal". "h" and "v" are also accepted.
+bg_direction: A character string specifying which axis receives the
+          alternating background stripes. ‘"vertical"’ (default)
+          stripes by x levels; ‘"horizontal"’ stripes by y levels.
+          Abbreviations ‘"v"’ and ‘"h"’ are also accepted.
 
- size_by: Which column to use as the size of the dots. It must be a
-          numeric column. If not provided, the size will be the count
-          of the instances for each 'y' in 'x'. For 'ScatterPlot', it
-          can be a single numeric value to specify the size of the
-          dots.
+ size_by: A character string naming a numeric column whose values
+          control dot size. When ‘NULL’ (the default), the
+          per-combination observation count is computed automatically
+          (via ‘dplyr::summarise(n = n())’) and used as the size
+          variable. If ‘fill_by’ is also present, the first value of
+          ‘fill_by’ per combination is retained with a warning. A
+          single numeric value is also accepted and sets a constant dot
+          size (used by ‘ScatterPlot’).
 
- fill_by: Which column to use as the fill the dots. It must be a
-          numeric column. If not provided, all dots will be filled with
-          the same color at the middle of the palette.
+ fill_by: A character string naming a numeric column whose values
+          control the fill colour of the dots (and lollipop inner
+          bars). A continuous gradient from ‘palette’ is applied via
+          ‘scale_fill_gradientn()’. When ‘NULL’ (the default), all dots
+          are filled with a single constant colour from the middle of
+          the palette.
 
-fill_cutoff: A numeric value specifying the cutoff for the fill column.
-          By default, the fill direction is "up". If TRUE, the fill
-          direction is "down". When the direction is "up", the values
-          less than the cutoff will be filled with grey. When the
-          direction is "down", the values greater than the cutoff will
-          be filled with grey.
+fill_cutoff: A string expression specifying which values of ‘fill_by’
+          to grey out. Format: an operator followed by a number, e.g.
+          ‘"< 18"’, ‘"<= 18"’, ‘"> 18"’, or ‘">= 18"’. Values matching
+          the condition are set to ‘NA’ and rendered in grey
+          (‘"grey80"’), while the rest are coloured by the fill
+          gradient. The operator determines which side of the threshold
+          is greyed out, independent of ‘palreverse’. A numeric value
+          is also accepted as shorthand for ‘"<"’ (e.g. ‘18’ is
+          equivalent to ‘"< 18"’). Requires ‘fill_by’ to be set.
+
+fill_cutoff_by: A character string giving the column used to decide
+          which dots are greyed out. Defaults to ‘fill_by’, so the
+          cutoff is applied to the column that also drives the fill
+          colour. Set it to another column to grey out dots based on a
+          different measure while still colouring them by ‘fill_by’.
 
 palreverse: A logical value indicating whether to reverse the palette.
           Default is FALSE.
 
-size_min: A numeric value specifying the minimum size of the dots.
-          Default is 1.
+size_min: A numeric value for the smallest dot size in the
+          ‘scale_size(range = c(size_min, size_max))’ range. Default:
+          ‘1’.
 
-size_max: A numeric value specifying the maximum size of the dots.
-          Default is 10.
+size_max: A numeric value for the largest dot size in the
+          ‘scale_size(range = c(size_min, size_max))’ range. Default:
+          ‘10’.
 
    theme: A character string or a theme class (i.e.
           ggplot2::theme_classic) specifying the theme to use. Default
@@ -203,6 +298,44 @@ palcolor: A character string specifying the color to use in the
           for those values).
 
    alpha: A numeric value specifying the transparency of the plot.
+
+border_color: Controls the dot border colour and lollipop outer-shadow
+          appearance:
+
+            • ‘TRUE’ — dot borders and lollipop inner bars follow the
+              ‘fill_by’ gradient via ‘scale_color_gradientn()’;
+              lollipop outer shadow is black.
+
+            • ‘"black"’ (default) — constant black borders on dots and
+              black outer shadow on lollipop bars.
+
+            • A colour string (e.g. ‘"red"’, ‘"#FF0000"’) — constant
+              colour for both dot borders and lollipop outer shadows.
+
+            • ‘FALSE’ — no dot borders and no lollipop outer shadow
+              (the inner coloured bars remain visible in lollipop
+              mode).
+
+border_size: A numeric value for the stroke width of dot borders and
+          the base linewidth of lollipop bars. In lollipop mode, the
+          outer shadow uses ‘border_size * 4’ and the inner bar uses
+          ‘border_size * 2’. Default: ‘0.5’.
+
+border_alpha: A numeric value in ‘[0, 1]’ controlling the transparency
+          of dot borders and lollipop bar segments. Default: ‘1’.
+
+lower_quantile, upper_quantile: Lower and upper quantiles for the
+          continuous color/fill scale. The actual cutoffs are
+          determined by these quantiles when ‘lower_cutoff’ and
+          ‘upper_cutoff’ are ‘NULL’. Defaults: ‘lower_quantile = 0’,
+          ‘upper_quantile = 0.99’.
+
+lower_cutoff, upper_cutoff: Explicit lower and upper cutoffs for the
+          continuous color/fill scale. When ‘NULL’ (the default), the
+          cutoffs are determined by ‘lower_quantile’ and
+          ‘upper_quantile’ via ‘quantile’. Values outside the
+          ‘[lower_cutoff, upper_cutoff]’ range are clamped (winsorized)
+          to the nearest cutoff value.
 
 facet_by: A character string specifying the column name of the data
           frame to facet the plot. Otherwise, the data will be split by
@@ -225,7 +358,8 @@ facet_byrow: A logical value indicating whether to fill the plots by
 
 x_text_angle: A numeric value specifying the angle of the x-axis text.
 
-    seed: The random seed to use. Default is 8525.
+    seed: The random seed for reproducibility. Passed to
+          ‘validate_common_args()’. Default: ‘8525’.
 
 aspect.ratio: A numeric value specifying the aspect ratio of the plot.
 
@@ -277,105 +411,158 @@ keep_empty: One of FALSE, TRUE and "level". It can also take a named
               palette to maintain consistency across multiple plots.
               Alias: ‘levels’
 
- combine: Whether to combine the plots into one when facet is FALSE.
-          Default is TRUE.
+ combine: A logical value. If ‘TRUE’ (the default), the list of
+          per-split plots is combined into a single ‘patchwork’ object.
+          If ‘FALSE’, returns the raw list.
 
-    nrow: A numeric value specifying the number of rows in the facet.
+nrow, ncol, byrow: Integers controlling the layout of combined plots
+          via ‘patchwork::wrap_plots()’. ‘byrow = TRUE’ (default) fills
+          the layout row-wise.
 
-    ncol: A numeric value specifying the number of columns in the
-          facet.
+axes, axis_titles: Strings controlling how axes and axis titles are
+          handled across combined plots. Passed to ‘combine_plots()’.
+          See ‘?patchwork::wrap_plots’ for options (‘"keep"’,
+          ‘"collect"’, ‘"collect_x"’, ‘"collect_y"’).
 
-   byrow: A logical value indicating whether to fill the plots by row.
+  guides: A string controlling guide collection across combined plots.
+          Passed to ‘combine_plots()’.
 
-    axes: A string specifying how axes should be treated. Passed to
-          ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’ is
-          used and ‘combine’ is TRUE. Options are:
-
-            • 'keep' will retain all axes in individual plots.
-
-            • 'collect' will remove duplicated axes when placed in the
-              same run of rows or columns of the layout.
-
-            • 'collect_x' and 'collect_y' will remove duplicated x-axes
-              in the columns or duplicated y-axes in the rows
-              respectively.
-
-axis_titles: A string specifying how axis titltes should be treated.
-          Passed to ‘patchwork::wrap_plots()’. Only relevant when
-          ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'keep' will retain all axis titles in individual plots.
-
-            • 'collect' will remove duplicated titles in one direction
-              and merge titles in the opposite direction.
-
-            • 'collect_x' and 'collect_y' control this for x-axis
-              titles and y-axis titles respectively.
-
-  guides: A string specifying how guides should be treated in the
-          layout. Passed to ‘patchwork::wrap_plots()’. Only relevant
-          when ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'collect' will collect guides below to the given nesting
-              level, removing duplicates.
-
-            • 'keep' will stop collection at this level and let guides
-              be placed alongside their plot.
-
-            • 'auto' will allow guides to be collected if a upper level
-              tries, but place them alongside the plot if not.
-
-  design: Specification of the location of areas in the layout, passed
-          to ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’
-          is used and ‘combine’ is TRUE. When specified, ‘nrow’,
-          ‘ncol’, and ‘byrow’ are ignored. See
-          ‘patchwork::wrap_plots()’ for more details.
+  design: A custom layout specification for combined plots. Passed to
+          ‘combine_plots()’. When specified, ‘nrow’, ‘ncol’, and
+          ‘byrow’ are ignored.
 
      ...: Additional arguments.
 
 Value:
 
-     A ggplot object or wrap_plots object or a list of ggplot objects
+     A ‘ggplot’ object (single plot), a ‘patchwork’ object (when
+     ‘combine = TRUE’ with ‘split_by’), or a list of ‘ggplot’ objects
+     (when ‘combine = FALSE’).
 
-     A ggplot object or wrap_plots object or a list of ggplot objects
+     A ‘ggplot’ object (single plot), a ‘patchwork’ object (when
+     ‘combine = TRUE’ with ‘split_by’), or a list of ‘ggplot’ objects
+     (when ‘combine = FALSE’).
+
+split_by Workflow (DotPlot):
+
+     When ‘split_by’ is provided, the following pipeline executes:
+
+       1. *Column validation* — ‘check_columns()’ resolves ‘split_by’
+          (force_factor, allow_multi, concat_multi).
+
+       2. *NA / empty pre-processing* — ‘process_keep_na_empty()’
+          handles ‘keep_na’ / ‘keep_empty’ for the split column before
+          splitting, then removes the split column from the per-split
+          ‘keep_na’/‘keep_empty’ lists.
+
+       3. *Data splitting* — splits ‘data’ by ‘split_by’ levels
+          (preserving factor level order).
+
+       4. *Per-split palette / colour* — ‘check_palette()’ and
+          ‘check_palcolor()’ resolve per-split palette and colour
+          overrides.
+
+       5. *Per-split legend* — ‘check_legend()’ resolves
+          ‘legend.position’ and ‘legend.direction’ per split.
+
+       6. *Per-split title* — when ‘title’ is a function, it receives
+          the default title (the split level name) and can return a
+          custom string; otherwise ‘title %||% split_level’ is used.
+
+       7. *Dispatch* — each split subset is passed to ‘DotPlotAtomic’
+          (with ‘lollipop = FALSE’).
+
+       8. *Combination* — ‘combine_plots()’ assembles the list of plots
+          via ‘patchwork::wrap_plots’, honouring
+          ‘nrow’/‘ncol’/‘byrow’/‘design’.
+
+split_by Workflow (LollipopPlot):
+
+     Same pipeline as ‘DotPlot’ above, but dispatches to
+     ‘DotPlotAtomic’ with ‘lollipop = TRUE’.
 
 Examples:
 
      mtcars <- datasets::mtcars
      mtcars$carb <- factor(mtcars$carb)
      mtcars$gear <- factor(mtcars$gear)
+     
+     # --- Basic dot plot (factor × factor, size + fill) ---
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18)
+             fill_by = "mpg", fill_cutoff = "< 18")
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, add_bg = TRUE)
+             fill_by = "mpg", fill_cutoff = "> 18")
+     
+     # --- Background stripes ---
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, add_bg = TRUE,
+             fill_by = "mpg", fill_cutoff = "< 18", add_bg = TRUE)
+     DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
+             fill_by = "mpg", fill_cutoff = "< 18", add_bg = TRUE,
              bg_direction = "h")
+     
+     # --- Faceting ---
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, facet_by = "cyl")
+             fill_by = "mpg", fill_cutoff = "< 18", facet_by = "cyl")
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, facet_by = "cyl",
+             fill_by = "mpg", fill_cutoff = "< 18", facet_by = "cyl",
              facet_scales = "free_x")
+     
+     # --- split_by ---
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, split_by = "cyl")
+             fill_by = "mpg", fill_cutoff = "< 18", split_by = "cyl")
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, split_by = "cyl",
+             fill_by = "mpg", fill_cutoff = "< 18", split_by = "cyl",
              palette = list("4" = "Set1", "6" = "Paired", "8" = "Reds"))
-     # works as a scatter plot
+     
+     # --- Scatter plot (both axes numeric) ---
      DotPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18, fill_cutoff_name = "Small mpgs")
-     # keep_na and keep_empty
+             fill_by = "mpg", fill_cutoff = "< 18",
+             fill_cutoff_name = "Small mpgs")
+     
+     # --- keep_na and keep_empty ---
      mtcars$carb[mtcars$carb == "1"] <- NA
      mtcars$gear[mtcars$gear == "3"] <- NA
      DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
-             fill_by = "mpg", fill_cutoff = 18,
+             fill_by = "mpg", fill_cutoff = "< 18",
              keep_na = TRUE, keep_empty = TRUE)
      
+     # --- Border customization ---
+     DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
+             fill_by = "mpg", border_color = "red", border_size = 2)
+     DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
+             fill_by = "mpg", border_color = TRUE, border_size = 1.5,
+             border_alpha = 0.5)
+     DotPlot(mtcars, x = "carb", y = "gear",
+             fill_by = "mpg", border_color = FALSE)
+     
+     # --- Colour scale trimming ---
+     DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
+             fill_by = "mpg", lower_quantile = 0.05, upper_quantile = 0.95)
+     DotPlot(mtcars, x = "carb", y = "gear", size_by = "wt",
+             fill_by = "mpg", lower_cutoff = 15, upper_cutoff = 25)
+     
+     
+     mtcars <- datasets::mtcars
+     
+     # --- Basic lollipop ---
      LollipopPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
                   fill_by = "mpg")
+     
+     # --- Faceting ---
      LollipopPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
-                  fill_by = "mpg", fill_cutoff = 18, facet_by = "cyl",
+                  fill_by = "mpg", fill_cutoff = "< 18", facet_by = "cyl",
                   facet_scales = "free_y")
+     
+     # --- split_by ---
      LollipopPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
                   split_by = "vs", palette = list("0" = "Reds", "1" = "Blues"))
+     
+     # --- Border customization ---
+     LollipopPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
+                  fill_by = "mpg", border_color = "red", border_size = 2)
+     LollipopPlot(mtcars, x = "qsec", y = "drat", size_by = "wt",
+                  fill_by = "mpg", border_color = TRUE, border_size = 1.5,
+                  border_alpha = 0.5)
+     LollipopPlot(mtcars, x = "qsec", y = "drat",
+                  fill_by = "mpg", border_color = FALSE)
      

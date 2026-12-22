@@ -10,11 +10,15 @@ recorded in `commands`.
 ## Arguments
 
 - **meta** — (REQUIRED, auto-injected) Metadata of the samples. Required columns:
-  `Sample`, `RNAData`. The `RNAData` column should contain:
+  `Sample`, `RNAData`. The `RNAData` column should contain the path to the 10X
+  or ParseBio data, either a directory or a file:
   - A directory containing `barcodes.tsv.gz`, `features.tsv.gz`, `matrix.mtx.gz`
-    (10X Genomics), loaded by `Seurat::Read10X` or `Seurat::ReadParseBio`
-  - A `.loom` file, loaded by `SeuratDisk::Connect()`
-  - A `.h5` file, loaded by `Seurat::Read10X_h5()`
+    (10X Genomics), loaded by `Seurat::Read10X`, `Seurat::ReadParseBio`, or the
+    HIVE data. Prefixed filenames such as `'<prefix>.barcodes.tsv.gz'` are also
+    supported.
+  - A `.loom` file, loaded by `SeuratDisk::Connect()` and converted to a Seurat
+    object.
+  - A `.h5` file, loaded by `Seurat::Read10X_h5()`.
 
   **This argument is automatically injected by the tool from the session's
   sample table. Do NOT pass it in `params`.**
@@ -41,3 +45,9 @@ recorded in `commands`.
 A JSON summary with `loaded`, the selected `samples`, `n_samples`,
 `n_cells` and `n_features`. With `loaded: false`, no sample produced data —
 report that rather than running QC.
+
+## Prerequisites
+
+Reading an HDF5 `.h5` file requires the `hdf5r` package on the host. If it is
+not installed, loading fails with `Please install hdf5r to read HDF5 files.`
+Matrix-market files or directories do not require `hdf5r`.

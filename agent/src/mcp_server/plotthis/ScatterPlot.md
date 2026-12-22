@@ -2,7 +2,36 @@ Scatter Plot
 
 Description:
 
-     Scatter Plot
+     Draws a scatter plot with optional size encoding, colour encoding
+     (continuous gradient or discrete palette), point highlighting, and
+     axis transformations. This is the user-facing wrapper around
+     ‘ScatterPlotAtomic’ that adds ‘split_by’ support (generating
+     separate sub-plots per group) and combines them via ‘patchwork’.
+
+     Key features:
+
+        • *Variable point size* - ‘size_by’ accepts either a numeric
+          constant or a column name.
+
+        • *Colour modes* - numeric ‘color_by’ produces a continuous
+          gradient; factor/character ‘color_by’ produces a discrete
+          palette.
+
+        • *Colour scale trimming* - ‘lower_quantile’ / ‘upper_quantile’
+          (or explicit ‘lower_cutoff’ / ‘upper_cutoff’) trim/clamp
+          continuous colour scale extremes.
+
+        • *Border modes* - ‘border_color’ can be a constant colour,
+          ‘TRUE’ (track the fill gradient), or omitted.
+
+        • *Point highlighting* - ‘highlight’ accepts indices, rownames,
+          logical ‘TRUE’, or a string expression.
+
+        • *Axis transformation* - ‘xtrans’ / ‘ytrans’ support log,
+          sqrt, and other scale transformations.
+
+        • *Split sub-plots* - ‘split_by’ produces one scatter plot per
+          group level, combined into a single ‘patchwork’ layout.
 
 Usage:
 
@@ -14,12 +43,17 @@ Usage:
        size_name = NULL,
        color_by = NULL,
        color_name = NULL,
+       lower_quantile = 0,
+       upper_quantile = 0.99,
+       lower_cutoff = NULL,
+       upper_cutoff = NULL,
        palreverse = FALSE,
        split_by = NULL,
        split_by_sep = "_",
        shape = 21,
        alpha = ifelse(shape %in% 21:25, 0.65, 1),
        border_color = "black",
+       border_size = 0.5,
        highlight = NULL,
        highlight_shape = 16,
        highlight_size = 3,
@@ -64,51 +98,102 @@ Arguments:
        y: A character string specifying the column name of the data
           frame to plot for the y-axis.
 
- size_by: Which column to use as the size of the dots. It must be a
-          numeric column. Or it can be a numeric value to specify the
-          size of the dots.
+ size_by: Either a numeric constant (uniform dot size) or a character
+          string naming a numeric column whose values control dot size
+          via ‘scale_size_area(max_size = 6)’. Default: ‘2’.
 
-size_name: A character vector specifying the name for the size legend.
+size_name: A character string for the size legend title. When ‘NULL’
+          (default), the ‘size_by’ column name is used. Ignored when
+          ‘size_by’ is a numeric constant.
 
-color_by: Which column to use as the color of the dots. It could be a
-          numeric column or a factor/character column. For shapes
-          21-25, the color is applied to the fill color.
+color_by: A character string naming a column whose values control dot
+          colour. Can be numeric (continuous gradient via
+          ‘scale_fill_gradientn()’ / ‘scale_color_gradientn()’) or
+          factor/character (discrete palette via ‘scale_fill_manual()’
+          / ‘scale_color_manual()’). For shapes 21-25, the colour is
+          applied to the fill aesthetic. When ‘NULL’ (default), all
+          dots are rendered in a single colour derived from the
+          palette.
 
-color_name: A character vector specifying the name for the color
-          legend.
+color_name: A character string for the colour legend title. When ‘NULL’
+          (default), the ‘color_by’ column name is used.
+
+lower_quantile, upper_quantile: Lower and upper quantiles for the
+          continuous color/fill scale. The actual cutoffs are
+          determined by these quantiles when ‘lower_cutoff’ and
+          ‘upper_cutoff’ are ‘NULL’. Defaults: ‘lower_quantile = 0’,
+          ‘upper_quantile = 0.99’.
+
+lower_cutoff, upper_cutoff: Explicit lower and upper cutoffs for the
+          continuous color/fill scale. When ‘NULL’ (the default), the
+          cutoffs are determined by ‘lower_quantile’ and
+          ‘upper_quantile’ via ‘quantile’. Values outside the
+          ‘[lower_cutoff, upper_cutoff]’ range are clamped (winsorized)
+          to the nearest cutoff value.
 
 palreverse: A logical value indicating whether to reverse the palette.
           Default is FALSE.
 
-split_by: The column(s) to split data by and plot separately.
+split_by: The column(s) to split data by and generate separate scatter
+          plots for each level. The split column is processed before
+          splitting; multiple columns are concatenated with
+          ‘split_by_sep’.
 
-split_by_sep: The separator for multiple split_by columns. See
-          ‘split_by’
+split_by_sep: A character string used to concatenate multiple
+          ‘split_by’ column values. Default: ‘"_"’.
 
-   shape: A numeric value specifying the shape of the points. Default
-          is 21.
+   shape: A numeric value specifying the point shape. Default: ‘21’
+          (filled circle with border). Shapes 21-25 support separate
+          fill and border colour aesthetics; all other shapes use a
+          single colour aesthetic.
 
    alpha: A numeric value specifying the transparency of the plot.
 
-border_color: A character vector specifying the color for the border of
-          the points. Or TRUE to use the fill color as the border
-          color.
+border_color: Controls the point border colour. For shapes 21-25:
 
-highlight: A vector of indexes or rownames to select the points to
-          highlight. It could also be an expression (in string) to
-          filter the data.
+            • ‘"black"’ (default) - constant black border.
 
-highlight_shape: A numeric value specifying the shape of the
-          highlighted points. Default is 16.
+            • A colour string (e.g. ‘"red"’, ‘"#FF0000"’) - constant
+              colour border.
 
-highlight_size: A numeric value specifying the size of the highlighted
-          points. Default is 3.
+            • ‘TRUE’ - border colour tracks the ‘color_by’ gradient /
+              palette via ‘scale_color_gradientn()’ /
+              ‘scale_color_manual()’.
 
-highlight_color: A character vector specifying the color of the
-          highlighted points. Default is "red".
+          For shapes without a fill aesthetic (not 21-25), this
+          parameter has no effect.
 
-highlight_alpha: A numeric value specifying the transparency of the
-          highlighted points. Default is 1.
+border_size: A numeric value specifying the point border size. Default:
+          ‘0.5’.
+
+highlight: Specifies which points to highlight with an overlaid
+          ‘geom_point()’ layer. Accepted values:
+
+            • ‘NULL’ (default) - no highlighting.
+
+            • ‘TRUE’ - all points are highlighted.
+
+            • A numeric vector -- row indices of points to highlight.
+
+            • A single character string -- an R expression (e.g. ‘"x >
+              0"’) that is parsed with ‘rlang::parse_expr()’ and
+              evaluated via ‘filter()’ to select rows.
+
+            • A character vector -- rownames of points to highlight. An
+              error is thrown if the data has no rownames.
+
+highlight_shape: A numeric value specifying the point shape for
+          highlighted points. Default: ‘16’ (filled circle). Shapes
+          21-25 use the ‘fill’ aesthetic; other shapes use ‘color’.
+
+highlight_size: A numeric value specifying the size of highlighted
+          points. Default: ‘3’.
+
+highlight_color: A character string specifying the colour of
+          highlighted points. Default: ‘"red"’.
+
+highlight_alpha: A numeric value in ‘[0, 1]’ specifying the
+          transparency of highlighted points. Default: ‘1’.
 
    theme: A character string or a theme class (i.e.
           ggplot2::theme_classic) specifying the theme to use. Default
@@ -165,67 +250,74 @@ subtitle: A character string specifying the subtitle of the plot.
 
     ylab: A character string specifying the y-axis label.
 
- combine: Whether to combine the plots into one when facet is FALSE.
-          Default is TRUE.
+ combine: A logical value. If ‘TRUE’ (the default), the list of
+          per-split plots is combined into a single ‘patchwork’ object
+          via ‘combine_plots()’. If ‘FALSE’, returns the raw list of
+          ‘ggplot’ objects.
 
-    nrow: A numeric value specifying the number of rows in the facet.
+nrow, ncol, byrow: Integers controlling the layout of combined plots
+          via ‘combine_plots()’. ‘byrow = TRUE’ (default) fills the
+          layout row-wise.
 
-    ncol: A numeric value specifying the number of columns in the
-          facet.
+    seed: The random seed for reproducibility. Passed to
+          ‘validate_common_args()’. Default: ‘8525’.
 
-   byrow: A logical value indicating whether to fill the plots by row.
+axes, axis_titles: Strings controlling how axes and axis titles are
+          handled across combined plots. Passed to ‘combine_plots()’.
+          See ‘?patchwork::wrap_plots’ for options (‘"keep"’,
+          ‘"collect"’, ‘"collect_x"’, ‘"collect_y"’).
 
-    seed: The random seed to use. Default is 8525.
+  guides: A string controlling guide collection across combined plots.
+          Passed to ‘combine_plots()’.
 
-    axes: A string specifying how axes should be treated. Passed to
-          ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’ is
-          used and ‘combine’ is TRUE. Options are:
-
-            • 'keep' will retain all axes in individual plots.
-
-            • 'collect' will remove duplicated axes when placed in the
-              same run of rows or columns of the layout.
-
-            • 'collect_x' and 'collect_y' will remove duplicated x-axes
-              in the columns or duplicated y-axes in the rows
-              respectively.
-
-axis_titles: A string specifying how axis titltes should be treated.
-          Passed to ‘patchwork::wrap_plots()’. Only relevant when
-          ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'keep' will retain all axis titles in individual plots.
-
-            • 'collect' will remove duplicated titles in one direction
-              and merge titles in the opposite direction.
-
-            • 'collect_x' and 'collect_y' control this for x-axis
-              titles and y-axis titles respectively.
-
-  guides: A string specifying how guides should be treated in the
-          layout. Passed to ‘patchwork::wrap_plots()’. Only relevant
-          when ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'collect' will collect guides below to the given nesting
-              level, removing duplicates.
-
-            • 'keep' will stop collection at this level and let guides
-              be placed alongside their plot.
-
-            • 'auto' will allow guides to be collected if a upper level
-              tries, but place them alongside the plot if not.
-
-  design: Specification of the location of areas in the layout, passed
-          to ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’
-          is used and ‘combine’ is TRUE. When specified, ‘nrow’,
-          ‘ncol’, and ‘byrow’ are ignored. See
-          ‘patchwork::wrap_plots()’ for more details.
+  design: A custom layout specification for combined plots. Passed to
+          ‘combine_plots()’. When specified, ‘nrow’, ‘ncol’, and
+          ‘byrow’ are ignored.
 
      ...: Additional arguments.
 
 Value:
 
-     A ggplot object or wrap_plots object or a list of ggplot objects
+     A ‘ggplot’ object (single plot), a ‘patchwork’ object (when
+     ‘combine = TRUE’ with ‘split_by’), or a named list of ‘ggplot’
+     objects (when ‘combine = FALSE’), each with ‘height’ and ‘width’
+     attributes in inches.
+
+split_by Workflow:
+
+     When ‘split_by’ is provided:
+
+       1. *Seed validation* - ‘validate_common_args()’ sets the random
+          seed for reproducibility.
+
+       2. *Theme resolution* - ‘process_theme()’ resolves the ‘theme’
+          string or function.
+
+       3. *Split column resolution* - ‘check_columns()’ validates
+          ‘split_by’ (force_factor, allow_multi, concat_multi).
+
+       4. *Data splitting* - unused factor levels are dropped and the
+          data is split into a named list (preserving factor level
+          order). When ‘split_by = NULL’, a single-element list named
+          ‘"..."’ is used.
+
+       5. *Per-split palette / colour* - ‘check_palette()’ and
+          ‘check_palcolor()’ resolve per-split palette and colour
+          overrides.
+
+       6. *Per-split legend* - ‘check_legend()’ resolves
+          ‘legend.position’ and ‘legend.direction’ per split.
+
+       7. *Per-split title* - when ‘title’ is a function, it receives
+          the default title (the split level name) and can return a
+          custom string; otherwise ‘title %||% split_level’ is used.
+
+       8. *Dispatch* - each split subset is passed to
+          ‘ScatterPlotAtomic()’.
+
+       9. *Combination* - ‘combine_plots()’ assembles the list of plots
+          via ‘patchwork::wrap_plots’, honouring
+          ‘nrow’/‘ncol’/‘byrow’/‘design’.
 
 Examples:
 
@@ -237,30 +329,40 @@ Examples:
         w = abs(rnorm(20)),
         t = sample(c("A", "B"), 20, replace = TRUE)
      )
+     
+     # --- Basic scatter plot ---
      ScatterPlot(data, x = "x", y = "y")
      
-     # highlight points
+     # --- Highlight points ---
      ScatterPlot(data, x = "x", y = "y", highlight = 'x > 0')
      
-     # size_by is a numeric column
+     # --- Size encoding (column name) ---
      ScatterPlot(data, x = "x", y = "y", size_by = "w")
      
-     # color_by is a numeric column
+     # --- Colour encoding (numeric gradient) ---
      ScatterPlot(data, x = "x", y = "y", color_by = "w")
      
-     # color_by is a factor/character column and set a border_color
+     # --- Colour encoding (categorical) with border ---
      ScatterPlot(data, x = "x", y = "y", size_by = "w", color_by = "t",
       border_color = "red")
      
-     # Same border_color as the fill color
+     # --- Border colour tracks fill gradient ---
      ScatterPlot(data, x = "x", y = "y", size_by = "w", color_by = "t",
       border_color = TRUE)
      
-     # Shape doesn't have fill color
+     # --- Shape without fill (single colour aesthetic) ---
      ScatterPlot(data, x = "x", y = "y", size_by = "w", color_by = "t",
       shape = 1, palette = "Set1")
      
-     # Change color per plot
+     # --- split_by with per-split palcolor ---
      ScatterPlot(data, x = "x", y = "y", split_by = "t",
                  palcolor = list(A = "blue", B = "red"))
+     
+     # --- Colour scale limits (quantile-based) ---
+     ScatterPlot(data, x = "x", y = "y", color_by = "w",
+                 lower_quantile = 0.1, upper_quantile = 0.9)
+     
+     # --- Colour scale limits (explicit cutoffs) ---
+     ScatterPlot(data, x = "x", y = "y", color_by = "w",
+                 lower_cutoff = 0, upper_cutoff = 1)
      

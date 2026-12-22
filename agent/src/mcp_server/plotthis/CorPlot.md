@@ -1,8 +1,18 @@
-CorPlot
+Correlation scatter plot
 
 Description:
 
-     Generate scatter correlation plot for two variables.
+     Draws a scatter plot of two numeric variables with a linear
+     regression line, optional correlation statistics, and point
+     highlighting.  This is the public entry point that wraps
+     ‘CorPlotAtomic’ with ‘split_by’ support.
+
+     Key features include *group-based colouring* (‘group_by’), *point
+     highlighting* by expression, rowname, or index, *annotation items*
+     (regression equation, R-squared, p-value, Spearman/Pearson/Kendall
+     rho, N), *raster rendering* for large datasets, *faceting*
+     (‘facet_by’), and *splitting* into separate sub-plots via
+     ‘split_by’.
 
 Usage:
 
@@ -83,59 +93,93 @@ group_by: Columns to group the data for plotting For those plotting
 group_by_sep: The separator for multiple group_by columns. See
           ‘group_by’
 
-group_name: The name of the group in the legend.
+group_name: A character string used as the colour legend title. When
+          ‘NULL’, the ‘group_by’ column name is used.
 
-split_by: The column(s) to split data by and plot separately.
+split_by: The column(s) to split the data by and produce separate
+          sub-plots.  Multiple columns are concatenated with
+          ‘split_by_sep’.
 
-split_by_sep: The separator for multiple split_by columns. See
-          ‘split_by’
+split_by_sep: A character string to separate concatenated ‘split_by’
+          columns.  Default ‘"_"’.
 
- pt_size: The size of the points.
+ pt_size: A numeric value specifying the size of the points. Default:
+          ‘2’.
 
-pt_shape: The shape of the points.
+pt_shape: A numeric value specifying the shape of the points (see
+          ‘geom_point’).  Default: ‘16’ (filled circle).
 
-  raster: Whether to use raster graphics for plotting.
+  raster: A logical value.  When ‘TRUE’, uses
+          ‘scattermore::geom_scattermore()’ for efficient rendering of
+          large datasets.  Default: ‘FALSE’.
 
    alpha: A numeric value specifying the transparency of the plot.
 
-raster_dpi: The DPI of the raster graphics.
+raster_dpi: An integer vector of length 1 or 2 specifying the raster
+          resolution in (width, height) pixels.  When a single value is
+          provided, it is recycled.  Default: ‘c(512, 512)’.
 
-highlight: The items to be highlighted. Could be either a vector of
-          rownames if data has rownames, or a vector of indices, or An
-          expression that can be evaluated by ‘dplyr::filter’ to get
-          the highlighted items.
+highlight: Specifies which points to emphasise.  Can be:
 
-highlight_color: The color of the highlighted points.
+            • ‘TRUE’ — highlight all points.
 
-highlight_size: The size of the highlighted points.
+            • A character expression (e.g. ‘'Species == "setosa"'’) —
+              evaluated via ‘dplyr::filter’.
 
-highlight_alpha: The alpha of the highlighted points.
+            • A character vector — matched against rownames of the
+              data.
 
-highlight_stroke: The stroke of the highlighted points.
+            • A numeric vector — treated as row indices.
 
-anno_items: The items to be annotated on the plot. Available items:
-          "eq", "r2", "p", "spearman", "pearson", "kendall", "n".
+          Default: ‘NULL’ (no highlighting).
 
-anno_size: The size of the annotation text.
+highlight_color: A character string specifying the colour of the
+          highlighted point borders.  Default: ‘"black"’.
 
- anno_fg: The color of the annotation text.
+highlight_size: A numeric value specifying the size of the highlighted
+          points (the inner fill).  Default: ‘1’.
 
- anno_bg: The background color of the annotation text.
+highlight_alpha: A numeric value specifying the alpha transparency of
+          the highlighted points.  Default: ‘1’.
 
-anno_bg_r: The radius of the background of the annotation text.
+highlight_stroke: A numeric value specifying the stroke width of the
+          highlighted point borders.  The outer layer size is
+          ‘highlight_size + highlight_stroke’.  Default: ‘0.8’.
 
-anno_position: The position of the annotation text. Available
-          positions: "topleft", "topright", "bottomleft",
-          "bottomright". Shortcuts: "tl", "tr", "bl", "br".
+anno_items: A character vector specifying which statistics to display
+          as text annotation.  Available items: ‘"eq"’ (regression
+          equation), ‘"r2"’ (R-squared), ‘"p"’ (p-value), ‘"spearman"’,
+          ‘"pearson"’, ‘"kendall"’, ‘"n"’ (observation count).
+          Default: ‘c("eq", "r2", "p")’.
 
-add_smooth: Whether to add a linear regression line.
+anno_size: A numeric value specifying the font size of the annotation
+          text (scaled by ‘base_size / 12’).  Default: ‘3’.
 
-smooth_color: The color of the regression line.
+ anno_fg: A character string specifying the colour of the annotation
+          text.  Default: ‘"black"’.
 
-smooth_width: The width of the regression line.
+ anno_bg: A character string specifying the background colour of the
+          annotation text boxes.  Default: ‘"white"’.
 
-smooth_se: Whether to add the standard error band to the regression
-          line.
+anno_bg_r: A numeric value specifying the corner radius of the
+          annotation text background boxes.  Default: ‘0.1’.
+
+anno_position: A character string specifying the corner position of the
+          annotation text.  One of ‘"topleft"’ (alias ‘"tl"’),
+          ‘"topright"’ (‘"tr"’), ‘"bottomleft"’ (‘"bl"’),
+          ‘"bottomright"’ (‘"br"’).
+
+add_smooth: A logical value.  When ‘TRUE’ (default), a linear
+          regression line (‘geom_smooth(method = "lm")’) is added.
+
+smooth_color: A character string specifying the colour of the
+          regression line.  Default: ‘"red2"’.
+
+smooth_width: A numeric value specifying the linewidth of the
+          regression line.  Default: ‘1.5’.
+
+smooth_se: A logical value.  When ‘TRUE’, a standard error band is
+          drawn around the regression line.  Default: ‘FALSE’.
 
    theme: A character string or a theme class (i.e.
           ggplot2::theme_classic) specifying the theme to use. Default
@@ -195,77 +239,79 @@ legend.position: A character string specifying the position of the
 legend.direction: A character string specifying the direction of the
           legend.
 
-    seed: The random seed to use. Default is 8525.
+    seed: A numeric seed for reproducibility.  Passed to
+          ‘validate_common_args()’.
 
- combine: Whether to combine the plots into one when facet is FALSE.
-          Default is TRUE.
+ combine: Logical; when ‘TRUE’ (default), returns a combined
+          ‘patchwork’ object.  When ‘FALSE’, returns a named list of
+          individual ‘ggplot’ objects.
 
-    nrow: A numeric value specifying the number of rows in the facet.
+ncol, nrow: Integer number of columns / rows for the combined layout
+          (passed to ‘wrap_plots’).
 
-    ncol: A numeric value specifying the number of columns in the
-          facet.
+   byrow: Logical; fill the combined layout by row.  Default ‘TRUE’.
 
-   byrow: A logical value indicating whether to fill the plots by row.
+    axes: A character string specifying how axes should be treated
+          across the combined layout (passed to ‘wrap_plots’).
 
-    axes: A string specifying how axes should be treated. Passed to
-          ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’ is
-          used and ‘combine’ is TRUE. Options are:
+axis_titles: A character string specifying how axis titles should be
+          treated across the combined layout.  Defaults to ‘axes’.
 
-            • 'keep' will retain all axes in individual plots.
+  guides: A character string specifying how guides (legends) should be
+          collected across panels (passed to ‘combine_plots()’).
 
-            • 'collect' will remove duplicated axes when placed in the
-              same run of rows or columns of the layout.
-
-            • 'collect_x' and 'collect_y' will remove duplicated x-axes
-              in the columns or duplicated y-axes in the rows
-              respectively.
-
-axis_titles: A string specifying how axis titltes should be treated.
-          Passed to ‘patchwork::wrap_plots()’. Only relevant when
-          ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'keep' will retain all axis titles in individual plots.
-
-            • 'collect' will remove duplicated titles in one direction
-              and merge titles in the opposite direction.
-
-            • 'collect_x' and 'collect_y' control this for x-axis
-              titles and y-axis titles respectively.
-
-  guides: A string specifying how guides should be treated in the
-          layout. Passed to ‘patchwork::wrap_plots()’. Only relevant
-          when ‘split_by’ is used and ‘combine’ is TRUE. Options are:
-
-            • 'collect' will collect guides below to the given nesting
-              level, removing duplicates.
-
-            • 'keep' will stop collection at this level and let guides
-              be placed alongside their plot.
-
-            • 'auto' will allow guides to be collected if a upper level
-              tries, but place them alongside the plot if not.
-
-  design: Specification of the location of areas in the layout, passed
-          to ‘patchwork::wrap_plots()’. Only relevant when ‘split_by’
-          is used and ‘combine’ is TRUE. When specified, ‘nrow’,
-          ‘ncol’, and ‘byrow’ are ignored. See
-          ‘patchwork::wrap_plots()’ for more details.
+  design: A custom layout design for the combined plot (passed to
+          ‘combine_plots()’).
 
      ...: Additional arguments.
 
 Value:
 
-     A ggplot object or a list of ggplot objects if ‘combine’ is
-     ‘FALSE’.
+     A ‘ggplot’ object (when ‘split_by’ is ‘NULL’), a ‘patchwork’
+     object (when ‘combine = TRUE’), or a named list of ‘ggplot’
+     objects (when ‘combine = FALSE’), each with ‘height’ and ‘width’
+     attributes in inches.
+
+split_by workflow:
+
+     When ‘split_by’ is provided:
+
+       1. The ‘split_by’ column is validated via ‘check_columns()’ with
+          ‘force_factor = TRUE’. Empty levels are dropped
+          (‘droplevels()’).
+
+       2. The data frame is split by ‘split_by’ (preserving level
+          order).  If ‘split_by’ is ‘NULL’, the data is wrapped in a
+          single-element list with name ‘"..."’.
+
+       3. Per-split ‘palette’, ‘palcolor’, ‘legend.position’, and
+          ‘legend.direction’ are resolved via ‘check_palette()’,
+          ‘check_palcolor()’, and ‘check_legend()’.
+
+       4. ‘CorPlotAtomic()’ is called for each split.  When ‘title’ is
+          a function, it receives the split level name and can generate
+          dynamic titles.
+
+       5. Results are combined via ‘combine_plots()’ (when ‘combine =
+          TRUE’) or returned as a named list.
 
 Examples:
 
      data(iris)
+     
+     # Basic scatter with group colours
      CorPlot(iris, "Sepal.Length", "Sepal.Width", group_by = "Species")
+     
+     # Highlight a specific group with custom stroke
      CorPlot(iris, "Sepal.Length", "Sepal.Width", group_by = "Species",
-      highlight = 'Species == "setosa"', highlight_stroke = 1.5,
-      anno_items = c("eq", "pearson"), anno_position = "bottomright")
-     CorPlot(iris, "Sepal.Length", "Sepal.Width", facet_by = "Species", facet_scales = "free")
+         highlight = 'Species == "setosa"', highlight_stroke = 1.5,
+         anno_items = c("eq", "pearson"), anno_position = "bottomright")
+     
+     # Faceted by species
+     CorPlot(iris, "Sepal.Length", "Sepal.Width", facet_by = "Species",
+         facet_scales = "free")
+     
+     # Per-split palettes
      CorPlot(iris, "Sepal.Length", "Sepal.Width", split_by = "Species",
-             palette = c(setosa = "Set1", versicolor = "Dark2", virginica = "Paired"))
+         palette = c(setosa = "Set1", versicolor = "Dark2", virginica = "Paired"))
      

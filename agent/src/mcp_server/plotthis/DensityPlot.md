@@ -2,8 +2,31 @@ Density Plot / Histogram
 
 Description:
 
-     Density plot and histogram to illustrate the distribution of the
-     data.
+     Density plot for visualising the distribution of a numeric
+     variable. Uses ‘ggplot2::geom_density()’ to render smooth kernel
+     density estimates, with optional grouping, faceting, split-by
+     splitting, and data-distribution rug bars along the baseline.
+
+     This is the public entry point for density plots; the companion
+     ‘Histogram()’ function provides binned-histogram rendering. Both
+     dispatch to the same internal engine (‘DensityHistoPlotAtomic’)
+     with ‘type = "density"’ or ‘type = "histogram"’ respectively.
+
+     Histogram for visualising the distribution of a numeric variable
+     via binned counts. Uses ‘ggplot2::geom_histogram()’, with optional
+     trend-line overlays, zero-skip interpolation, grouping, faceting,
+     and split-by splitting.
+
+     This is the histogram companion to ‘DensityPlot()’. Both dispatch
+     to the same internal engine (‘DensityHistoPlotAtomic’) with ‘type
+     = "histogram"’ or ‘type = "density"’ respectively.
+
+     When ‘use_trend = TRUE’, the histogram bars are replaced entirely
+     by a point-and-line trend; when ‘add_trend = TRUE’, the trend is
+     overlaid on top of the bars. The ‘trend_skip_zero’ option uses
+     ‘zoo::na.approx()’ to interpolate across empty bins for a
+     continuous trend curve — particularly useful with transformed
+     y-axes.
 
 Usage:
 
@@ -128,28 +151,41 @@ group_by: Columns to group the data for plotting For those plotting
 group_by_sep: The separator for multiple group_by columns. See
           ‘group_by’
 
-group_name: A character string to name the legend of group_by
+group_name: A character string used as the legend title for the
+          ‘group_by’ aesthetic. When ‘NULL’ (default), the (possibly
+          concatenated) ‘group_by’ column name is used.
 
-  xtrans: A character string specifying the transformation of the
-          x-axis. Default is "identity". Other options see transform of
-          ‘scale_x_continuous’.
+  xtrans: A character string specifying the transformation applied to
+          the x-axis. Passed to ‘ggplot2::scale_x_continuous(transform
+          = ...)’. Supported values include ‘"identity"’ (default),
+          ‘"log10"’, ‘"log2"’, ‘"sqrt"’, ‘"reverse"’, etc.
 
-  ytrans: A character string specifying the transformation of the
-          y-axis. Default is "identity". Other options see transform of
-          ‘scale_y_continuous’.
+  ytrans: A character string specifying the transformation applied to
+          the y-axis. Passed to ‘ggplot2::scale_y_continuous(transform
+          = ...)’. Used by ‘trend_skip_zero’ to correctly interpolate
+          across zero bins on a transformed scale. Default:
+          ‘"identity"’.
 
-split_by: The column(s) to split data by and plot separately.
+split_by: The column(s) to split data by and plot separately. When
+          ‘combine = TRUE’, the combined plot's data (‘p$data’)
+          contains the rows of every split, tagged with the ‘split_by’
+          column. For ggraph-based plots (e.g. ‘Network’,
+          ‘ClustreePlot’), the node layout of every split is exposed
+          with the split column, and the original link rows (also
+          tagged with the ‘split_by’ column) are available as the
+          ‘"edges"’ attribute of the data.
 
 split_by_sep: The separator for multiple split_by columns. See
           ‘split_by’
 
-    flip: A logical value. If TRUE, the plot will be flipped.
+    flip: A logical value. If ‘TRUE’, the x and y axes are swapped via
+          ‘coord_flip()’. Dimension calculation accounts for the flip.
 
-position: How should we position the values in each bin? Default is
-          "identity". Unlike the default position = "stack" in
-          ggplot2::geom_histogram or ggplot2::geom_density, the default
-          position is "identity" to show the actual count or density
-          for each group.
+position: A character string specifying the position adjustment for the
+          bars or density curves. Default: ‘"identity"’, which shows
+          the actual count / density per group (unlike ‘ggplot2’'s
+          default ‘"stack"’). Other options: ‘"stack"’, ‘"dodge"’,
+          ‘"fill"’.
 
  palette: A character string specifying the palette to use. A named
           list or vector can be used to specify the palettes for
@@ -172,16 +208,21 @@ palreverse: A logical value indicating whether to reverse the palette.
 
 theme_args: A list of arguments to pass to the theme function.
 
-add_bars: A logical value. If TRUE, add lines to the plot to show the
-          data distribution on the bottom.
+add_bars: A logical value. If ‘TRUE’, a data-distribution rug is drawn
+          along the y = 0 axis using ‘geom_linerange()’. Each group's
+          bars are vertically offset to avoid overlap.
 
-bar_height: A numeric value specifying the height of the bars. The
-          actual height will be calculated based on the maximum density
-          or count.
+bar_height: A numeric value specifying the height (in data units,
+          relative to the maximum y) of the rug bars added by
+          ‘add_bars’. The actual pixel height scales with ‘max_y’.
+          Default: ‘0.025’.
 
-bar_alpha: A numeric value specifying the alpha of the bars.
+bar_alpha: A numeric value in [0, 1] for the transparency of the rug
+          bars. Default: ‘1’.
 
-bar_width: A numeric value specifying the width of the bars.
+bar_width: A numeric value passed as the ‘linewidth’ aesthetic of
+          ‘geom_linerange()’. Controls the thickness of each rug tick.
+          Default: ‘0.1’.
 
  keep_na: A logical value or a character to replace the NA values in
           the data. It can also take a named list to specify different
@@ -327,29 +368,121 @@ axis_titles: A string specifying how axis titltes should be treated.
      ...: Additional arguments.
 
     bins: A numeric value specifying the number of bins for the
-          histogram.
+          histogram. Ignored when ‘type = "density"’. Defaults to ‘30’
+          when neither ‘bins’ nor ‘binwidth’ is provided.
 
-binwidth: A numeric value specifying the width of the bins for the
-          histogram.
+binwidth: A numeric value specifying the width of individual bins for
+          the histogram. Ignored when ‘type = "density"’. Takes
+          precedence over ‘bins’ when both are set.
 
-trend_skip_zero: A logical value. If TRUE, skip the zero count when
-          drawing the trend line.
+trend_skip_zero: A logical value. If ‘TRUE’, bins with zero count are
+          set to ‘NA’ before the trend line is computed, and
+          ‘zoo::na.approx()’ is used to interpolate across the gaps —
+          producing a continuous curve even when some bins are empty.
+          Requires ‘ytrans’ to be correctly specified. Only applies
+          when ‘type = "histogram"’ and ‘use_trend’ or ‘add_trend’ is
+          active.
 
-use_trend: A logical value. If TRUE, use trend line instead of
-          histogram.
+use_trend: A logical value. If ‘TRUE’, the histogram bars are replaced
+          entirely by a trend line (points + connecting line). Only
+          applies when ‘type = "histogram"’.
 
-add_trend: A logical value. If TRUE, add trend line to the histogram.
+add_trend: A logical value. If ‘TRUE’, a trend line is overlaid on top
+          of the histogram bars. Only applies when ‘type =
+          "histogram"’.
 
-trend_alpha: A numeric value specifying the alpha of the trend line and
-          points
+trend_alpha: A numeric value in [0, 1] controlling the transparency of
+          the trend points and line. Default: ‘1’.
 
-trend_linewidth: A numeric value specifying the width of the trend line
+trend_linewidth: A numeric value for the thickness of the trend line.
+          Default: ‘0.8’.
 
-trend_pt_size: A numeric value specifying the size of the trend points
+trend_pt_size: A numeric value for the size of the trend points.
+          Default: ‘1.5’.
 
 Value:
 
-     A ggplot object or wrap_plots object or a list of ggplot objects
+     A ‘ggplot’ object (single plot), a ‘patchwork’ / ‘wrap_plots’
+     object (when ‘split_by’ is provided and ‘combine = TRUE’), or a
+     list of ‘ggplot’ objects (when ‘split_by’ is provided and ‘combine
+     = FALSE’).
+
+     A ‘ggplot’ object (single plot), a ‘patchwork’ / ‘wrap_plots’
+     object (when ‘split_by’ is provided and ‘combine = TRUE’), or a
+     list of ‘ggplot’ objects (when ‘split_by’ is provided and ‘combine
+     = FALSE’).
+
+split_by Workflow:
+
+     When ‘split_by’ is specified, ‘DensityPlot()’ executes the
+     following pipeline:
+
+       1. *Argument validation* — ‘validate_common_args()’ checks the
+          seed and facet-by consistency.
+
+       2. *NA / empty normalisation* — ‘check_keep_na()’ /
+          ‘check_keep_empty()’ convert ‘keep_na’ / ‘keep_empty’ to
+          per-column lists.
+
+       3. *Theme resolution* — ‘process_theme()’ resolves the theme
+          string to a theme function.
+
+       4. *Split column resolution* — ‘check_columns()’ validates
+          ‘split_by’ (force_factor, concat_multi).
+
+       5. *Pre-filtering* — ‘process_keep_na_empty()’ removes NA /
+          empty levels from the split column, then ‘data’ is split by
+          ‘split_by’ levels (order preserved).
+
+       6. *Per-split parameter resolution* — ‘check_palette()’,
+          ‘check_palcolor()’, ‘check_legend()’ resolve palette,
+          palcolor, legend.position, and legend.direction for each
+          split.
+
+       7. *Per-split dispatch* — each split is passed to
+          ‘DensityHistoPlotAtomic(type = "density", ...)’ with its
+          resolved parameters. Title defaults to the split level name
+          unless ‘title’ is a function.
+
+       8. *Combination* — ‘combine_plots()’ assembles the list of plots
+          via ‘patchwork::wrap_plots()’, applying ‘nrow’, ‘ncol’,
+          ‘byrow’, ‘axes’, ‘axis_titles’, ‘guides’, and ‘design’.
+
+     When ‘split_by’ is specified, ‘Histogram()’ executes the following
+     pipeline:
+
+       1. *Argument validation* — ‘validate_common_args()’ checks the
+          seed and facet-by consistency.
+
+       2. *NA / empty normalisation* — ‘check_keep_na()’ /
+          ‘check_keep_empty()’ convert ‘keep_na’ / ‘keep_empty’ to
+          per-column lists.
+
+       3. *Theme resolution* — ‘process_theme()’ resolves the theme
+          string to a theme function.
+
+       4. *Split column resolution* — ‘check_columns()’ validates
+          ‘split_by’ (force_factor, concat_multi).
+
+       5. *Pre-filtering* — ‘process_keep_na_empty()’ removes NA /
+          empty levels from the split column, then ‘data’ is split by
+          ‘split_by’ levels (order preserved).
+
+       6. *Per-split parameter resolution* — ‘check_palette()’,
+          ‘check_palcolor()’, ‘check_legend()’ resolve palette,
+          palcolor, legend.position, and legend.direction for each
+          split.
+
+       7. *Per-split dispatch* — each split is passed to
+          ‘DensityHistoPlotAtomic(type = "histogram", ...)’ with its
+          resolved parameters (including ‘bins’, ‘binwidth’,
+          ‘use_trend’, ‘add_trend’, ‘trend_skip_zero’, ‘trend_alpha’,
+          ‘trend_linewidth’, ‘trend_pt_size’). Title defaults to the
+          split level name unless ‘title’ is a function.
+
+       8. *Combination* — ‘combine_plots()’ assembles the list of plots
+          via ‘patchwork::wrap_plots()’, applying ‘nrow’, ‘ncol’,
+          ‘byrow’, ‘axes’, ‘axis_titles’, ‘guides’, and ‘design’.
 
 Examples:
 
@@ -360,16 +493,22 @@ Examples:
          facet = sample(c("F1", "F2"), 1000, replace = TRUE)
      )
      
+     # basic density
      DensityPlot(data, x = "x")
      DensityPlot(data, x = "x", group_by = "group")
+     
+     # NA / empty level handling
      DensityPlot(data, x = "x", group_by = "group",
          keep_na = TRUE, keep_empty = TRUE)
      DensityPlot(data, x = "x", group_by = "group",
          keep_na = TRUE, keep_empty = 'level')
+     
+     # faceting and splitting
      DensityPlot(data, x = "x", group_by = "group", facet_by = "facet")
      DensityPlot(data, x = "x", split_by = "facet", add_bars = TRUE)
      DensityPlot(data, x = "x", split_by = "facet", add_bars = TRUE,
          palette = c(F1 = "Set1", F2 = "Set2"))
+     
      set.seed(8525)
      data <- data.frame(
          x = sample(setdiff(1:100, c(30:36, 50:55, 70:77)), 1000, replace = TRUE),
@@ -377,14 +516,23 @@ Examples:
          facet = sample(c("F1", "F2"), 1000, replace = TRUE)
      )
      
+     # basic histogram
      Histogram(data, x = "x")
      Histogram(data, x = "x", group_by = "group")
+     
+     # NA / empty level handling
      Histogram(data, x = "x", group_by = "group", keep_na = TRUE, keep_empty = 'level')
+     
+     # add_bars and trend overlays
      Histogram(data, x = "x", split_by = "facet", add_bars = TRUE)
      Histogram(data, x = "x", group_by = "group", add_trend = TRUE)
      Histogram(data, x = "x", group_by = "group", add_trend = TRUE, trend_skip_zero = TRUE)
+     
+     # use_trend replaces bars entirely
      Histogram(data, x = "x", group_by = "group", split_by = "facet",
       use_trend = TRUE, trend_pt_size = 3)
+     
+     # per-split palettes
      Histogram(data, x = "x", group_by = "group", split_by = "facet",
       palette = c(F1 = "Paired", F2 = "Spectral"))
      

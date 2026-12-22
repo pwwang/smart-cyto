@@ -68,15 +68,15 @@ Usage:
        rows_name = "Features",
        ident = NULL,
        assay = NULL,
-       layer = "scale.data",
+       layer = ifelse(plot_type %in% c("heatmap", "dot"), "scale.data", "data"),
        agg = mean,
        group_by = NULL,
+       center_zero = identical(layer, "scale.data"),
        split_by = NULL,
        facet_by = NULL,
        xlab = NULL,
        ylab = NULL,
        x_text_angle = NULL,
-       center_zero = identical(layer, "scale.data"),
        ...
      )
      
@@ -179,7 +179,8 @@ rows_name: Character. The column name used to identify feature rows in
           from (e.g., ‘"data"’, ‘"counts"’, ‘"scale.data"’). For Seurat
           objects, passed to ‘SeuratObject::GetAssayData()’. For Giotto
           objects, passed to ‘GiottoClass::getExpression()’. Default:
-          ‘"scale.data"’.
+          ‘"scale.data"’ for ‘heatmap’ or ‘dot’ plots and ‘"data"’ for
+          other plot types.
 
      agg: Function. The aggregation function applied when ‘plot_type =
           "bar"’. Common choices: ‘mean’ (default), ‘median’, ‘sum’.
@@ -190,6 +191,18 @@ group_by: Character. A metadata column name to further subdivide cells
           within each identity group (e.g., coloring by treatment
           within cell type). Works with ‘"violin"’, ‘"box"’, ‘"bar"’,
           and ‘"ridge"’ plot types. Default: ‘NULL’.
+
+center_zero: Logical. Whether to center the colorbar at zero by making
+          the absolute limits symmetric (i.e. ‘abs(min) == abs(max)’).
+          Only affects plots whose colorbar reflects feature values
+          (heatmap, dot, dim). Ignored if ‘lower_cutoff’/‘upper_cutoff’
+          are provided. When ‘lower_quantile’/‘upper_quantile’ are
+          supplied, the feature values are bounded at those quantiles
+          before the symmetric limits are derived; an unspecified
+          quantile keeps its default (0 lower, 0.99 upper). Intended
+          for 0-centered layers such as ‘"scale.data"’. If ‘NULL’, the
+          default behavior is to center at zero for ‘"scale.data"’ and
+          not center for other layers. Default: ‘NULL’.
 
 split_by: Character vector or ‘TRUE’. Metadata column name(s) to split
           the data into separate plots (one per unique value). If
@@ -213,15 +226,6 @@ facet_by: Character vector. Metadata column name(s) to facet the data
 x_text_angle: Numeric. Angle (in degrees) for x-axis text labels. Used
           for ‘"violin"’, ‘"box"’, and ‘"bar"’ plot types. Default:
           ‘NULL’ (defaults to ‘45’).
-
-center_zero: Logical. Whether to center the colorbar at zero by making
-          the absolute limits symmetric (i.e. ‘abs(min) == abs(max)’).
-          Only affects plots whose colorbar reflects feature values
-          (heatmap, dot, dim). Ignored if ‘lower_cutoff’/‘upper_cutoff’
-          are provided. Intended for 0-centered layers such as
-          ‘"scale.data"’. If ‘NULL’, the default behavior is to center
-          at zero for ‘"scale.data"’ and not center for other layers.
-          Default: ‘NULL’.
 
      ...: Additional arguments passed to the underlying ‘plotthis’
           plotting function, determined by ‘plot_type’:
@@ -385,17 +389,17 @@ Examples:
           ident = "SubCellType", group_by = "Phase", comparisons = TRUE)
      }
      FeatureStatPlot(pancreas_sub, features = c("Rbp4", "Pyy"), ident = "SubCellType",
-        add_bg = TRUE, add_box = TRUE, stack = TRUE, layer = "data")
+        add_bg = TRUE, add_box = TRUE, stack = TRUE)
      # Use `pos_only` to include only cells with positive expression of all features
      FeatureStatPlot(pancreas_sub, features = c("Rbp4", "Pyy"), ident = "SubCellType",
-        add_bg = TRUE, add_box = TRUE, stack = TRUE, pos_only = "all", layer = "data")
+        add_bg = TRUE, add_box = TRUE, stack = TRUE, pos_only = "all")
      FeatureStatPlot(pancreas_sub, features = c(
             "Sox9", "Anxa2", "Bicc1", # Ductal
             "Neurog3", "Hes6", # EPs
             "Fev", "Neurod1", # Pre-endocrine
             "Rbp4", "Pyy", # Endocrine
             "Ins1", "Gcg", "Sst", "Ghrl" # Beta, Alpha, Delta, Epsilon
-        ), ident = "SubCellType", add_bg = TRUE, stack = TRUE, layer = "data",
+        ), ident = "SubCellType", add_bg = TRUE, stack = TRUE,
         legend.position = "top", legend.direction = "horizontal")
      FeatureStatPlot(pancreas_sub, plot_type = "box", features = c(
            "Sox9", "Anxa2", "Bicc1", # Ductal
@@ -404,10 +408,10 @@ Examples:
            "Rbp4", "Pyy", # Endocrine
            "Ins1", "Gcg", "Sst", "Ghrl" # Beta, Alpha, Delta, Epsilon
         ), ident = "SubCellType", add_bg = TRUE, stack = TRUE, flip = TRUE,
-        legend.position = "top", legend.direction = "horizontal", layer = "data")
+        legend.position = "top", legend.direction = "horizontal")
      # Use splitting instead of facetting
      FeatureStatPlot(pancreas_sub, features = c("Neurog3", "Rbp4", "Ins1"),
-        ident = "CellType", split_by = TRUE, layer = "data")
+        ident = "CellType", split_by = TRUE)
      
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "G2M_score", reduction = "UMAP")
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "G2M_score", reduction = "UMAP",
@@ -419,22 +423,22 @@ Examples:
      
      # Label and highlight cell points
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Rbp4", reduction = "UMAP",
-        highlight = 'SubCellType == "Delta"', layer = "data")
+        highlight = 'SubCellType == "Delta"')
      FeatureStatPlot(pancreas_sub, plot_type = "dim",
         features = "Rbp4", split_by = "Phase", reduction = "UMAP",
-        highlight = TRUE, theme = "theme_blank", layer = "data")
+        highlight = TRUE, theme = "theme_blank")
      
      # Add a density layer
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Rbp4", reduction = "UMAP",
-        add_density = TRUE, layer = "data")
+        add_density = TRUE)
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Rbp4", reduction = "UMAP",
-        add_density = TRUE, density_filled = TRUE, layer = "data")
+        add_density = TRUE, density_filled = TRUE)
      
      # Change the plot type from point to the hexagonal bin
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Rbp4", reduction = "UMAP",
-        hex = TRUE, layer = "data")
+        hex = TRUE)
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Rbp4", reduction = "UMAP",
-        hex = TRUE, hex_bins = 20, layer = "data")
+        hex = TRUE, hex_bins = 20)
      
      # Show lineages on the plot based on the pseudotime
      FeatureStatPlot(pancreas_sub, plot_type = "dim", features = "Lineage3", reduction = "UMAP",
@@ -445,7 +449,7 @@ Examples:
         lineages = "Lineage3", lineages_span = 0.1)
      
      FeatureStatPlot(pancreas_sub, plot_type = "dim",
-       features = c("Sox9", "Anxa2", "Bicc1"), reduction = "UMAP", layer = "data",
+       features = c("Sox9", "Anxa2", "Bicc1"), reduction = "UMAP",
        theme = "theme_blank",
        theme_args = list(plot.subtitle = ggplot2::element_text(size = 10),
           strip.text = ggplot2::element_text(size = 8))
@@ -453,16 +457,15 @@ Examples:
      
      # Plot multiple features with different scales
      endocrine_markers <- c("Ins1", "Gcg", "Sst", "Ghrl")
-     FeatureStatPlot(pancreas_sub, endocrine_markers, reduction = "UMAP", plot_type = "dim",
-        layer = "data")
+     FeatureStatPlot(pancreas_sub, endocrine_markers, reduction = "UMAP", plot_type = "dim")
      FeatureStatPlot(pancreas_sub, endocrine_markers, reduction = "UMAP", lower_quantile = 0,
-        upper_quantile = 0.8, plot_type = "dim", layer = "data")
+        upper_quantile = 0.8, plot_type = "dim")
      FeatureStatPlot(pancreas_sub, endocrine_markers, reduction = "UMAP",
-        lower_cutoff = 1, upper_cutoff = 4, plot_type = "dim", layer = "data")
+        lower_cutoff = 1, upper_cutoff = 4, plot_type = "dim")
      FeatureStatPlot(pancreas_sub, endocrine_markers, reduction = "UMAP", bg_cutoff = 2,
-        lower_cutoff = 2, upper_cutoff = 4, plot_type = "dim", layer = "data")
+        lower_cutoff = 2, upper_cutoff = 4, plot_type = "dim")
      FeatureStatPlot(pancreas_sub, c("Sst", "Ghrl"), split_by = "Phase", reduction = "UMAP",
-        plot_type = "dim", layer = "data")
+        plot_type = "dim")
      FeatureStatPlot(pancreas_sub, features = c("G2M_score", "nCount_RNA"),
         ident = "SubCellType", plot_type = "dim", facet_by = "Phase", split_by = TRUE, ncol = 1)
      

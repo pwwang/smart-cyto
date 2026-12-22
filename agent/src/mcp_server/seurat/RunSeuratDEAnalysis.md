@@ -40,7 +40,9 @@ recorded as `RunSeuratDEAnalysis` in `commands`.
   cells to test, e.g. `"Group == 'tumor'"`. Evaluated like `dplyr::filter()`.
 
 - **error** (default: `true`) — Raise when `ident_1`/`ident_2` is not a level
-  of `group_by`; `false` returns an empty table with a warning instead.
+  of `group_by`; `false` converts missing-label checks into a warning and an
+  empty table instead. Does **not** suppress Seurat `FindMarkers()` errors
+  (see Preflight).
 
 - **`...` forwarded to `Seurat::FindMarkers()`** — `min.pct` (default 0.1),
   `logfc.threshold` (default 0.25), `only.pos`, `test.use`, `features`, …
@@ -67,3 +69,20 @@ group, by adjusted p-value then descending log2 fold change), `top_stats`
 the table), `output_path`, `gene_list_path` (with `selection`) and
 `commands`. Statistics are rounded to 4 significant digits; an absent or
 non-finite value is `null`.
+
+## Preflight
+
+Before a contrast, count the cells left in the subset by `group_by` (for
+example with `table()` on the filtered metadata). Every requested group needs
+at least 3 cells. Errors such as `Cell group 1 has fewer than 3 cells` or
+`'NC' (ident_1) is not found in 'Group' (group_by)` mean the subset has too few
+cells (often one or none) in the group; change the subset or skip the
+contrast. A misspelled label is a different failure.
+
+The `error` argument does not suppress this Seurat error: `error = FALSE` still
+fails. It only converts missing-label checks into a warning and an empty
+result.
+
+Any `features` passed through `...` must exist in the chosen `assay`; check the
+feature names before calling. Failures with `features =` have surfaced as
+`subscript out of bounds` inside `rowSums`.
