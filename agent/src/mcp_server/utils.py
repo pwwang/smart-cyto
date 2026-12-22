@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import numbers
 import os
 import re
 import aiosqlite
@@ -189,44 +190,56 @@ def _is_loadable_path(value) -> bool:
     return bool(is_directly_loadable(s))
 
 
-def merge_samples(updates, existing, *, keep_missing: bool = True):
-    """Merge ``updates`` onto ``existing`` by ``Sample`` (no suffixes).
+def sample_key(value) -> str | None:
+    """Canonical string key for matching a ``Sample`` label across tables.
 
-    An update's non-empty cell wins (a blank update never erases an existing
-    value), and columns that exist only in ``existing`` are preserved verbatim.
-
-    With ``keep_missing=True`` (the default, used by ``upsert_samples`` /
-    ``prepare_dataset``) the sample set is their union in existing order with
-    new samples appended. With ``keep_missing=False`` the result is reindexed
-    strictly to ``updates``' samples, so samples absent from the update are
-    dropped — while every extra metadata column and the prepared
-    ``RNAData``/``Format`` value still follow a matching ``Sample``.
-
-    One exception: for ``RNAData`` (and its ``Format``), a prepared, loadable
-    path on disk always wins over a remote URL/accession update — discovery
-    must never regress a prepared sample back to its GEO source URL.
+    A numeric-looking label written to ``samples.tsv`` reads back through
+    ``pd.read_csv`` as ``int64`` (``71``) while a prepared update carries the
+    string (``"71"``); both key to ``"71"``. Optional blanks/NA key to ``None``
+    and are never matched. String labels are otherwise preserved verbatim:
+    ``"02"`` stays ``"02"`` rather than being coerced to ``"2"``, and
+    surrounding whitespace is not stripped (exact string matching).
     """
-    existing_samples = set(existing["Sample"])
-    new_samples = [s for s in updates["Sample"] if s not in existing_samples]
+    if value is None:
+        return None
+    import pandas as pd
 
-    order = (
-        list(existing["Sample"]) + new_samples
-        if keep_missing
-        else list(updates["Sample"])
-    )
-    merged = existing.set_index("Sample").reindex(order)
-    update_by_sample = updates.set_index("Sample")
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        f = float(value)
+        if f.is_integer():
+            return str(int(f))
+        return str(f)
+    s = str(value)
+    return s if s.strip() else None
 
+
+def _apply_update_values(merged, incoming):
+    """Fold keyed ``incoming`` into keyed ``merged`` (same index).
+
+    An update's non-empty cell wins; a prepared, loadable ``RNAData`` path on
+    disk beats a remote URL/accession update (with its ``Format``).
+    """
     keep_existing = None
-    if "RNAData" in update_by_sample.columns and "RNAData" in merged.columns:
-        incoming = update_by_sample["RNAData"].reindex(merged.index)
+    if "RNAData" in incoming.columns and "RNAData" in merged.columns:
+        incoming_rna = incoming["RNAData"].reindex(merged.index)
         keep_existing = (
             merged["RNAData"].map(_is_loadable_path)
-            & incoming.map(is_remote_rna)
+            & incoming_rna.map(is_remote_rna)
         )
 
-    for col in update_by_sample.columns:
-        values = update_by_sample[col].reindex(merged.index)
+    for col in incoming.columns:
+        values = incoming[col].reindex(merged.index)
         if col in merged.columns:
             present = values.notna() & (values.astype(str).str.len() > 0)
             take = present
@@ -235,7 +248,116 @@ def merge_samples(updates, existing, *, keep_missing: bool = True):
             merged[col] = values.where(take, merged[col])
         else:
             merged[col] = values
+    return merged
+
+
+def _collapse_sample_keys(df, key_col: str = "__sample_key__"):
+    """Fold rows sharing a canonical key into one, keeping table order.
+
+    Later duplicates behave like updates over the first occurrence (non-empty
+    wins, loadable ``RNAData``/``Format`` beats a remote URL). This heals a
+    table already polluted by the numeric-label bug: the URL row plus the
+    prepared row collapse to one row carrying the local path and metadata.
+    """
+    import pandas as pd
+
+    if df.empty or not df[key_col].duplicated().any():
+        return df
+
+    merged = df.loc[~df[key_col].duplicated(keep="first")].set_index(key_col)
+    dup_mask = df[key_col].duplicated(keep="first")
+    for pos in range(len(df)):
+        if not bool(dup_mask.iloc[pos]):
+            continue
+        row = df.iloc[[pos]].copy()
+        key = row[key_col].iloc[0]
+        payload = row.drop(columns=[key_col])
+        payload.index = pd.Index([key], name=key_col)
+        merged = _apply_update_values(merged, payload)
     return merged.reset_index()
+
+
+def merge_samples(updates, existing, *, keep_missing: bool = True):
+    """Merge ``updates`` onto ``existing`` by ``Sample`` (no suffixes).
+
+    An update's non-empty cell wins (a blank update never erases an existing
+    value), and columns that exist only in ``existing`` are preserved verbatim.
+
+    ``Sample`` is matched by its canonical string form (:func:`sample_key`), so
+    numeric-looking labels read back as ``int64`` (``71``) match their string
+    updates (``"71"``) instead of being appended as new samples. The output
+    ``Sample`` values are the string form; ``"02"`` stays ``"02"``.
+
+    With ``keep_missing=True`` (the default, used by ``upsert_samples`` /
+    ``prepare_dataset``) the sample set is their union in existing order with
+    new samples appended. With ``keep_missing=False`` the result is reindexed
+    strictly to ``updates``' samples, so samples absent from the update are
+    dropped — while every extra metadata column and the prepared
+    ``RNAData``/``Format`` value still follow a matching ``Sample``.
+
+    Rows with a blank/NA ``Sample`` have no key: existing ones are preserved
+    when ``keep_missing=True`` (and dropped when reindexing to ``updates``),
+    and update rows with a blank ``Sample`` are ignored.
+
+    One exception to update-wins: for ``RNAData`` (and its ``Format``), a
+    prepared, loadable path on disk always wins over a remote URL/accession
+    update — discovery must never regress a prepared sample back to its GEO
+    source URL.
+    """
+    import pandas as pd
+
+    existing = existing.copy()
+    updates = updates.copy()
+
+    # Canonical string keys for the existing rows (synthetic unique keys for
+    # blank/NA labels so those rows survive ``keep_missing=True`` without
+    # matching each other or any update).
+    existing_keys: list[str] = []
+    synthetic_samples: dict[str, Any] = {}
+    for i, value in enumerate(existing["Sample"].tolist()):
+        key = sample_key(value)
+        if key is None:
+            key = f"\x00missing-sample-{i}"
+            synthetic_samples[key] = value
+        existing_keys.append(key)
+    existing["__sample_key__"] = existing_keys
+    existing["Sample"] = [synthetic_samples.get(k, k) for k in existing_keys]
+    if existing["__sample_key__"].duplicated().any():
+        existing = _collapse_sample_keys(existing)
+
+    # Update rows without a usable Sample label cannot key a sample: ignore.
+    if updates.empty:
+        valid_updates = updates.copy()
+        valid_updates["__sample_key__"] = pd.Series([], dtype=object)
+    else:
+        update_keys = updates["Sample"].map(sample_key)
+        keep = update_keys.notna()
+        valid_updates = updates.loc[keep].copy()
+        valid_updates["__sample_key__"] = update_keys[keep].astype(object)
+        valid_updates["Sample"] = valid_updates["__sample_key__"].astype(str)
+        if valid_updates["__sample_key__"].duplicated().any():
+            valid_updates = _collapse_sample_keys(valid_updates)
+
+    existing_by_key = existing.set_index("__sample_key__").drop(columns=["Sample"])
+    updates_by_key = valid_updates.set_index("__sample_key__").drop(
+        columns=["Sample"]
+    )
+
+    if keep_missing:
+        order = list(existing_by_key.index)
+        seen = set(order)
+        order.extend(k for k in updates_by_key.index if k not in seen)
+    else:
+        order = list(updates_by_key.index)
+
+    merged = existing_by_key.reindex(order)
+    merged = _apply_update_values(merged, updates_by_key)
+    merged = merged.reset_index().rename(columns={"__sample_key__": "Sample"})
+    if synthetic_samples:
+        merged["Sample"] = [
+            synthetic_samples.get(v, v) for v in merged["Sample"].tolist()
+        ]
+    return merged
 
 
 async def upsert_samples(rows: list[dict], session_id: str) -> Path:
@@ -250,7 +372,9 @@ async def upsert_samples(rows: list[dict], session_id: str) -> Path:
     upd = pd.DataFrame(rows)
     table = await samples_table_path(session_id)
     if table.exists():
-        existing = pd.read_csv(table, sep="\t")
+        # Read Sample as text so leading zeros ("02") survive and numeric
+        # labels are keyed by their canonical string form.
+        existing = pd.read_csv(table, sep="\t", dtype={"Sample": str})
         if "Sample" in existing.columns:
             existing = heal_suffixed_columns(existing)
             upd = merge_samples(upd, existing)

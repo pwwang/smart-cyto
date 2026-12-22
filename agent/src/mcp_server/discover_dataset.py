@@ -10,7 +10,7 @@ from src.improvements.instrument import recorded_tool
 from src.config import MCP_WORKDIR
 from src.mcp_server.formats import detect_format
 from src.mcp_server.utils import (
-    MERGE_SUFFIX, heal_suffixed_columns, merge_samples,
+    MERGE_SUFFIX, heal_suffixed_columns, merge_samples, sample_key,
     samples_table_path, write_samples_table, build_samples_table_preview,
 )
 
@@ -145,14 +145,20 @@ async def _merge_into_table(found: list[dict], session_id: str):
     preserved_columns, added_samples, dropped_samples = [], [], []
     table = await samples_table_path(session_id)
     if table.exists():
-        existing = pd.read_csv(table, sep="\t")
+        existing = pd.read_csv(table, sep="\t", dtype={"Sample": str})
         if "Sample" in existing.columns:
             # A table written by an older version may already carry
             # suffixed columns; collapse them before merging so the defect
             # cannot feed on itself.
             existing = heal_suffixed_columns(existing)
-            before = set(existing["Sample"].astype(str))
-            after = set(df["Sample"].astype(str))
+            before = {
+                k for v in existing["Sample"].tolist()
+                if (k := sample_key(v)) is not None
+            }
+            after = {
+                k for v in df["Sample"].tolist()
+                if (k := sample_key(v)) is not None
+            }
             # A discovery scan defines the table's sample set: samples missing
             # from this scan are dropped, so `dropped_samples` matches what
             # `samples.tsv` actually holds and a re-discovery purges rows left

@@ -15,7 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from src.mcp_server import geo, http, identity
 from src.improvements.instrument import recorded_tool
 from src.mcp_server.utils import (
-    samples_table_path, upsert_samples, workdir,
+    sample_key, samples_table_path, upsert_samples, workdir,
 )
 
 mcp = FastMCP(
@@ -99,9 +99,12 @@ async def _pass_through(dataset: str, session_id: str) -> dict:
     table = await samples_table_path(session_id)
     existing_samples = None
     if table.exists():
-        existing = pd.read_csv(table, sep="\t")
+        existing = pd.read_csv(table, sep="\t", dtype={"Sample": str})
         if "Sample" in existing.columns:
-            existing_samples = existing["Sample"].astype(str).tolist()
+            existing_samples = [
+                k for v in existing["Sample"].tolist()
+                if (k := sample_key(v)) is not None
+            ]
 
     rows = _loadable_rows(dataset, existing_samples)
     await upsert_samples(rows, session_id)
@@ -349,12 +352,15 @@ async def _reconcile_prepared(accession: str, session_id: str) -> list[dict]:
     table = await samples_table_path(session_id)
     if not geo_root.is_dir() or not table.exists():
         return []
-    existing = pd.read_csv(table, sep="\t")
+    existing = pd.read_csv(table, sep="\t", dtype={"Sample": str})
     if "Sample" not in existing.columns:
         return []
 
     rows: list[dict] = []
-    for sample in existing["Sample"].astype(str):
+    for value in existing["Sample"].tolist():
+        sample = sample_key(value)
+        if sample is None:
+            continue
         sample_dir = geo_root / sample
         h5 = sample_dir / "filtered_feature_bc_matrix.h5"
         if geo.is_directly_loadable(str(h5)):
@@ -446,7 +452,7 @@ async def prepare_dataset(
 
     import pandas as pd
 
-    df = pd.read_csv(table, sep="\t")
+    df = pd.read_csv(table, sep="\t", dtype={"Sample": str})
     if "RNAData" not in df.columns or df["RNAData"].dropna().empty:
         return {"error": "The sample table has no RNAData values to prepare."}
 
@@ -463,7 +469,10 @@ async def prepare_dataset(
                 "downloaded_bytes": 0,
                 "note": "Already directly loadable; no changes made.",
             }
-        result["samples"] = df["Sample"].astype(str).tolist()
+        result["samples"] = [
+            k for v in df["Sample"].tolist()
+            if (k := sample_key(v)) is not None
+        ]
         result["actions"] = [
             {"sample": s, "action": "passed_through"} for s in result["samples"]
         ]
