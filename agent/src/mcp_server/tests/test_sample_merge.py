@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from src.mcp_server import discover_dataset as dd
+from src.mcp_server import main as mcp_main
 from src.mcp_server import prepare_dataset as pd_mod
 from src.mcp_server.utils import (
     merge_samples,
@@ -392,3 +393,267 @@ async def test_prepare_dataset_no_path_reconciles_numeric_labels(session_id):
     assert by.loc["77", "RNAData"] == paths["77"]
     assert by.loc["71", "Group"] == "PaC"
     assert by.loc["77", "Group"] == "Control"
+
+
+# ---------------------------------------------------------------------------
+# edit_sampletable: group assignments and clinical-file key matching
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_group_assignments_numeric_labels(session_id):
+    """GSE267209: string dict keys must match numeric-looking sample labels."""
+    samples = [str(s) for s in range(71, 79)]
+    groups = {s: ("PaC" if i < 5 else "Control") for i, s in enumerate(samples)}
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\tFormat\n"
+        + "".join(f"{s}\t/geo/{s}\tmtx\n" for s in samples)
+    )
+    assert pd.read_csv(table, sep="\t")["Sample"].dtype.kind == "i"
+
+    result = await mcp_main.edit_sampletable(
+        group_assignments=groups, session_id=session_id
+    )
+
+    assert "error" not in result
+    assert result["message"] == "Clinical info added successfully."
+    assert result["group_counts"] == {"PaC": 5, "Control": 3}
+    assert "Group" in result["columns"]
+    assert all(isinstance(row["Sample"], str) for row in result["preview"])
+
+    df = _read_str_table(table)
+    assert len(df) == 8
+    assert df["Sample"].tolist() == samples
+    assert df.set_index("Sample")["Group"].to_dict() == groups
+    by = df.set_index("Sample")
+    for s in samples:
+        assert by.loc[s, "RNAData"] == f"/geo/{s}"
+        assert by.loc[s, "Format"] == "mtx"
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_group_assignments_unmatched_key_error(session_id):
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\n"
+        "71\t/p/71\n"
+        "77\t/p/77\n"
+    )
+
+    result = await mcp_main.edit_sampletable(
+        group_assignments={"71": "PaC", "77": "Control", "99": "Other"},
+        session_id=session_id,
+    )
+
+    assert result == {
+        "error": (
+            "Some samples in group_assignments not found in sample table: "
+            "['99']"
+        )
+    }
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_group_assignments_numeric_dict_keys(session_id):
+    """Direct callers may pass int keys; canonical keys still match."""
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\n"
+        "71\t/p/71\n"
+        "77\t/p/77\n"
+    )
+
+    result = await mcp_main.edit_sampletable(
+        group_assignments={71: "PaC", 77: "Control"},
+        session_id=session_id,
+    )
+
+    assert "error" not in result
+    assert result["group_counts"] == {"PaC": 1, "Control": 1}
+    df = _read_str_table(table)
+    assert df.set_index("Sample")["Group"].to_dict() == {
+        "71": "PaC", "77": "Control",
+    }
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_group_assignments_leading_zero_labels(session_id):
+    """Leading zeros are preserved as distinct sample labels, not coerced."""
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\n"
+        "02\t/p/02\n"
+        "2\t/p/2\n"
+        "10\t/p/10\n"
+    )
+    assert pd.read_csv(table, sep="\t")["Sample"].tolist() == [2, 2, 10]
+
+    result = await mcp_main.edit_sampletable(
+        group_assignments={"02": "B", "2": "C", "10": "A"},
+        session_id=session_id,
+    )
+
+    assert "error" not in result
+    assert result["group_counts"] == {"A": 1, "B": 1, "C": 1}
+    df = _read_str_table(table)
+    assert df["Sample"].tolist() == ["02", "2", "10"]
+    assert df.set_index("Sample")["Group"].to_dict() == {
+        "02": "B", "2": "C", "10": "A",
+    }
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_group_assignments_mixed_and_blank_sample(session_id):
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\n"
+        "71\t/p/71\n"
+        "S2\t/p/S2\n"
+        "\t/p/orphan\n"
+    )
+
+    result = await mcp_main.edit_sampletable(
+        group_assignments={"71": "PaC", "S2": "Control"},
+        session_id=session_id,
+    )
+
+    assert "error" not in result
+    assert result["group_counts"] == {"PaC": 1, "Control": 1}
+    df = _read_str_table(table)
+    assert len(df) == 3
+    assert df["Sample"].tolist()[:2] == ["71", "S2"]
+    assert pd.isna(df.loc[2, "Sample"])
+    assert df.loc[0, "Group"] == "PaC"
+    assert df.loc[1, "Group"] == "Control"
+    # A blank Sample row must not be assigned a group.
+    assert pd.isna(df.loc[2, "Group"])
+    assert df.loc[2, "RNAData"] == "/p/orphan"
+
+    # A blank assignment key cannot match the blank Sample row either.
+    bad = await mcp_main.edit_sampletable(
+        group_assignments={"": "X", "71": "PaC", "S2": "Control"},
+        session_id=session_id,
+    )
+    assert bad == {
+        "error": (
+            "Some samples in group_assignments not found in sample table: ['']"
+        )
+    }
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_clinical_file_numeric_labels(session_id, tmp_path):
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\tFormat\n"
+        "71\t/p/71\tmtx\n"
+        "77\t/p/77\tmtx\n"
+    )
+    assert pd.read_csv(table, sep="\t")["Sample"].dtype.kind == "i"
+    clinical = tmp_path / "clinical.tsv"
+    clinical.write_text(
+        "Sample\tGroup\tAge\n"
+        "71\tPaC\t65\n"
+        "77\tControl\t72\n"
+    )
+
+    result = await mcp_main.edit_sampletable(
+        clinical_file=str(clinical), session_id=session_id
+    )
+
+    assert "error" not in result
+    assert result["group_counts"] == {"PaC": 1, "Control": 1}
+    df = _read_str_table(table)
+    assert len(df) == 2
+    assert df["Sample"].tolist() == ["71", "77"]
+    assert not df["Sample"].duplicated().any()
+    by = df.set_index("Sample")
+    assert by.loc["71", "Group"] == "PaC"
+    assert by.loc["77", "Group"] == "Control"
+    assert by.loc["71", "Age"] == 65
+    assert by.loc["77", "Age"] == 72
+    assert by.loc["71", "RNAData"] == "/p/71"
+    assert by.loc["77", "RNAData"] == "/p/77"
+    assert by.loc["71", "Format"] == "mtx"
+    assert by.loc["77", "Format"] == "mtx"
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_clinical_file_mixed_labels(session_id, tmp_path):
+    """A clinical file read with numeric Sample must still match mixed labels."""
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\tFormat\n"
+        "71\t/p/71\tmtx\n"
+        "S2\t/p/S2\tmtx\n"
+        "77\t/p/77\tmtx\n"
+    )
+    assert pd.read_csv(table, sep="\t")["Sample"].dtype.kind != "i"
+    clinical = tmp_path / "clinical.tsv"
+    clinical.write_text(
+        "Sample\tGroup\tAge\n"
+        "71\tPaC\t65\n"
+        "77\tControl\t72\n"
+    )
+    # pandas reads the all-numeric clinical Sample column as int64.
+    assert pd.read_csv(clinical, sep="\t")["Sample"].dtype.kind == "i"
+
+    result = await mcp_main.edit_sampletable(
+        clinical_file=str(clinical), session_id=session_id
+    )
+
+    assert "error" not in result
+    df = _read_str_table(table)
+    assert len(df) == 3
+    assert not df["Sample"].duplicated().any()
+    assert df["Sample"].tolist() == ["71", "S2", "77"]
+    by = df.set_index("Sample")
+    assert by.loc["71", "Group"] == "PaC"
+    assert by.loc["77", "Group"] == "Control"
+    assert pd.isna(by.loc["S2", "Group"])
+    assert by.loc["71", "Age"] == 65
+    assert by.loc["77", "Age"] == 72
+    assert pd.isna(by.loc["S2", "Age"])
+    for s in ("71", "S2", "77"):
+        assert by.loc[s, "RNAData"] == f"/p/{s}"
+        assert by.loc[s, "Format"] == "mtx"
+
+
+@pytest.mark.asyncio
+async def test_edit_sampletable_clinical_file_preserves_leading_zeros_and_blank(
+    session_id, tmp_path
+):
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\n"
+        "02\t/p/02\n"
+        "2\t/p/2\n"
+        "\t/p/orphan\n"
+    )
+    clinical = tmp_path / "clinical.tsv"
+    clinical.write_text(
+        "Sample\tGroup\tAge\n"
+        "02\tB\t10\n"
+        "2\tC\t20\n"
+        "\tOrphan\t99\n"
+    )
+
+    result = await mcp_main.edit_sampletable(
+        clinical_file=str(clinical), session_id=session_id
+    )
+
+    assert "error" not in result
+    assert result["group_counts"] == {"B": 1, "C": 1}
+    df = _read_str_table(table)
+    assert len(df) == 3  # table rows only; clinical blank row must not add/match
+    assert df["Sample"].tolist()[:2] == ["02", "2"]
+    assert pd.isna(df.loc[2, "Sample"])
+    assert df.loc[0, "Group"] == "B"
+    assert df.loc[1, "Group"] == "C"
+    assert df.loc[0, "Age"] == 10
+    assert df.loc[1, "Age"] == 20
+    # The blank Sample table row is not matched by the blank clinical row.
+    assert pd.isna(df.loc[2, "Group"])
+    assert pd.isna(df.loc[2, "Age"])
+    assert df.loc[2, "RNAData"] == "/p/orphan"

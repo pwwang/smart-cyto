@@ -290,7 +290,7 @@ async def load_seurat(
     import pandas as pd
 
     try:
-        table = pd.read_csv(table_path, sep="\t")
+        table = pd.read_csv(table_path, sep="\t", dtype={"Sample": str})
     except Exception as e:
         return {"status": "error", "content": f"Error reading sample table: {e}"}
     if "RNAData" in table.columns:

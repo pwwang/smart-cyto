@@ -72,7 +72,8 @@ async def read_sampletable(session_id: str = "", limit: int = 200) -> dict:
         }
 
     try:
-        df = pd.read_csv(table_path, sep="\t")
+        # Preserve numeric-looking and leading-zero Sample labels verbatim.
+        df = pd.read_csv(table_path, sep="\t", dtype={"Sample": str})
     except Exception as e:
         return {"error": f"Error reading sample table: {e}"}
 

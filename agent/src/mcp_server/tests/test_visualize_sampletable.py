@@ -6,7 +6,7 @@ import math
 import pandas as pd
 import pytest
 
-from src.mcp_server.utils import write_samples_table
+from src.mcp_server.utils import samples_table_path, write_samples_table
 from src.mcp_server.visualize_sampletable import read_sampletable
 
 
@@ -127,3 +127,22 @@ async def test_read_sampletable_missing_count_and_numeric_metadata(session_id):
     assert columns["Age"]["type"] == "numeric"
     assert "value_counts" not in columns["Age"]
     assert [row["Group"] for row in result["rows"]] == ["A", None, None]
+
+
+@pytest.mark.asyncio
+async def test_read_sampletable_preserves_numeric_like_labels(session_id):
+    """Read paths must return labels verbatim, not pandas-coerced numbers."""
+    table = await samples_table_path(session_id)
+    table.write_text(
+        "Sample\tRNAData\tGroup\n"
+        "71\t/p/71\tPaC\n"
+        "02\t/p/02\tB\n"
+        "2\t/p/2\tC\n"
+    )
+    assert pd.read_csv(table, sep="\t")["Sample"].tolist() == [71, 2, 2]
+
+    result = await read_sampletable(session_id=session_id)
+
+    assert [row["Sample"] for row in result["rows"]] == ["71", "02", "2"]
+    assert [row["Sample"] for row in result["preview"]] == ["71", "02", "2"]
+    assert result["row_count"] == 3

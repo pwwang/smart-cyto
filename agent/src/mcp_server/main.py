@@ -28,6 +28,7 @@ from src.improvements.instrument import recorded_tool
 from src.mcp_server.param_guard import check_or_reject
 from src.mcp_server.utils import (
     active_qs2_path, active_sidecar_path,
+    sample_key,
     samples_table_path, write_samples_table, build_samples_table_preview,
     call_rfunction, workdir,
 )
@@ -63,6 +64,30 @@ improvement_tools.register(mcp)
 def get_current_time() -> str:
     """Return the current UTC time in ISO 8601 format."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _merge_clinical_by_sample_key(df, clinical):
+    """Left-merge ``clinical`` columns onto ``df`` by canonical Sample key.
+
+    ``Sample`` is matched through :func:`sample_key` so numeric-looking labels
+    read as different dtypes still align, while leading-zero/string labels stay
+    verbatim. Blank/NA Sample rows never match (or cross-match) each other, and
+    the table's original Sample values are kept.
+    """
+    import pandas as pd
+
+    key_col = "__sample_key__"
+    while key_col in df.columns or key_col in clinical.columns:
+        key_col += "_"
+
+    right = clinical.copy()
+    right[key_col] = right["Sample"].map(sample_key)
+    right = right.loc[right[key_col].notna()].drop(columns=["Sample"])
+
+    left = df.copy()
+    left[key_col] = left["Sample"].map(sample_key)
+    merged = left.merge(right, on=key_col, how="left")
+    return merged.drop(columns=[key_col])
 
 
 @mcp.tool()
@@ -104,39 +129,51 @@ async def edit_sampletable(
         }
 
     try:
-        df = pd.read_csv(table_path, sep="\t")
+        # Read Sample as text so numeric-looking labels ("71") and leading
+        # zeros ("02") survive verbatim; keys are compared canonically.
+        df = pd.read_csv(table_path, sep="\t", dtype={"Sample": str})
     except Exception as e:
         return {"error": f"Error reading sample table: {e}"}
 
     if clinical_file:
         try:
             if clinical_file.endswith(".csv"):
-                clinical = pd.read_csv(clinical_file)
+                clinical = pd.read_csv(clinical_file, dtype={"Sample": str})
             else:
-                clinical = pd.read_csv(clinical_file, sep="\t")
+                clinical = pd.read_csv(
+                    clinical_file, sep="\t", dtype={"Sample": str}
+                )
 
             if "Sample" not in clinical.columns:
                 return {
                     "error": "Clinical file must have a 'Sample' column."
                 }
 
-            df = df.merge(clinical, on="Sample", how="left")
+            df = _merge_clinical_by_sample_key(df, clinical)
         except Exception as e:
             return {"error": f"Error reading clinical file: {e}"}
 
     if group_assignments:
-        df["Group"] = df["Sample"].map(group_assignments)
-        # Count unmatched samples
-        unmatched = [
-            s
-            for s in group_assignments
-            if s not in set(df["Sample"])
-        ]
+        sample_keys = df["Sample"].map(sample_key)
+        known_keys = {key for key in sample_keys if key is not None}
+        assignments: dict[str, str] = {}
+        unmatched = []
+        for sample, group in group_assignments.items():
+            key = sample_key(sample)
+            if key is None or key not in known_keys:
+                unmatched.append(sample)
+                continue
+            assignments[key] = group
         if unmatched:
             return {
                 "error": f"Some samples in group_assignments not found "
                 f"in sample table: {unmatched}"
             }
+        # Blank/NA Sample rows have no canonical key and stay unassigned.
+        df["Group"] = [
+            assignments.get(key) if key is not None else None
+            for key in sample_keys
+        ]
 
     await write_samples_table(df, session_id)
 
