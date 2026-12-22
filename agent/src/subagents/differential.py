@@ -9,6 +9,8 @@ Tools from the seurat_prep server:
 - ``list_enrichment_gene_sets`` / ``get_enrichment_args`` /
   ``run_enrichment`` — over-representation over a gene list, e.g. one
   group's DE result (the stage-12 loop)
+- ``pseudobulk_counts`` / ``pseudobulk_de`` / ``pseudobulk_support`` —
+  donor-level pseudobulk aggregation, edgeR-QLF DE, and DEG-support comparison
 
 One agent for the family because markers, DE and enrichment are one analysis
 loop. None of these modifies the object on disk; each run is appended to
@@ -41,6 +43,9 @@ _DIFFERENTIAL_TOOLS = (
     "list_enrichment_gene_sets",
     "get_enrichment_args",
     "run_enrichment",
+    "pseudobulk_counts",
+    "pseudobulk_de",
+    "pseudobulk_support",
 )
 
 graph = create_deep_agent(
@@ -57,7 +62,8 @@ graph = create_deep_agent(
 spec = AsyncSubAgent(
     name="differential_agent",
     description=(
-        "Marker genes, differential expression and pathway enrichment on the "
+        "Marker genes, differential expression, donor-level pseudobulk "
+        "aggregation/edgeR-QLF/support checks, and pathway enrichment on the "
         "session's Seurat object: per-group markers, two-group contrasts, and "
         "over-representation of a gene list (e.g. one group's DE result) "
         "against gene sets. Writes the tables to the session's artifacts; "

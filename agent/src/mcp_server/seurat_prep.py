@@ -26,7 +26,9 @@ the latest object on its next call.
 """
 from __future__ import annotations
 
+import csv
 import json
+import math
 import re
 import shutil
 import uuid
@@ -1343,6 +1345,685 @@ async def run_enrichment(
     return {
         "status": "success",
         "content": result,
+        "object_modified": False,
+    }
+
+
+
+# -- donor-level pseudobulk counts, edgeR-QLF DE and support ----------------
+
+_PSEUDOBULK_DIR = "pseudobulk-output"
+_PSEUDOBULK_SUPPORT_COLUMNS = [
+    "celltype",
+    "de_celltype",
+    "contrast",
+    "pb_file",
+    "de_file",
+    "status",
+    "tested_genes",
+    "pb_hits",
+    "sc_hits",
+    "supported",
+    "concordant",
+    "support_pct",
+    "pb_in_sc_pct",
+    "concordance_pct",
+    "zero_hit",
+]
+_EDGER_FILE_RE = re.compile(r"^edgeR@([^@]+)@(.+)\.csv$")
+
+
+def _pseudobulk_setup(qs2_file: Path) -> str:
+    """R setup for the pseudobulk tools: persistence + pseudobulk helpers."""
+    pb_r = Path(__file__).parent / "seurat" / "pseudobulk.R"
+    persist_r = Path(__file__).parent / "seurat" / "seurat_persist.R"
+    return (
+        f"source({_r_str(pb_r)})\n"
+        f"source({_r_str(persist_r)})\n"
+        f"smartcyto_register_qs2({_r_str(qs2_file)})\n"
+        f"smartcyto_reload_seurat({_r_str(qs2_file)})\n"
+    )
+
+
+def _parse_json_str_list(raw: str, name: str) -> tuple[list[str] | None, str | None]:
+    """Parse an optional JSON array of non-empty strings."""
+    if not raw or not raw.strip():
+        return None, None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return None, f"`{name}` must be valid JSON. {e}"
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, str) and item.strip() for item in parsed
+    ):
+        return None, f"`{name}` must be a JSON array of non-empty strings."
+    return [item.strip() for item in parsed], None
+
+
+def _parse_contrasts(raw: str) -> tuple[list[list[str]] | None, str | None]:
+    """Parse JSON contrasts as ``[[ident_1, ident_2], ...]`` or ``[{ident_1, ident_2}, ...]``."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return None, f"`contrasts` must be valid JSON. {e}"
+    if not isinstance(parsed, list) or not parsed:
+        return None, "`contrasts` must be a non-empty JSON array of [ident_1, ident_2] pairs."
+    out: list[list[str]] = []
+    for item in parsed:
+        if isinstance(item, dict) and {"ident_1", "ident_2"} <= set(item):
+            g1, g2 = item.get("ident_1"), item.get("ident_2")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            g1, g2 = item[0], item[1]
+        else:
+            return None, (
+                "Each contrast must be a [ident_1, ident_2] pair or "
+                '{"ident_1": ..., "ident_2": ...} object.'
+            )
+        if (
+            not isinstance(g1, str)
+            or not isinstance(g2, str)
+            or not g1.strip()
+            or not g2.strip()
+            or g1.strip() == g2.strip()
+        ):
+            return None, "Each contrast needs two distinct non-empty string group labels."
+        out.append([g1.strip(), g2.strip()])
+    return out, None
+
+
+def _resolve_session_subdir(wdir: Path, rel_dir: str, name: str) -> tuple[Path | None, str | None]:
+    """Resolve a session-relative directory and reject absolute paths or traversal."""
+    if not isinstance(rel_dir, str) or not rel_dir.strip():
+        return None, f"`{name}` must be a non-empty session-relative directory path."
+    raw = rel_dir.strip().replace("\\", "/")
+    candidate = Path(raw)
+    if candidate.is_absolute() or re.match(r"^[A-Za-z]:", raw):
+        return None, f"`{name}` must be session-relative, not an absolute path."
+    if ".." in candidate.parts:
+        return None, f"`{name}` must stay inside the session directory (no '..')."
+    root = wdir.resolve()
+    resolved = (root / candidate).resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        return None, f"`{name}` must be a subdirectory inside the session directory."
+    return resolved, None
+
+
+def _parse_float(value) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"NA", "NAN"}:
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _sign(value: float | None) -> int:
+    if value is None or value == 0.0:
+        return 0
+    return 1 if value > 0.0 else -1
+
+
+def _pb_safe_key(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_") or "NA"
+
+
+@mcp.tool()
+@recorded_tool("pseudobulk_counts")
+async def pseudobulk_counts(
+    session_id: str = "",
+    celltype_col: str = "celltype",
+    sample_col: str = "Sample",
+    group_col: str = "Group",
+    layer: str = "counts",
+    assay: str = "RNA",
+    celltypes: str = "",
+    min_cells: int | None = None,
+) -> dict:
+    """Aggregate raw counts by donor for each cell type.
+
+    Sums the counts layer across cells per donor using a sparse indicator
+    matrix and writes one genes-by-donors CSV per cell type to
+    ``pseudobulk-output/pseudobulk_counts.<celltype>.csv``. Keeps all donors
+    unless ``min_cells`` is explicitly supplied, and returns per-donor cell
+    counts and coverage summaries. Does not modify the Seurat object.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        celltype_col: Metadata column defining cell types.
+        sample_col: Metadata column defining donors/samples.
+        group_col: Metadata column defining experimental groups (each donor
+            must map to a single group value).
+        layer: Assay layer containing raw integer counts (default ``counts``).
+        assay: Seurat assay to read counts from (default ``RNA``).
+        celltypes: Optional JSON array of cell type labels to restrict to;
+            empty processes all non-empty cell types in ``celltype_col``.
+        min_cells: Optional minimum cells per donor within a cell type.
+            ``None`` (default) keeps all donors.
+
+    Returns:
+        Dict with ``status``, ``object_modified`` (``False``), and ``content``
+        carrying session-relative ``output_dir`` / ``output_paths`` plus
+        per-celltype donor cell counts and coverage summaries.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    for name, val in (
+        ("celltype_col", celltype_col),
+        ("sample_col", sample_col),
+        ("group_col", group_col),
+        ("layer", layer),
+        ("assay", assay),
+    ):
+        if not isinstance(val, str) or not val.strip():
+            return {"status": "error", "content": f"`{name}` must be a non-empty string."}
+    if min_cells is not None and (isinstance(min_cells, bool) or int(min_cells) < 1):
+        return {"status": "error", "content": "`min_cells` must be a positive integer or None."}
+    ct_list, err = _parse_json_str_list(celltypes, "celltypes")
+    if err:
+        return {"status": "error", "content": err}
+
+    wdir = await workdir(session_id)
+    qs2_file = active_qs2_path(wdir)
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "pseudobulk_counts")
+
+    out_dir = wdir / _PSEUDOBULK_DIR
+    res_var = f".smartcyto_pb_counts_res_{uuid.uuid4().hex[:12]}"
+    call = ",\n    ".join([
+        "object = seurat_obj",
+        f"out_dir = {_r_str(out_dir)}",
+        f"celltype_col = {_r_str(celltype_col.strip())}",
+        f"sample_col = {_r_str(sample_col.strip())}",
+        f"group_col = {_r_str(group_col.strip())}",
+        f"layer = {_r_str(layer.strip())}",
+        f"assay = {_r_str(assay.strip())}",
+        f"celltypes = {_r_lit(ct_list)}",
+        f"min_cells = {_r_lit(int(min_cells) if min_cells is not None else None)}",
+        f"out_rel_dir = {_r_str(_PSEUDOBULK_DIR)}",
+    ])
+    code = f"{res_var} <- smartcyto_pseudobulk_counts(\n    {call}\n)\n"
+
+    try:
+        await call_rfunction(
+            rfunction=".setup",
+            args={"code": code},
+            tag="seurat_analysis",
+            setup=_pseudobulk_setup(qs2_file),
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,
+        )
+        result = await call_rfunction(
+            rfunction="identity",
+            args={"x": _read_scratch(res_var)},
+            tag="seurat_analysis",
+            session_id=session_id,
+        )
+    except Exception as e:
+        return _stage_error("pseudobulk_counts", e)
+
+    return {
+        "status": "success",
+        "content": result,
+        "object_modified": False,
+    }
+
+
+@mcp.tool()
+@recorded_tool("pseudobulk_de")
+async def pseudobulk_de(
+    session_id: str = "",
+    contrasts: str = "[]",
+    celltype_col: str = "celltype",
+    sample_col: str = "Sample",
+    group_col: str = "Group",
+    layer: str = "counts",
+    assay: str = "RNA",
+    celltypes: str = "",
+    design: str = "~ group",
+    covariates: str = "",
+    test: str = "edgeR-QLF",
+    min_cells: int | None = None,
+    padj: float = 0.05,
+    lfc: float = 0.0,
+) -> dict:
+    """Donor-level pseudobulk DE using the audited edgeR quasi-likelihood model.
+
+    Aggregates raw counts by donor per cell type and runs
+    ``DGEList -> filterByExpr -> TMM -> model.matrix -> estimateDisp ->
+    glmQLFit -> glmQLFTest(coef=<group term>) -> topTags(n=Inf)``. Writes
+    ``pseudobulk-output/edgeR@<celltype>@<contrast>.csv`` with columns
+    ``gene, logFC, logCPM, F, PValue, FDR`` and returns exact tested-gene,
+    donor, and cell counts per contrast. Positive ``logFC`` means higher in
+    ``ident_1``. Probes ``edgeR`` on the R daemon: if absent, returns
+    ``status="not_computed"`` and never substitutes another test. Does not
+    modify the Seurat object.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        contrasts: JSON array of contrasts, each ``[ident_1, ident_2]`` or
+            ``{"ident_1": ..., "ident_2": ...}``.
+        celltype_col: Metadata column defining cell types.
+        sample_col: Metadata column defining donors/samples.
+        group_col: Metadata column defining experimental groups.
+        layer: Assay layer containing raw counts (default ``counts``).
+        assay: Seurat assay to read counts from (default ``RNA``).
+        celltypes: Optional JSON array of cell type labels to restrict to.
+        design: Model formula string referencing ``group`` (default
+            ``"~ group"``). Coefficient index is matched to the ``group`` term.
+        covariates: Optional JSON array of donor-constant covariate columns.
+        test: Statistical test; only ``"edgeR-QLF"`` is supported.
+        min_cells: Optional minimum cells per donor within a cell type.
+            ``None`` (default) keeps all donors.
+        padj: FDR threshold for the per-contrast summary count (default 0.05).
+        lfc: Optional absolute ``logFC`` threshold for summary counts (default
+            0.0, matching ``FDR < padj``). The CSV always holds all tested genes.
+
+    Returns:
+        Dict with ``status`` (``"success"`` or ``"not_computed"``),
+        ``object_modified`` (``False``), and ``content`` carrying per-contrast
+        results, session-relative ``output_paths``, and exact counts.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    if test != "edgeR-QLF":
+        return {
+            "status": "error",
+            "content": (
+                f"Unsupported test {test!r}. Only 'edgeR-QLF' is implemented; "
+                "no substitute test is run."
+            ),
+        }
+    parsed_contrasts, err = _parse_contrasts(contrasts)
+    if err:
+        return {"status": "error", "content": err}
+    if not isinstance(design, str) or not design.strip().startswith("~"):
+        return {
+            "status": "error",
+            "content": "`design` must be a formula string starting with '~', e.g. '~ group'.",
+        }
+    if not re.search(r"\bgroup\b", design):
+        return {
+            "status": "error",
+            "content": "`design` must include the 'group' term (e.g. '~ group' or '~ group + sex').",
+        }
+    cov_list, err = _parse_json_str_list(covariates, "covariates")
+    if err:
+        return {"status": "error", "content": err}
+    ct_list, err = _parse_json_str_list(celltypes, "celltypes")
+    if err:
+        return {"status": "error", "content": err}
+    if min_cells is not None and (isinstance(min_cells, bool) or int(min_cells) < 1):
+        return {"status": "error", "content": "`min_cells` must be a positive integer or None."}
+    if not (0.0 < float(padj) <= 1.0):
+        return {"status": "error", "content": "`padj` must be in (0, 1]."}
+    if float(lfc) < 0.0:
+        return {"status": "error", "content": "`lfc` must be >= 0."}
+
+    wdir = await workdir(session_id)
+    qs2_file = active_qs2_path(wdir)
+    if not qs2_file.exists():
+        return _no_seurat_object(session_id, "pseudobulk_de")
+
+    out_dir = wdir / _PSEUDOBULK_DIR
+    res_var = f".smartcyto_pb_de_res_{uuid.uuid4().hex[:12]}"
+    call = ",\n    ".join([
+        "object = seurat_obj",
+        f"out_dir = {_r_str(out_dir)}",
+        f"contrasts = jsonlite::fromJSON({_r_str(json.dumps(parsed_contrasts))}, simplifyVector = FALSE)",
+        f"celltype_col = {_r_str(celltype_col.strip())}",
+        f"sample_col = {_r_str(sample_col.strip())}",
+        f"group_col = {_r_str(group_col.strip())}",
+        f"layer = {_r_str(layer.strip())}",
+        f"assay = {_r_str(assay.strip())}",
+        f"celltypes = {_r_lit(ct_list)}",
+        f"design = {_r_str(design.strip())}",
+        f"covariates = {_r_lit(cov_list)}",
+        f"test = {_r_str(test)}",
+        f"min_cells = {_r_lit(int(min_cells) if min_cells is not None else None)}",
+        f"padj = {_r_lit(float(padj))}",
+        f"lfc = {_r_lit(float(lfc))}",
+        f"out_rel_dir = {_r_str(_PSEUDOBULK_DIR)}",
+    ])
+    code = f"{res_var} <- smartcyto_pseudobulk_de(\n    {call}\n)\n"
+
+    try:
+        await call_rfunction(
+            rfunction=".setup",
+            args={"code": code},
+            tag="seurat_analysis",
+            setup=_pseudobulk_setup(qs2_file),
+            force_setup=True,
+            session_id=session_id,
+            _timeout=1800,
+        )
+        result = await call_rfunction(
+            rfunction="identity",
+            args={"x": _read_scratch(res_var)},
+            tag="seurat_analysis",
+            session_id=session_id,
+        )
+    except Exception as e:
+        return _stage_error("pseudobulk_de", e)
+
+    status = "success" if isinstance(result, dict) and result.get("computed") else "not_computed"
+    return {
+        "status": status,
+        "content": result,
+        "object_modified": False,
+    }
+
+
+@mcp.tool()
+@recorded_tool("pseudobulk_support")
+async def pseudobulk_support(
+    session_id: str = "",
+    de_dir: str = "differential-output",
+    pseudobulk_dir: str = "pseudobulk-output",
+    padj: float = 0.05,
+    lfc: float = 0.5,
+    celltype_map: str = "",
+) -> dict:
+    """Compare single-cell DE tables against donor-level edgeR pseudobulk tables.
+
+    For each ``edgeR@<celltype>@<contrast>.csv`` in ``pseudobulk_dir``, pairs
+    it with ``de.<de_celltype>@<contrast>.csv`` in ``de_dir`` (using optional
+    ``celltype_map`` when labels differ, e.g. plural vs singular). Applies
+    ``p_val_adj < padj & abs(avg_log2FC) > lfc`` to single-cell DE and
+    ``FDR < padj`` to edgeR (matching the audited GSE350921 support check).
+    Contrasts with zero edgeR hits or zero single-cell hits are flagged with
+    ``zero_hit=True`` and ``support_pct=None`` instead of reporting a false 0%.
+
+    Writes ``pseudobulk-output/pseudobulk_support.csv`` and
+    ``pseudobulk-output/pseudobulk_support_totals.json``.
+
+    Args:
+        session_id: Session ID provided in your task description.
+        de_dir: Session-relative directory holding ``de.<ct>@<contrast>.csv``.
+        pseudobulk_dir: Session-relative directory holding
+            ``edgeR@<ct>@<contrast>.csv``.
+        padj: Adjusted p-value / FDR threshold (default 0.05).
+        lfc: Absolute ``avg_log2FC`` threshold for single-cell DEGs (default 0.5).
+        celltype_map: Optional JSON object mapping pseudobulk celltype labels
+            to DE filename prefixes.
+
+    Returns:
+        Dict with ``status``, ``object_modified`` (``False``), and ``content``
+        carrying session-relative output paths, per-contrast ``rows``,
+        ``zero_hit_contrasts``, and overall ``totals``.
+    """
+    if not session_id:
+        return {
+            "status": "error",
+            "content": "`session_id` is required. It was provided in your task description.",
+        }
+    if not (0.0 < float(padj) <= 1.0):
+        return {"status": "error", "content": "`padj` must be in (0, 1]."}
+    if float(lfc) < 0.0:
+        return {"status": "error", "content": "`lfc` must be >= 0."}
+
+    ct_map: dict[str, str] = {}
+    if celltype_map and celltype_map.strip():
+        try:
+            parsed_map = json.loads(celltype_map)
+        except json.JSONDecodeError as e:
+            return {"status": "error", "content": f"`celltype_map` must be valid JSON. {e}"}
+        if not isinstance(parsed_map, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            for k, v in parsed_map.items()
+        ):
+            return {
+                "status": "error",
+                "content": "`celltype_map` must be a JSON object mapping strings to strings.",
+            }
+        ct_map = {k.strip(): v.strip() for k, v in parsed_map.items()}
+        for k, v in list(ct_map.items()):
+            ct_map.setdefault(_pb_safe_key(k), _pb_safe_key(v))
+
+    wdir = await workdir(session_id)
+    de_path, err = _resolve_session_subdir(wdir, de_dir, "de_dir")
+    if err:
+        return {"status": "error", "content": err}
+    pb_path, err = _resolve_session_subdir(wdir, pseudobulk_dir, "pseudobulk_dir")
+    if err:
+        return {"status": "error", "content": err}
+    assert de_path is not None and pb_path is not None
+
+    if not pb_path.exists():
+        return {
+            "status": "error",
+            "content": f"Pseudobulk directory '{pseudobulk_dir}' does not exist in this session.",
+        }
+
+    edger_files: list[tuple[str, str, Path]] = []
+    for item in sorted(pb_path.iterdir()):
+        if not item.is_file():
+            continue
+        match = _EDGER_FILE_RE.match(item.name)
+        if match:
+            edger_files.append((match.group(1), match.group(2), item))
+
+    if not edger_files:
+        return {
+            "status": "error",
+            "content": f"No edgeR@<celltype>@<contrast>.csv files found in '{pseudobulk_dir}'.",
+        }
+
+    de_rel_dir = de_dir.strip().replace("\\", "/").strip("/")
+    pb_rel_dir = pseudobulk_dir.strip().replace("\\", "/").strip("/")
+    padj_f = float(padj)
+    lfc_f = float(lfc)
+
+    rows: list[dict] = []
+    zero_hit_contrasts: list[dict] = []
+    total_pb_hits = 0
+    total_sc_hits = 0
+    total_supported = 0
+    total_concordant = 0
+    n_matched = 0
+    n_missing_de = 0
+    n_zero_pb = 0
+    n_zero_sc = 0
+
+    for pb_ct, contrast, pb_file in edger_files:
+        de_ct = ct_map.get(pb_ct) or ct_map.get(_pb_safe_key(pb_ct)) or _pb_safe_key(pb_ct)
+        de_fname = f"de.{de_ct}@{contrast}.csv"
+        de_file = de_path / de_fname
+        pb_rel = f"{pb_rel_dir}/{pb_file.name}"
+
+        if not de_file.exists():
+            n_missing_de += 1
+            rows.append({
+                "celltype": pb_ct,
+                "de_celltype": de_ct,
+                "contrast": contrast,
+                "pb_file": pb_rel,
+                "de_file": "",
+                "status": "missing_de",
+                "tested_genes": None,
+                "pb_hits": None,
+                "sc_hits": None,
+                "supported": None,
+                "concordant": None,
+                "support_pct": None,
+                "pb_in_sc_pct": None,
+                "concordance_pct": None,
+                "zero_hit": False,
+            })
+            continue
+
+        with pb_file.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames or not {"gene", "FDR", "logFC"} <= set(reader.fieldnames):
+                return {
+                    "status": "error",
+                    "content": (
+                        f"Pseudobulk file '{pb_rel}' must contain columns gene, FDR, logFC. "
+                        f"Found: {reader.fieldnames}"
+                    ),
+                }
+            pb_rows = list(reader)
+
+        de_rel = f"{de_rel_dir}/{de_fname}"
+        with de_file.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames or not {"gene", "p_val_adj", "avg_log2FC"} <= set(reader.fieldnames):
+                return {
+                    "status": "error",
+                    "content": (
+                        f"DE file '{de_rel}' must contain columns gene, p_val_adj, avg_log2FC. "
+                        f"Found: {reader.fieldnames}"
+                    ),
+                }
+            de_rows = list(reader)
+
+        pb_sig: dict[str, float | None] = {}
+        for r in pb_rows:
+            fdr = _parse_float(r.get("FDR"))
+            if fdr is not None and fdr < padj_f:
+                gene = (r.get("gene") or "").strip()
+                if gene and gene not in pb_sig:
+                    pb_sig[gene] = _parse_float(r.get("logFC"))
+
+        sc_sig: list[tuple[str, float]] = []
+        for r in de_rows:
+            pval = _parse_float(r.get("p_val_adj"))
+            avg_lfc = _parse_float(r.get("avg_log2FC"))
+            if pval is not None and avg_lfc is not None and pval < padj_f and abs(avg_lfc) > lfc_f:
+                gene = (r.get("gene") or "").strip()
+                if gene:
+                    sc_sig.append((gene, avg_lfc))
+
+        pb_hits = len(pb_sig)
+        sc_hits = len(sc_sig)
+        supported = 0
+        concordant = 0
+        for gene, avg_lfc in sc_sig:
+            if gene in pb_sig:
+                supported += 1
+                pb_lfc_val = pb_sig[gene]
+                if pb_lfc_val is not None and _sign(avg_lfc) == _sign(pb_lfc_val) and _sign(avg_lfc) != 0:
+                    concordant += 1
+
+        zero_pb = pb_hits == 0
+        zero_sc = sc_hits == 0
+        zero_hit = zero_pb or zero_sc
+        if zero_pb and zero_sc:
+            row_status = "zero_pb_and_sc_hits"
+        elif zero_pb:
+            row_status = "zero_pb_hits"
+        elif zero_sc:
+            row_status = "zero_sc_hits"
+        else:
+            row_status = "ok"
+
+        if zero_pb:
+            n_zero_pb += 1
+        if zero_sc:
+            n_zero_sc += 1
+        if zero_hit:
+            zero_hit_contrasts.append({
+                "celltype": pb_ct,
+                "contrast": contrast,
+                "status": row_status,
+            })
+
+        support_pct = None if zero_hit else round(100.0 * supported / sc_hits, 1)
+        pb_in_sc_pct = None if zero_pb else round(100.0 * supported / pb_hits, 1)
+        concordance_pct = None if supported == 0 else round(100.0 * concordant / supported, 1)
+
+        n_matched += 1
+        total_pb_hits += pb_hits
+        total_sc_hits += sc_hits
+        total_supported += supported
+        total_concordant += concordant
+
+        rows.append({
+            "celltype": pb_ct,
+            "de_celltype": de_ct,
+            "contrast": contrast,
+            "pb_file": pb_rel,
+            "de_file": de_rel,
+            "status": row_status,
+            "tested_genes": len(pb_rows),
+            "pb_hits": pb_hits,
+            "sc_hits": sc_hits,
+            "supported": supported,
+            "concordant": concordant,
+            "support_pct": support_pct,
+            "pb_in_sc_pct": pb_in_sc_pct,
+            "concordance_pct": concordance_pct,
+            "zero_hit": zero_hit,
+        })
+
+    totals = {
+        "pb_hits": total_pb_hits,
+        "sc_hits": total_sc_hits,
+        "supported": total_supported,
+        "concordant": total_concordant,
+        "support_pct": (
+            round(100.0 * total_supported / total_sc_hits, 1)
+            if total_sc_hits > 0 and total_pb_hits > 0
+            else None
+        ),
+        "concordance_pct": (
+            round(100.0 * total_concordant / total_supported, 1)
+            if total_supported > 0
+            else None
+        ),
+    }
+
+    out_dir = wdir / _PSEUDOBULK_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_csv = out_dir / "pseudobulk_support.csv"
+    totals_json = out_dir / "pseudobulk_support_totals.json"
+    out_csv_rel = f"{_PSEUDOBULK_DIR}/pseudobulk_support.csv"
+    totals_rel = f"{_PSEUDOBULK_DIR}/pseudobulk_support_totals.json"
+
+    with out_csv.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_PSEUDOBULK_SUPPORT_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            serial = {
+                k: (
+                    "true" if v is True else "false" if v is False else "" if v is None else v
+                )
+                for k, v in row.items()
+            }
+            writer.writerow(serial)
+
+    payload = {
+        "output_path": out_csv_rel,
+        "totals_path": totals_rel,
+        "de_dir": de_rel_dir,
+        "pseudobulk_dir": pb_rel_dir,
+        "padj": padj_f,
+        "lfc": lfc_f,
+        "pb_lfc": 0.0,
+        "n_rows": len(rows),
+        "n_matched": n_matched,
+        "n_missing_de": n_missing_de,
+        "n_zero_hit": len(zero_hit_contrasts),
+        "n_zero_pb_hits": n_zero_pb,
+        "n_zero_sc_hits": n_zero_sc,
+        "zero_hit_contrasts": zero_hit_contrasts,
+        "totals": totals,
+    }
+    totals_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    return {
+        "status": "success",
+        "content": {**payload, "rows": rows},
         "object_modified": False,
     }
 
