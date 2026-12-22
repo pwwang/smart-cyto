@@ -160,9 +160,9 @@ mock LLM.
 
 ## Licence
 
-MIT License — Copyright (c) 2026 pwwang. Portions derived from the CopilotKit
-LangGraph starter template are Copyright (c) Atai Barkai and used under the MIT
-License. See [LICENSE](LICENSE) for the full text.
+MIT License — Copyright (c) 2026 pwwang. See [LICENSE](LICENSE) for the full
+text. Third-party attribution for portions derived from the CopilotKit
+LangGraph starter template is provided separately in [NOTICE](NOTICE).
 
 ## Research Use Only
 
