@@ -274,7 +274,6 @@ lib/libpyside*
 lib/R/library/BH
 lib/R/library/testthat
 lib/R/library/assorthead
-lib/R/library/BiocManager
 
 # =====================================================================
 # R: bundled C++ header directories in Rcpp* packages
