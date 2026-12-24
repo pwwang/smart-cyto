@@ -39,17 +39,21 @@ Run a clean production build (writes output to `site/`):
 | `docs-site/assets/smart-cyto.png` | Logo and favicon (copied from `public/smart-cyto.png`) |
 | `docs-site/**/*.md` | Public documentation pages — every page must appear in `nav` |
 | `site/` | Generated static HTML output (gitignored) |
-| `.github/workflows/docs.yml` | Builds on PRs and deploys to GitHub Pages on pushes to `copilotkit` |
+| `.github/workflows/docs.yml` | Builds on PRs and publishes the built `site/` to the `gh-pages` branch on pushes to `copilotkit` |
 
 ## GitHub Pages publishing (`.github/workflows/docs.yml`)
 
 The workflow triggers on `push` and `pull_request` to `copilotkit` (scoped to `zensical.toml`, `docs-site/**`, and `.github/workflows/docs.yml`) plus manual `workflow_dispatch`:
 
-- **Pull requests**: run `zensical build --clean` and verify `site/index.html` exists without deploying.
-- **Pushes to `copilotkit` and `workflow_dispatch`**: build, upload `site/` as a Pages artifact, and deploy via `actions/deploy-pages`.
+- **Pull requests**: run `zensical build --clean` and verify `site/index.html` exists. They build only and never push.
+- **Pushes to `copilotkit` and `workflow_dispatch`**: build the site, then add an empty `site/.nojekyll` file so GitHub Pages skips Jekyll processing, and force-push an orphan commit of `site/` to the `gh-pages` branch. The push uses the job-scoped `GITHUB_TOKEN`, so the job requests `permissions: contents: write`.
+- **Deterministic history**: every publish performs `git init -b gh-pages` inside `site/`, commits the whole tree, and force-pushes (`--force`) to `gh-pages`. Each run therefore replaces the branch with a fresh orphan commit rather than appending to history.
+- **No concurrent publishes**: the workflow's `concurrency: group: pages` (with `cancel-in-progress: false`) serialises runs so two pushes never race to update `gh-pages`.
 
 ### One-time repository setup
 
-Before the first automated deploy succeeds, configure GitHub Pages in the repository settings:
+Configure GitHub Pages in the repository settings:
 
-**Settings → Pages → Build and deployment → Source: GitHub Actions**
+**Settings → Pages → Build and deployment → Source: Deploy from a branch → Branch: `gh-pages`, folder `/` (root)**
+
+If repository workflow permissions are restricted, also allow write access for the `contents` scope under **Settings → Actions → General → Workflow permissions**; otherwise the job-level `permissions: contents: write` cannot take effect and the push to `gh-pages` fails.
