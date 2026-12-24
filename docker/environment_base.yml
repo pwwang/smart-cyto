@@ -1,0 +1,55 @@
+channels:
+  - pwwang
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.13
+  - uv
+  - curl
+  - wget
+  - procps-ng
+  - fontconfig
+  - libiconv
+  - jq
+  - gcc_linux-64
+  - r-base=4.5
+  - mscorefonts
+  - pwwang::bioconductor-data-packages
+  - pwwang::bioconductor-glmgampoi
+  - bioconda::bioconductor-deseq2
+  - bioconda::bioconductor-edger
+  - bioconda::bioconductor-biocparallel
+  - bioconda::bioconductor-celda
+  - bioconda::bioconductor-scdblfinder
+  - bioconda::bioconductor-complexheatmap
+  - bioconda::r-presto
+  - pwwang::r-sccdc
+  - pwwang::r-hdf5r
+  - pwwang::r-seuratdisk
+  - pwwang::r-seuratwrappers
+  - pwwang::r-doubletfinder >=2.0.6
+  - pwwang::r-metap
+  - pwwang::r-bracer
+  - r-qs2
+  - r-dbi
+  - r-rsqlite
+  - r-jsonlite
+  - r-dplyr
+  - r-rlang
+  - r-matrix
+  - r-matrixstats
+  - r-logger
+  - r-tidyseurat
+  - r-ggpubr >1.0.0
+  - r-harmony
+  - r-sctransform
+  - r-uwot
+  - r-ape
+  - r-leidenbase
+  - r-scplotter
+  - r-plotthis
+  - r-enrichit
+  - r-gglogger
+  - r-hitype
+  - r-biopipen.utils

@@ -148,10 +148,44 @@ The frontend type-checks with `npx tsc --noEmit` (enforced during `next build`).
 
 ## Deployment
 
-In Docker, the agent must be deployed separately (LangGraph Cloud or `langgraph
-up`) — `langgraph-cli dev` requires Docker-in-Docker. The Docker image contains
-only the Next.js frontend; `docker-compose.test.yml` runs the full stack with a
-mock LLM.
+Smart-Cyto ships as four layered Docker images published to Docker Hub under
+`justold/` (built automatically by
+[.github/workflows/docker.yml](.github/workflows/docker.yml) on pushes to
+`copilotkit` and `v*` tags):
+
+| Image | Dockerfile | Purpose |
+|-------|------------|---------|
+| `justold/smart-cyto-base` | `Dockerfile.base` | Slimmed conda/micromamba foundation (Python 3.13, `uv`, R 4.5, core Bioconductor/Seurat stack) |
+| `justold/smart-cyto-rpkgs` | `Dockerfile.rpkgs` | Adds pinned custom R packages (`biopipen.utils`, `scplotter`, `plotthis`, `enrichit`, `gglogger`, `hitype`) |
+| `justold/smart-cyto-agent` | `Dockerfile.agent` | Locked Python agent dependencies (`uv export`) + runtime code; runs as `agent` (port 8123), `hub` (port 8900), or `token` CLI |
+| `justold/smart-cyto-app` | `Dockerfile` | Minimal 3-stage `node:22-alpine` Next.js standalone frontend (port 3000) |
+
+The conda-based layers use multi-stage builds and `docker/cleanup.py` with
+`docker/cleanup.list` to strip compilers, headers, static libraries, docs, and
+caches while preserving runtime-required R `data`/`extdata` directories.
+
+```bash
+# Agent server (default mode)
+docker run --rm -p 8123:8123 \
+  -v /path/to/state:/data/state \
+  -v /path/to/work:/workdir \
+  -e SC_LLM_MODEL=... -e SC_LLM_API_KEY=... \
+  justold/smart-cyto-agent:latest agent
+
+# Shared MCP hub (optional)
+docker run --rm -p 8900:8900 \
+  -v /path/to/state:/data/state \
+  -v /path/to/work:/workdir \
+  justold/smart-cyto-agent:latest hub
+
+# Frontend
+docker run --rm -p 3000:3000 \
+  -e LANGGRAPH_DEPLOYMENT_URL=http://agent:8123 \
+  justold/smart-cyto-app:latest
+```
+
+`docker-compose.test.yml` builds `Dockerfile.agent` and `Dockerfile` against
+`aimock` for end-to-end smoke testing.
 
 ## Documentation
 

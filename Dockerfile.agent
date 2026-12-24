@@ -1,0 +1,48 @@
+ARG RPKGS_IMAGE=justold/smart-cyto-rpkgs:latest
+
+FROM ${RPKGS_IMAGE} AS builder
+
+ARG MAMBA_DOCKERFILE_ACTIVATE=1
+ENV UV_SYSTEM_PYTHON=true \
+    UV_NO_CACHE=1
+
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./agent/pyproject.toml ./agent/uv.lock /smart-cyto/agent/
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./docker/cleanup.py ./docker/cleanup.list /smart-cyto/docker/
+
+WORKDIR /smart-cyto/agent
+
+RUN uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt && \
+    uv pip install --system --no-cache -r /tmp/requirements.txt && \
+    rm -f /tmp/requirements.txt && \
+    python /smart-cyto/docker/cleanup.py
+
+# Fresh stage: carry over only the trimmed Python/R environment and runtime agent files.
+FROM ${RPKGS_IMAGE}
+
+COPY --from=builder /opt/conda /opt/conda
+
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./agent/pyproject.toml ./agent/langgraph.json ./agent/main.py /smart-cyto/agent/
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./agent/src /smart-cyto/agent/src
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./docker/entry-agent.sh /smart-cyto/docker/entry-agent.sh
+
+RUN chmod 755 /smart-cyto/docker/entry-agent.sh && \
+    rm -rf /smart-cyto/agent/src/mcp_server/tests && \
+    find /smart-cyto/agent -name __pycache__ -type d -exec rm -rf {} +
+
+USER root
+RUN mkdir -p /data/state /workdir && \
+    chown -R "$MAMBA_USER:$MAMBA_USER" /data/state /workdir
+USER $MAMBA_USER
+
+ENV PYTHONDONTWRITEBYTECODE=true \
+    SC_WORKING_DIRECTORY=/data/state \
+    SC_MCP_WORKING_DIRECTORY=/workdir
+
+ARG MAMBA_DOCKERFILE_ACTIVATE=1
+
+WORKDIR /smart-cyto/agent
+
+EXPOSE 8123 8900
+
+ENTRYPOINT ["/usr/local/bin/_entrypoint.sh", "bash", "/smart-cyto/docker/entry-agent.sh"]
+CMD ["agent"]

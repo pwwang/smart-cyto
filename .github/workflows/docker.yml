@@ -1,0 +1,513 @@
+name: docker
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - copilotkit
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - copilotkit
+  workflow_dispatch:
+    inputs:
+      force_base:
+        description: "Force rebuild of smart-cyto-base"
+        type: boolean
+        default: false
+      force_rpkgs:
+        description: "Force rebuild of smart-cyto-rpkgs"
+        type: boolean
+        default: false
+      skip_smoke:
+        description: "Skip container smoke tests"
+        type: boolean
+        default: false
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-base:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[wip]')
+    outputs:
+      rebuilt: ${{ steps.check_changes.outputs.changed }}
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android || true
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Compute Docker image metadata
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          ns="$(printf '%s' "${DOCKERHUB_USERNAME:-justold}" | tr '[:upper:]' '[:lower:]')"
+          echo "ns=${ns}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Check if base image needs rebuild
+        id: check_changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          FORCE_BASE: ${{ inputs.force_base }}
+          IMAGE_NS: ${{ steps.meta.outputs.ns }}
+        run: |
+          set -euo pipefail
+          changed="false"
+          reason="no relevant changes"
+          pattern='(Dockerfile\.base|docker/environment_base\.yml|docker/cleanup\.(py|list))$'
+
+          if [[ "$FORCE_BASE" == "true" ]]; then
+            changed="true"
+            reason="workflow_dispatch force_base=true"
+          elif [[ "$COMMIT_MSG" == *"[force-base]"* ]]; then
+            changed="true"
+            reason="commit message contains [force-base]"
+          elif ! docker manifest inspect "${IMAGE_NS}/smart-cyto-base:latest" >/dev/null 2>&1; then
+            changed="true"
+            reason="remote image ${IMAGE_NS}/smart-cyto-base:latest not found (bootstrap)"
+          else
+            diff_files=""
+            if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF" ]]; then
+              if git fetch --no-tags --depth=1 origin "$BASE_REF" >/dev/null 2>&1; then
+                diff_files="$(git diff --name-only FETCH_HEAD HEAD || true)"
+              elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+                diff_files="$(git diff --name-only HEAD^1 HEAD || true)"
+              else
+                changed="true"
+                reason="unable to compute pull_request diff"
+              fi
+            elif [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              diff_files="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" || true)"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              diff_files="$(git diff --name-only HEAD~1 HEAD || true)"
+            else
+              changed="true"
+              reason="no parent commit available for diff"
+            fi
+
+            if [[ "$changed" == "false" && -n "$diff_files" ]] && printf '%s\n' "$diff_files" | grep -qE "$pattern"; then
+              changed="true"
+              reason="base layer files changed"
+            fi
+          fi
+
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+          echo "Base rebuild decision: changed=${changed} (${reason})"
+
+      - name: Set up Docker Buildx
+        if: steps.check_changes.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build smart-cyto-base
+        if: steps.check_changes.outputs.changed == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.base
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.ns }}/smart-cyto-base:latest
+
+      - name: Smoke test smart-cyto-base
+        if: steps.check_changes.outputs.changed == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.skip_smoke)
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-base:latest
+        run: |
+          set -euo pipefail
+          docker images "$IMAGE_TAG"
+          docker run --rm "$IMAGE_TAG" bash -lc '
+            set -euo pipefail
+            python --version
+            uv --version
+            Rscript -e "
+              pkgs <- c(
+                \"Seurat\", \"SeuratObject\", \"edgeR\", \"DESeq2\", \"qs2\",
+                \"hdf5r\", \"celda\", \"scDblFinder\", \"DoubletFinder\", \"presto\",
+                \"harmony\", \"DBI\", \"RSQLite\", \"jsonlite\", \"dplyr\", \"rlang\",
+                \"Matrix\", \"tidyseurat\", \"SeuratWrappers\", \"SeuratDisk\",
+                \"scCDC\", \"ComplexHeatmap\"
+              )
+              for (p in pkgs) {
+                suppressPackageStartupMessages(library(p, character.only = TRUE))
+                cat(sprintf(\"%s %s\n\", p, as.character(packageVersion(p))))
+              }
+              cat(\"base R smoke test ok\n\")
+            "
+          '
+
+      - name: Push smart-cyto-base
+        if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request'
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-base:latest
+        run: docker push "$IMAGE_TAG"
+
+  docker-rpkgs:
+    runs-on: ubuntu-latest
+    needs: docker-base
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[wip]')
+    outputs:
+      rebuilt: ${{ steps.check_changes.outputs.changed }}
+      unpushed: ${{ steps.check_changes.outputs.unpushed }}
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android || true
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Compute Docker image metadata
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          ns="$(printf '%s' "${DOCKERHUB_USERNAME:-justold}" | tr '[:upper:]' '[:lower:]')"
+          echo "ns=${ns}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Check if rpkgs image needs rebuild
+        id: check_changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REBUILT: ${{ needs.docker-base.outputs.rebuilt }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          FORCE_RPKGS: ${{ inputs.force_rpkgs }}
+          IMAGE_NS: ${{ steps.meta.outputs.ns }}
+        run: |
+          set -euo pipefail
+          changed="false"
+          unpushed="false"
+          reason="no relevant changes"
+          pattern='(Dockerfile\.(base|rpkgs)|docker/environment_(base|rpkgs)\.yml|docker/cleanup\.(py|list))$'
+
+          if [[ "$EVENT_NAME" == "pull_request" && "$BASE_REBUILT" == "true" ]]; then
+            unpushed="true"
+            reason="smart-cyto-base changed on pull_request and was not pushed"
+            echo "::notice::Skipping smart-cyto-rpkgs build on pull_request because smart-cyto-base changed and was not pushed to Docker Hub."
+          elif [[ "$BASE_REBUILT" == "true" ]]; then
+            changed="true"
+            reason="upstream smart-cyto-base rebuilt"
+          elif [[ "$FORCE_RPKGS" == "true" ]]; then
+            changed="true"
+            reason="workflow_dispatch force_rpkgs=true"
+          elif [[ "$COMMIT_MSG" == *"[force-rpkgs]"* ]]; then
+            changed="true"
+            reason="commit message contains [force-rpkgs]"
+          elif ! docker manifest inspect "${IMAGE_NS}/smart-cyto-rpkgs:latest" >/dev/null 2>&1; then
+            changed="true"
+            reason="remote image ${IMAGE_NS}/smart-cyto-rpkgs:latest not found (bootstrap)"
+          else
+            diff_files=""
+            if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF" ]]; then
+              if git fetch --no-tags --depth=1 origin "$BASE_REF" >/dev/null 2>&1; then
+                diff_files="$(git diff --name-only FETCH_HEAD HEAD || true)"
+              elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+                diff_files="$(git diff --name-only HEAD^1 HEAD || true)"
+              else
+                changed="true"
+                reason="unable to compute pull_request diff"
+              fi
+            elif [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              diff_files="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" || true)"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              diff_files="$(git diff --name-only HEAD~1 HEAD || true)"
+            else
+              changed="true"
+              reason="no parent commit available for diff"
+            fi
+
+            if [[ "$changed" == "false" && -n "$diff_files" ]] && printf '%s\n' "$diff_files" | grep -qE "$pattern"; then
+              changed="true"
+              reason="rpkgs or base layer files changed"
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" && "$changed" == "true" ]]; then
+            unpushed="true"
+          fi
+
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+          echo "unpushed=${unpushed}" >> "$GITHUB_OUTPUT"
+          echo "rpkgs rebuild decision: changed=${changed}, unpushed=${unpushed} (${reason})"
+
+      - name: Set up Docker Buildx
+        if: steps.check_changes.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build smart-cyto-rpkgs
+        if: steps.check_changes.outputs.changed == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.rpkgs
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: BASE_IMAGE=${{ steps.meta.outputs.ns }}/smart-cyto-base:latest
+          tags: ${{ steps.meta.outputs.ns }}/smart-cyto-rpkgs:latest
+
+      - name: Smoke test smart-cyto-rpkgs
+        if: steps.check_changes.outputs.changed == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.skip_smoke)
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-rpkgs:latest
+        run: |
+          set -euo pipefail
+          docker images "$IMAGE_TAG"
+          docker run --rm "$IMAGE_TAG" bash -lc '
+            set -euo pipefail
+            Rscript -e "
+              pkgs <- c(\"gglogger\", \"enrichit\", \"plotthis\", \"scplotter\", \"biopipen.utils\", \"hitype\")
+              for (p in pkgs) {
+                suppressPackageStartupMessages(library(p, character.only = TRUE))
+                cat(sprintf(\"%s %s\n\", p, as.character(packageVersion(p))))
+              }
+              cat(\"rpkgs smoke test ok\n\")
+            "
+            for d in \
+              /opt/conda/lib/R/library/SeuratObject/data \
+              /opt/conda/lib/R/library/Seurat/data \
+              /opt/conda/lib/R/library/plotthis/data \
+              /opt/conda/lib/R/library/enrichit/data \
+              /opt/conda/lib/R/library/enrichit/extdata \
+              /opt/conda/lib/R/library/biopipen.utils/extdata
+            do
+              test -d "$d" || { echo "Missing preserved directory: $d" >&2; exit 1; }
+              echo "Verified dir: $d"
+            done
+          '
+
+      - name: Push smart-cyto-rpkgs
+        if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request'
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-rpkgs:latest
+        run: docker push "$IMAGE_TAG"
+
+  docker-agent:
+    runs-on: ubuntu-latest
+    needs: docker-rpkgs
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[wip]')
+    steps:
+      - name: Check upstream availability on pull_request
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RPKGS_UNPUSHED: ${{ needs.docker-rpkgs.outputs.unpushed }}
+          RPKGS_REBUILT: ${{ needs.docker-rpkgs.outputs.rebuilt }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && ( "$RPKGS_UNPUSHED" == "true" || "$RPKGS_REBUILT" == "true" ) ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping smart-cyto-agent build on pull_request because upstream base/rpkgs layer changed and was not pushed to Docker Hub."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner disk space
+        if: steps.guard.outputs.skip != 'true'
+        run: sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android || true
+
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v6
+
+      - name: Compute Docker image metadata
+        if: steps.guard.outputs.skip != 'true'
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          ns="$(printf '%s' "${DOCKERHUB_USERNAME:-justold}" | tr '[:upper:]' '[:lower:]')"
+          raw="${HEAD_REF:-$REF_NAME}"
+          tag="$(printf '%s' "$raw" | tr '/' '-' | sed 's/[^a-zA-Z0-9._-]/-/g')"
+          is_latest="false"
+          if [[ "$EVENT_NAME" != "pull_request" && ( "$REF_NAME" == "copilotkit" || "$REF_TYPE" == "tag" ) ]]; then
+            is_latest="true"
+          fi
+          echo "ns=${ns}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: steps.guard.outputs.skip != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        if: steps.guard.outputs.skip != 'true' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build smart-cyto-agent
+        if: steps.guard.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.agent
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: RPKGS_IMAGE=${{ steps.meta.outputs.ns }}/smart-cyto-rpkgs:latest
+          tags: ${{ steps.meta.outputs.ns }}/smart-cyto-agent:${{ steps.meta.outputs.tag }}
+
+      - name: Smoke test smart-cyto-agent
+        if: steps.guard.outputs.skip != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.skip_smoke)
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-agent:${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker images "$IMAGE_TAG"
+          docker run --rm "$IMAGE_TAG" help
+          docker run --rm "$IMAGE_TAG" bash -lc '
+            set -euo pipefail
+            SC_TESTING=true python -c "import main, src.session_server; print(\"agent imports ok\")"
+            __MCP_SERVER=1 python -c "import src.mcp_hub; print(\"hub import ok\")"
+            Rscript -e "library(biopipen.utils); library(scplotter); library(Seurat); library(edgeR); library(qs2); library(DBI); library(RSQLite); cat(\"R stack ok\n\")"
+          '
+
+      - name: Push smart-cyto-agent
+        if: steps.guard.outputs.skip != 'true' && github.event_name != 'pull_request'
+        env:
+          IMAGE_NS: ${{ steps.meta.outputs.ns }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_LATEST: ${{ steps.meta.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NS}/smart-cyto-agent"
+          docker push "${image}:${TAG}"
+          if [[ "$IS_LATEST" == "true" ]]; then
+            docker tag "${image}:${TAG}" "${image}:latest"
+            docker push "${image}:latest"
+          fi
+
+  docker-app:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[wip]')
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android || true
+
+      - uses: actions/checkout@v6
+
+      - name: Compute Docker image metadata
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          ns="$(printf '%s' "${DOCKERHUB_USERNAME:-justold}" | tr '[:upper:]' '[:lower:]')"
+          raw="${HEAD_REF:-$REF_NAME}"
+          tag="$(printf '%s' "$raw" | tr '/' '-' | sed 's/[^a-zA-Z0-9._-]/-/g')"
+          is_latest="false"
+          if [[ "$EVENT_NAME" != "pull_request" && ( "$REF_NAME" == "copilotkit" || "$REF_TYPE" == "tag" ) ]]; then
+            is_latest="true"
+          fi
+          echo "ns=${ns}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build smart-cyto-app
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta.outputs.ns }}/smart-cyto-app:${{ steps.meta.outputs.tag }}
+
+      - name: Smoke test smart-cyto-app
+        if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_smoke)"
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.ns }}/smart-cyto-app:${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker images "$IMAGE_TAG"
+          cid=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+          cid="$(docker run -d -p 127.0.0.1:3000:3000 -e PORT=3000 "$IMAGE_TAG")"
+          ok="false"
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)"
+            if [[ "$code" == "200" ]]; then
+              ok="true"
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ok" != "true" ]]; then
+            echo "App did not return HTTP 200 within 30s" >&2
+            docker logs "$cid" >&2 || true
+            exit 1
+          fi
+          echo "app smoke test ok (HTTP 200)"
+
+      - name: Push smart-cyto-app
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE_NS: ${{ steps.meta.outputs.ns }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_LATEST: ${{ steps.meta.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NS}/smart-cyto-app"
+          docker push "${image}:${TAG}"
+          if [[ "$IS_LATEST" == "true" ]]; then
+            docker tag "${image}:${TAG}" "${image}:latest"
+            docker push "${image}:latest"
+          fi

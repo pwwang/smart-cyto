@@ -11,8 +11,8 @@ services:
 
   agent:
     build:
-      context: ./agent
-      dockerfile: ../docker/Dockerfile.agent
+      context: .
+      dockerfile: Dockerfile.agent
     environment:
       - OPENAI_API_KEY=test-key-for-aimock
       - OPENAI_BASE_URL=http://aimock:4010/v1
@@ -35,7 +35,7 @@ services:
   app:
     build:
       context: .
-      dockerfile: docker/Dockerfile.app
+      dockerfile: Dockerfile
     environment:
       - LANGGRAPH_DEPLOYMENT_URL=http://agent:8123
     depends_on:
