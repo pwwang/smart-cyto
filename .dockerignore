@@ -42,3 +42,6 @@ fixtures
 test-results
 next-env.d.ts
 vitest.*
+zensical.toml
+docs-site
+site

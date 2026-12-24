@@ -68,3 +68,7 @@ CLAUDE.md
 DESIGN.md
 PROGRESS-*.md
 /docs/
+
+# Documentation site (Zensical)
+site/
+.cache/

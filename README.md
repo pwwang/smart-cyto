@@ -189,6 +189,8 @@ docker run --rm -p 3000:3000 \
 
 ## Documentation
 
+- [Smart-Cyto Documentation](https://pwwang.github.io/smart-cyto/) (source in
+  `docs-site/`; preview locally with `zensical serve`)
 - [LangGraph Documentation](https://langchain-ai.github.io/langgraph/)
 - [CopilotKit Documentation](https://docs.copilotkit.ai)
 
