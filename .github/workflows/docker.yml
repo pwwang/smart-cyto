@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           docker images "$IMAGE_TAG"
-          docker run --rm "$IMAGE_TAG" bash -lc '
+          docker run --rm "$IMAGE_TAG" bash -c '
             set -euo pipefail
             python --version
             uv --version
@@ -283,7 +283,7 @@ jobs:
         run: |
           set -euo pipefail
           docker images "$IMAGE_TAG"
-          docker run --rm "$IMAGE_TAG" bash -lc '
+          docker run --rm "$IMAGE_TAG" bash -c '
             set -euo pipefail
             Rscript -e "
               pkgs <- c(\"gglogger\", \"enrichit\", \"plotthis\", \"scplotter\", \"biopipen.utils\", \"hitype\")
@@ -392,7 +392,7 @@ jobs:
           set -euo pipefail
           docker images "$IMAGE_TAG"
           docker run --rm "$IMAGE_TAG" help
-          docker run --rm "$IMAGE_TAG" bash -lc '
+          docker run --rm "$IMAGE_TAG" bash -c '
             set -euo pipefail
             SC_TESTING=true python -c "import main, src.session_server; print(\"agent imports ok\")"
             __MCP_SERVER=1 python -c "import src.mcp_hub; print(\"hub import ok\")"
